@@ -128,6 +128,7 @@ impl LlmClient {
         let mut stream = response.bytes_stream();
         let mut buffer = String::new();
         let mut full = String::new();
+        let mut reasoning_open = false;
 
         while let Some(chunk) = stream.next().await {
             if cancel.load(Ordering::Relaxed) {
@@ -140,10 +141,33 @@ impl LlmClient {
                 let line = buffer[..pos].trim().to_string();
                 buffer.drain(..=pos);
                 if let Some(delta) = parse_sse_delta(&line) {
-                    on_delta(&delta);
-                    full.push_str(&delta);
+                    if !delta.reasoning.is_empty() {
+                        if !reasoning_open {
+                            reasoning_open = true;
+                            let tag = "<thinking>";
+                            on_delta(tag);
+                            full.push_str(tag);
+                        }
+                        on_delta(&delta.reasoning);
+                        full.push_str(&delta.reasoning);
+                    }
+                    if !delta.content.is_empty() {
+                        if reasoning_open {
+                            reasoning_open = false;
+                            let tag = "</thinking>";
+                            on_delta(tag);
+                            full.push_str(tag);
+                        }
+                        on_delta(&delta.content);
+                        full.push_str(&delta.content);
+                    }
                 }
             }
+        }
+        if reasoning_open {
+            let tag = "</thinking>";
+            on_delta(tag);
+            full.push_str(tag);
         }
 
         Ok(AssistantTurn {
@@ -189,16 +213,33 @@ fn parse_context_window(body: &Value, model: &str) -> Option<usize> {
     .and_then(|v| usize::try_from(v).ok())
 }
 
-/// Parse one SSE line, returning the content delta if present.
-fn parse_sse_delta(line: &str) -> Option<String> {
+/// Parsed content/reasoning delta from one SSE data line.
+#[derive(Default)]
+struct SseDelta {
+    content: String,
+    reasoning: String,
+}
+
+/// Parse one SSE line, returning content/reasoning deltas if present.
+fn parse_sse_delta(line: &str) -> Option<SseDelta> {
     let data = line.strip_prefix("data: ")?;
     if data.trim() == "[DONE]" {
         return None;
     }
     let parsed = serde_json::from_str::<Value>(data).ok()?;
-    parsed["choices"][0]["delta"]["content"]
+    let delta = &parsed["choices"][0]["delta"];
+    let content = delta["content"].as_str().unwrap_or_default().to_string();
+    // OpenAI-compatible servers use different field names for reasoning.
+    let reasoning = delta["reasoning_content"]
         .as_str()
-        .map(str::to_string)
+        .or_else(|| delta["reasoning"].as_str())
+        .or_else(|| delta["thinking"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    if content.is_empty() && reasoning.is_empty() {
+        return None;
+    }
+    Some(SseDelta { content, reasoning })
 }
 
 /// Remove the first ```tool {...}``` block, keeping only visible prose.

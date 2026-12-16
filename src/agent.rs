@@ -250,6 +250,7 @@ impl Worker {
         commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
     ) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
+            let _ = self.events.send(UiEvent::Cancelled);
             return Ok(());
         }
         self.session.push("user", text)?;
@@ -263,6 +264,7 @@ impl Worker {
     ) -> Result<()> {
         for _ in 0..MAX_TOOL_ROUNDS {
             if self.cancel.load(Ordering::Relaxed) {
+                let _ = self.events.send(UiEvent::Cancelled);
                 return Ok(());
             }
             if let Some(outcome) =
@@ -338,6 +340,11 @@ impl Worker {
                 "role": "user",
                 "content": format!("TOOL_RESULT: {result_json}"),
             }));
+
+            if self.cancel.load(Ordering::Relaxed) {
+                let _ = self.events.send(UiEvent::Cancelled);
+                return Ok(());
+            }
         }
         anyhow::bail!("agent exceeded {MAX_TOOL_ROUNDS} tool rounds")
     }
