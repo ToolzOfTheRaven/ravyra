@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Duration;
 
-use super::{truncate_output, JobRecord, ToolContext};
+use super::{truncate_output_report, JobRecord, ToolContext};
 
 /// Default command timeout and hard maximum, in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -101,7 +101,7 @@ async fn run_foreground(
         }
     };
 
-    let output = std::fs::read_to_string(&out_file).unwrap_or_default();
+    let raw_output = std::fs::read_to_string(&out_file).unwrap_or_default();
     let _ = std::fs::remove_file(&out_file);
 
     // Adopt the shell's final working directory when we could read it.
@@ -113,11 +113,33 @@ async fn run_foreground(
     }
     let _ = std::fs::remove_file(&pwd_file);
 
+    let (output, hidden) = truncate_output_report(&raw_output);
     let mut result = json!({
         "ok": exit_code == Some(0),
         "exit_code": exit_code,
-        "output": truncate_output(&output),
+        "output": output,
     });
+    // Truncated output: persist the full text so the dropped middle stays
+    // retrievable (P3 — the marker alone would strand the model).
+    if let Some(hidden) = hidden {
+        let full_path = full_output_path();
+        match std::fs::write(&full_path, &raw_output) {
+            Ok(()) => {
+                result["truncated"] = json!(true);
+                result["hidden_lines"] = json!(hidden);
+                result["full_output_path"] = json!(full_path.display().to_string());
+                result["output"] = json!(format!(
+                    "{output}\n[Full output saved to {} — read it there if you need the truncated middle.]",
+                    full_path.display()
+                ));
+            }
+            Err(err) => {
+                result["truncated"] = json!(true);
+                result["hidden_lines"] = json!(hidden);
+                result["full_output_error"] = json!(format!("could not save full output: {err}"));
+            }
+        }
+    }
     if timed_out {
         result["timed_out"] = json!(true);
         result["remedy"] = json!(format!(
@@ -143,6 +165,15 @@ fn job_script(ctx: &ToolContext, command: &str, pwd_file: Option<&std::path::Pat
         ),
         None => format!("{preamble}\n{command}"),
     }
+}
+
+/// Temp path for a persisted full output of a truncated command.
+fn full_output_path() -> std::path::PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!("pixy-full-{nonce}.out"))
 }
 
 /// Fresh temp-file paths for this invocation's output and final-cwd capture.

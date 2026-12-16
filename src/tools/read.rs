@@ -14,6 +14,9 @@ use super::{render_guttered, ToolContext};
 const DEFAULT_LINE_LIMIT: usize = 2000;
 /// Per-line character cap: protects context from minified bundles/lockfiles.
 const MAX_LINE_CHARS: usize = 2000;
+/// Global output byte cap: even within the line limit, a window of many
+/// normal-length lines must not blow the context (same 50KB pi uses).
+const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 
 /// Read a file window and return it with 1-based line numbers.
 pub fn read_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
@@ -58,7 +61,8 @@ fn looks_binary(bytes: &[u8]) -> bool {
 }
 
 /// Render `content[start..start+limit]` with a `cat -n` gutter, capping line
-/// length and appending a loud truncation marker that names the fix.
+/// length and the total output size, and appending a loud truncation marker
+/// that names the fix.
 fn render_window(content: &str, start: usize, limit: usize) -> String {
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
@@ -70,7 +74,19 @@ fn render_window(content: &str, start: usize, limit: usize) -> String {
             lines.len()
         );
     }
-    let end = (start - 1 + limit).min(lines.len());
+    // Keep lines while both the requested window and the byte cap allow;
+    // the first line is always kept even if it alone exceeds the cap.
+    let window_end = (start - 1 + limit).min(lines.len());
+    let mut end = start;
+    let mut bytes = 0;
+    while end < window_end {
+        let line_bytes = rendered_line_len(lines[end - 1]);
+        if end > start && bytes + line_bytes > MAX_OUTPUT_BYTES {
+            break;
+        }
+        bytes += line_bytes;
+        end += 1;
+    }
     let window = lines[start - 1..end]
         .iter()
         .map(|line| cap_line(line))
@@ -78,8 +94,10 @@ fn render_window(content: &str, start: usize, limit: usize) -> String {
         .join("\n");
     let mut out = render_guttered(&window, start);
     if end < lines.len() {
+        let cap_hit = end < window_end;
+        let reason = if cap_hit { ", 50KB output cap reached" } else { "" };
         out.push_str(&format!(
-            "\n[... {} lines truncated. Re-read with offset={} to continue.]",
+            "\n[... {} lines truncated{reason}. Re-read with offset={} to continue.]",
             lines.len() - end,
             end + 1
         ));
@@ -87,15 +105,29 @@ fn render_window(content: &str, start: usize, limit: usize) -> String {
     out
 }
 
+/// Byte length of `line` as it would be rendered (capped lines carry a marker).
+fn rendered_line_len(line: &str) -> usize {
+    if line.len() <= MAX_LINE_CHARS {
+        line.len()
+    } else {
+        cap_line(line).len()
+    }
+}
+
 /// Cap a single over-long line, marking how many characters were dropped.
+/// Cuts at a character boundary so multibyte UTF-8 never panics.
 fn cap_line(line: &str) -> String {
     if line.len() <= MAX_LINE_CHARS {
         return line.to_string();
     }
-    let dropped = line.len() - MAX_LINE_CHARS;
+    let mut end = MAX_LINE_CHARS;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let dropped = line.len() - end;
     format!(
         "{} [... +{dropped} chars truncated]",
-        &line[..MAX_LINE_CHARS]
+        &line[..end]
     )
 }
 #[cfg(test)]
@@ -133,6 +165,28 @@ mod tests {
         let capped = cap_line(&long);
         assert!(capped.ends_with("[... +10 chars truncated]"));
         assert_eq!(cap_line("short").len(), 5);
+    }
+
+    #[test]
+    fn cap_line_does_not_panic_on_multibyte_utf8() {
+        // "ä" is two bytes; a byte-slicing cap could land mid-character.
+        let long = "ä".repeat(MAX_LINE_CHARS + 50);
+        let capped = cap_line(&long);
+        assert!(capped.contains("chars truncated]"));
+        assert!(capped.starts_with('ä'));
+    }
+
+    #[test]
+    fn byte_cap_truncates_and_names_offset() {
+        // 100 lines of ~900 bytes: the line limit (2000) is not the binding
+        // constraint — the 50KB output cap must stop the window early.
+        let line = "y".repeat(900);
+        let content = vec![line.as_str(); 100].join("\n");
+        let out = render_window(&content, 1, 2000);
+        assert!(out.contains("50KB output cap reached"));
+        assert!(out.contains("Re-read with offset="));
+        let kept = out.lines().filter(|l| l.starts_with(' ')).count();
+        assert!(kept < 100 && kept > 0);
     }
 
     #[test]

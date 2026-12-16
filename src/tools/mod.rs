@@ -124,7 +124,7 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "tool": "read",
-            "description": "Read a text file as 1-based `cat -n` guttered output. Use for any file you may write or edit — write/edit fail on files not read this session. Directories and binaries fail with a bash remedy instead of garbage. Truncation markers name the exact offset to continue from.",
+            "description": "Read a text file as 1-based `cat -n` guttered output. Use for any file you may write or edit — write/edit fail on files not read this session. Directories and binaries fail with a bash remedy instead of garbage. Output is capped at 2000 lines or 50KB; truncation markers name the exact offset to continue from.",
             "parameters": {
                 "file_path": "string, required — file to read (relative paths resolve against the working directory)",
                 "offset": "integer, default 1 — first line to return (1-based)",
@@ -141,17 +141,18 @@ pub fn tool_schemas() -> Value {
         },
         {
             "tool": "edit",
-            "description": "Exact string replacement in a file read this session. `old_string` must be copied verbatim from read output. Fails closed: 0 matches (check whitespace, re-read) or multiple matches without replace_all (add context or set replace_all). Success returns the edited region with line numbers — no re-read needed.",
+            "description": "Exact string replacement in a file read this session. `old_string` must be copied verbatim from read output. Batch multiple disjoint replacements into one file in a single call via the `edits` array (saves turns). Fails closed: 0 matches (check whitespace, re-read) or multiple matches without replace_all (add context or set replace_all). Success returns the edited region with line numbers — no re-read needed.",
             "parameters": {
                 "file_path": "string, required — file to edit",
-                "old_string": "string, required — exact text to replace, verbatim from read output",
-                "new_string": "string, required — replacement text",
-                "replace_all": "boolean, default false — replace every occurrence instead of requiring uniqueness"
+                "old_string": "string, one of old_string/new_string or edits — exact text to replace, verbatim from read output",
+                "new_string": "string, paired with old_string — replacement text",
+                "replace_all": "boolean, default false — replace every occurrence instead of requiring uniqueness",
+                "edits": "array of {old_string, new_string, replace_all?}, optional — batch of disjoint replacements applied in one call; use instead of old_string/new_string"
             }
         },
         {
             "tool": "bash",
-            "description": "Run a shell command (`bash -c`) in a working directory that persists across calls — `cd` sticks, verify with `pwd`. No TTY: interactive commands hang until timeout, prefer non-interactive flags. stdout+stderr are combined into one output, head+tail-truncated with a marker. Timeout kills the command and returns partial output plus a remedy. Long-running commands: run_in_background=true returns a job_id immediately; manage jobs with the `jobs` tool.",
+            "description": "Run a shell command (`bash -c`) in a working directory that persists across calls — `cd` sticks, verify with `pwd`. No TTY: interactive commands hang until timeout, prefer non-interactive flags. stdout+stderr are combined into one output, head+tail-truncated with a marker; when truncated the full output is saved to a temp file and its path is returned as `full_output_path`. Timeout kills the command and returns partial output plus a remedy. Long-running commands: run_in_background=true returns a job_id immediately; manage jobs with the `jobs` tool.",
             "parameters": {
                 "command": "string, required — shell command to run",
                 "timeout": "integer ms, default 120000, max 600000 — kill after this long",
@@ -180,17 +181,27 @@ pub fn tool_schemas() -> Value {
 /// (paper §4.4/§5.3: truncation must state what was dropped and how to
 /// retrieve more). Shared by `bash` and `jobs`.
 pub(crate) fn truncate_output(text: &str) -> String {
+    truncate_output_report(text).0
+}
+
+/// Head+tail truncation that also reports how many lines were hidden
+/// (`Some(hidden)`), so callers can persist the full output for retrieval
+/// instead of leaving the middle unrecoverable.
+pub(crate) fn truncate_output_report(text: &str) -> (String, Option<usize>) {
     const HEAD_LINES: usize = 1000;
     const TAIL_LINES: usize = 500;
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= HEAD_LINES + TAIL_LINES {
-        return text.to_string();
+        return (text.to_string(), None);
     }
     let head = lines[..HEAD_LINES].join("\n");
     let tail = lines[lines.len() - TAIL_LINES..].join("\n");
     let hidden = lines.len() - HEAD_LINES - TAIL_LINES;
-    format!(
-        "{head}\n[... {hidden} lines truncated: {HEAD_LINES} kept from head, {TAIL_LINES} from tail ...]\n{tail}"
+    (
+        format!(
+            "{head}\n[... {hidden} lines truncated: {HEAD_LINES} kept from head, {TAIL_LINES} from tail ...]\n{tail}"
+        ),
+        Some(hidden),
     )
 }
 
@@ -233,5 +244,17 @@ mod tests {
         assert!(out.starts_with("line 1\n"));
         assert!(out.contains("line 1000\n[... 500 lines truncated"));
         assert!(out.ends_with("line 2000"));
+    }
+
+    #[test]
+    fn truncate_output_report_counts_hidden_lines() {
+        let text: String = (1..=2000)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (_, hidden) = truncate_output_report(&text);
+        assert_eq!(hidden, Some(500));
+        let (_, hidden) = truncate_output_report("short\noutput");
+        assert_eq!(hidden, None);
     }
 }
