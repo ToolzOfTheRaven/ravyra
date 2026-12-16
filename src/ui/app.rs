@@ -1501,11 +1501,16 @@ impl App {
         .split(area);
 
         let model_label = truncate_chars(&self.model, 24);
+        let thinking_label = self
+            .thinking
+            .as_deref()
+            .unwrap_or("off");
         widgets::draw_header(
             frame,
             chunks[0],
             &widgets::HeaderInfo {
                 model: &model_label,
+                thinking: thinking_label,
                 context_pct: self.context_percent(),
                 session_tokens: self.session_tokens,
                 context_window: self.context_window,

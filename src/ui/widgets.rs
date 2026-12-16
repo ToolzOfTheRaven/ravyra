@@ -13,6 +13,8 @@ use super::{glyphs, theme};
 /// What the header bar needs to draw itself (built by the app each frame).
 pub struct HeaderInfo<'a> {
     pub model: &'a str,
+    /// Active thinking/reasoning level label (off/low/medium/high/extra high).
+    pub thinking: &'a str,
     /// Context usage percent (0-100).
     pub context_pct: u8,
     /// Session token estimate for the context meter.
@@ -42,8 +44,9 @@ pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     ));
     let right = Line::from(Span::styled(
         format!(
-            " {} · ctx {}% · {} / {}k {} ",
+            " {} · think {} · ctx {}% · {} / {}k {} ",
             info.model,
+            info.thinking,
             info.context_pct,
             info.session_tokens,
             info.context_window / 1000,
