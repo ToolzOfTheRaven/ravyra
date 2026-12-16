@@ -95,7 +95,11 @@ fn render_window(content: &str, start: usize, limit: usize) -> String {
     let mut out = render_guttered(&window, start);
     if end < lines.len() {
         let cap_hit = end < window_end;
-        let reason = if cap_hit { ", 50KB output cap reached" } else { "" };
+        let reason = if cap_hit {
+            ", 50KB output cap reached"
+        } else {
+            ""
+        };
         out.push_str(&format!(
             "\n[... {} lines truncated{reason}. Re-read with offset={} to continue.]",
             lines.len() - end,
@@ -125,10 +129,7 @@ fn cap_line(line: &str) -> String {
         end -= 1;
     }
     let dropped = line.len() - end;
-    format!(
-        "{} [... +{dropped} chars truncated]",
-        &line[..end]
-    )
+    format!("{} [... +{dropped} chars truncated]", &line[..end])
 }
 #[cfg(test)]
 mod tests {
