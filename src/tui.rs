@@ -137,7 +137,9 @@ async fn event_loop(
     let model_supports_images = match config.vision {
         crate::models::VisionMode::On => true,
         crate::models::VisionMode::Off => false,
-        crate::models::VisionMode::Auto => client.fetch_model_supports_images().await.unwrap_or(false),
+        crate::models::VisionMode::Auto => {
+            client.fetch_model_supports_images().await.unwrap_or(false)
+        }
     };
     let mut config = config;
     config.model_supports_images = model_supports_images;

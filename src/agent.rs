@@ -18,7 +18,7 @@ use crate::compaction::{
     self, compact_session, count_tokens, CompactionOutcome, CompactionPolicy, SessionView,
 };
 use crate::config::Config;
-use crate::llm::{text_without_tool_call, LlmClient};
+use crate::llm::{text_without_tool_call, tool_args_summary_of, LlmClient};
 use crate::models::ModelConfig;
 use crate::prompt::system_prompt;
 use crate::session::Session;
@@ -601,7 +601,11 @@ fn resolve_image_paths(config: &Config, paths: &[String]) -> Result<Vec<PathBuf>
     let mut out = Vec::new();
     for raw in paths {
         let p = Path::new(raw);
-        let full = if p.is_absolute() { p.to_path_buf() } else { config.workdir.join(p) };
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            config.workdir.join(p)
+        };
         let meta = std::fs::metadata(&full)
             .with_context(|| format!("image not found: {}", full.display()))?;
         if !meta.is_file() {
@@ -624,8 +628,8 @@ fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
     };
     parts.push(json!({"type":"text","text": prompt}));
     for path in image_paths {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("reading image {}", path.display()))?;
+        let bytes =
+            std::fs::read(path).with_context(|| format!("reading image {}", path.display()))?;
         let mime = image_mime_type(path);
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         let url = format!("data:{mime};base64,{b64}");
@@ -635,7 +639,13 @@ fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
 }
 
 fn image_mime_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -666,17 +676,14 @@ fn truncate_lines(text: &str, max: usize) -> String {
     format!("{}\n… {hidden} lines hidden", lines[..max].join("\n"))
 }
 
-/// Short human-readable description of a tool call for the activity line.
+/// Short human-readable description of a tool call for the card arg line:
+/// the shared formatter hides file payloads behind a size receipt, so a
+/// `write` card shows `snakris.html · 12.4 KB`, never the content.
 fn describe_tool(call: &Value) -> String {
-    let tool = call["tool"].as_str().unwrap_or("?");
-    let target = call["file_path"]
-        .as_str()
-        .or_else(|| call["command"].as_str())
-        .or_else(|| call["fact"].as_str())
-        .unwrap_or("");
-    if target.is_empty() {
-        tool.to_string()
+    let summary = tool_args_summary_of(call);
+    if summary.is_empty() || summary == "?" {
+        call["tool"].as_str().unwrap_or("?").to_string()
     } else {
-        format!("{tool} {target}")
+        summary
     }
 }

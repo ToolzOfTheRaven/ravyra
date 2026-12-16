@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde_json::Value;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Style,
@@ -15,6 +14,7 @@ use ratatui::{
     widgets::Block,
     Frame,
 };
+use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{glyphs, markdown, settings_dialog, theme, widgets};
@@ -1512,10 +1512,7 @@ impl App {
         .split(area);
 
         let model_label = truncate_chars(&self.model, 24);
-        let thinking_label = self
-            .thinking
-            .as_deref()
-            .unwrap_or("off");
+        let thinking_label = self.thinking.as_deref().unwrap_or("off");
         widgets::draw_header(
             frame,
             chunks[0],
@@ -1838,8 +1835,7 @@ impl App {
     /// Shared top-border builder: `┌─ <title> ─── <status> ┐`.
     fn boxed_top_border(title: &str, status: &str, width: usize) -> Line<'static> {
         let box_ = glyphs::tool_box();
-        let fill =
-            width.saturating_sub(title.chars().count() + status.chars().count() + 4);
+        let fill = width.saturating_sub(title.chars().count() + status.chars().count() + 4);
         Line::from(vec![
             Span::styled(
                 format!("{}{} ", box_.top_left, box_.horizontal),
@@ -1869,10 +1865,7 @@ impl App {
             &box_,
             width,
             vec![
-                Span::styled(
-                    format!("{} ", glyphs::user_marker()),
-                    theme::pixy_label(),
-                ),
+                Span::styled(format!("{} ", glyphs::user_marker()), theme::pixy_label()),
                 Span::styled(
                     truncate_chars(&live.args_preview, width.saturating_sub(6)),
                     theme::body_text(),

@@ -218,7 +218,13 @@ fn parse_model_supports_images(body: &Value, model: &str) -> Option<bool> {
         .find(|m| m["id"].as_str() == Some(model))
         .or_else(|| data.first())?;
 
-    for key in ["supports_vision", "vision", "image_input", "supports_images", "multimodal"] {
+    for key in [
+        "supports_vision",
+        "vision",
+        "image_input",
+        "supports_images",
+        "multimodal",
+    ] {
         if let Some(v) = entry.get(key).and_then(Value::as_bool) {
             return Some(v);
         }
@@ -236,10 +242,12 @@ fn parse_model_supports_images(body: &Value, model: &str) -> Option<bool> {
         }
     }
     if let Some(mods) = entry.get("modalities").and_then(Value::as_array) {
-        let has_image = mods.iter().any(|m| m.as_str().is_some_and(|s| {
-            let s = s.to_ascii_lowercase();
-            s.contains("image") || s.contains("vision")
-        }));
+        let has_image = mods.iter().any(|m| {
+            m.as_str().is_some_and(|s| {
+                let s = s.to_ascii_lowercase();
+                s.contains("image") || s.contains("vision")
+            })
+        });
         if has_image {
             return Some(true);
         }
@@ -261,8 +269,20 @@ fn parse_model_supports_images(body: &Value, model: &str) -> Option<bool> {
         .unwrap_or(model)
         .to_ascii_lowercase();
     let hint = [
-        "vision", "-vl", "_vl", "vl-", "llava", "pixtral", "minicpm-v", "moondream",
-        "qwen2-vl", "qwen2.5-vl", "qwen-vl", "gemma-3", "idefics", "internvl",
+        "vision",
+        "-vl",
+        "_vl",
+        "vl-",
+        "llava",
+        "pixtral",
+        "minicpm-v",
+        "moondream",
+        "qwen2-vl",
+        "qwen2.5-vl",
+        "qwen-vl",
+        "gemma-3",
+        "idefics",
+        "internvl",
     ]
     .iter()
     .any(|k| id.contains(k));
@@ -323,25 +343,67 @@ fn parse_sse_delta(line: &str) -> Option<SseDelta> {
     Some(SseDelta { content, reasoning })
 }
 
-/// The fence that opens every tool-call block.
+/// The fence that opens a harness tool-call block.
 const TOOL_FENCE: &str = "```tool";
+/// Tag-style block markers some chat templates emit instead of the fence:
+/// `<function=name><parameter=key>value</parameter>...</function>`.
+const TAG_OPEN: &str = "<function=";
+const TAG_CLOSE: &str = "</function>";
+const PARAM_OPEN: &str = "<parameter=";
+const PARAM_CLOSE: &str = "</parameter>";
 
-/// Remove every ```tool {...}``` block (closed or still streaming),
-/// keeping only visible prose. An unclosed block at the end is dropped
-/// entirely so partial JSON never reaches the transcript.
+/// The two tool-call block formats the model may emit.
+#[derive(Clone, Copy, PartialEq)]
+enum ToolBlockKind {
+    Fence,
+    Tag,
+}
+
+impl ToolBlockKind {
+    /// Text that opens a block of this kind.
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Fence => TOOL_FENCE,
+            Self::Tag => TAG_OPEN,
+        }
+    }
+
+    /// Text that closes a block of this kind.
+    fn closer(self) -> &'static str {
+        match self {
+            Self::Fence => "```",
+            Self::Tag => TAG_CLOSE,
+        }
+    }
+}
+
+/// Locate the earliest tool-call block in `content`: its byte offset and
+/// format. `None` when the text holds no block opening.
+fn locate_tool_block(content: &str) -> Option<(usize, ToolBlockKind)> {
+    let fence = content.find(TOOL_FENCE);
+    let tag = content.find(TAG_OPEN);
+    match (fence, tag) {
+        (Some(f), Some(t)) if f <= t => Some((f, ToolBlockKind::Fence)),
+        (Some(_), Some(t)) => Some((t, ToolBlockKind::Tag)),
+        (Some(f), None) => Some((f, ToolBlockKind::Fence)),
+        (None, Some(t)) => Some((t, ToolBlockKind::Tag)),
+        (None, None) => None,
+    }
+}
+
+/// Remove every tool-call block (fence or tag style, closed or still
+/// streaming), keeping only visible prose. An unclosed block at the end is
+/// dropped entirely so partial payloads never reach the transcript.
 pub fn text_without_tool_call(content: &str) -> String {
     let mut result = String::new();
     let mut rest = content;
-    while let Some(start) = rest.find(TOOL_FENCE) {
+    while let Some((start, kind)) = locate_tool_block(rest) {
         result.push_str(&rest[..start]);
-        rest = &rest[start + TOOL_FENCE.len()..];
-        match rest.find("```") {
-            Some(rel) => rest = &rest[rel + 3..],
-            None => {
-                rest = "";
-                break;
-            }
-        }
+        let after_marker = &rest[start + kind.marker().len()..];
+        rest = match after_marker.find(kind.closer()) {
+            Some(rel) => &after_marker[rel + kind.closer().len()..],
+            None => "",
+        };
     }
     result.push_str(rest);
     result.trim().to_string()
@@ -356,16 +418,25 @@ pub struct LiveToolCall {
 }
 
 /// Split streaming text into prose (tool blocks removed) and the body of the
-/// first tool block — partial while still streaming, complete once the fence
-/// closed. Returns `(prose, Some(body))` when a block is present.
+/// first tool block — partial while still streaming, complete once the block
+/// closed. Returns `(prose, Some(body))` when a block is present. Tag-style
+/// bodies keep their `<function=name>` header so the live card can name the
+/// tool; fence bodies start after the opening fence.
 pub fn split_tool_block(content: &str) -> (String, Option<String>) {
-    let Some(start) = content.find(TOOL_FENCE) else {
+    let Some((start, kind)) = locate_tool_block(content) else {
         return (content.to_string(), None);
     };
-    let body_start = start + TOOL_FENCE.len();
-    let (body, tail) = match content[body_start..].find("```") {
-        Some(rel) => (&content[body_start..body_start + rel], &content[body_start + rel + 3..]),
-        None => (&content[body_start..], ""),
+    let body_start = match kind {
+        ToolBlockKind::Fence => start + TOOL_FENCE.len(),
+        ToolBlockKind::Tag => start,
+    };
+    let after_marker = &content[body_start..];
+    let (body, tail) = match after_marker.find(kind.closer()) {
+        Some(rel) => (
+            &after_marker[..rel],
+            &after_marker[rel + kind.closer().len()..],
+        ),
+        None => (after_marker, ""),
     };
     // A later block in the same message keeps streaming; strip it too.
     let prose = text_without_tool_call(&format!("{}{}", &content[..start], tail));
@@ -375,21 +446,113 @@ pub fn split_tool_block(content: &str) -> (String, Option<String>) {
 /// Best-effort view of a (possibly partial) tool-block body: the tool name
 /// and a one-line argument preview for the live card template.
 pub fn salvage_live_tool_call(body: &str) -> LiveToolCall {
+    if let Some(tag_body) = body.strip_prefix(TAG_OPEN) {
+        return salvage_tag_tool_call(tag_body);
+    }
     if let Ok(value) = serde_json::from_str::<Value>(body.trim()) {
         let tool = value
             .get("tool")
             .and_then(Value::as_str)
             .unwrap_or("?")
             .to_string();
+        let args_preview = tool_args_summary(&tool, &pairs_from_value(&value));
+        return LiveToolCall { tool, args_preview };
+    }
+    let tool = salvage_tool_name(body);
+    let pairs = salvage_partial_args(body);
+    if pairs.is_empty() {
+        // No complete pair yet: show a bounded raw view so the user sees
+        // something is arriving instead of an empty card.
         return LiveToolCall {
             tool,
-            args_preview: compact_args(&value),
+            args_preview: one_line_truncated(body.trim(), 72),
         };
     }
-    LiveToolCall {
-        tool: salvage_tool_name(body),
-        args_preview: one_line_truncated(body.trim(), 72),
+    let args_preview = tool_args_summary(&tool, &pairs);
+    LiveToolCall { tool, args_preview }
+}
+
+/// Recover complete `"key": value` pairs from a partial JSON object body.
+/// A pair counts only when both key and value are fully received; a trailing
+/// half-written pair is ignored so the live preview never shows half a string.
+fn salvage_partial_args(body: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let mut rest = body;
+    while let Some(key_start) = rest.find('\"') {
+        let (key, after_key) = match json_string(&rest[key_start..]) {
+            Some((key, after)) => (key, after),
+            None => break, // unterminated key: nothing more is complete
+        };
+        rest = after_key.trim_start();
+        let Some(value_start) = rest.strip_prefix(':') else {
+            break;
+        };
+        let value = value_start.trim_start();
+        let (text, after_value) = match json_string(value) {
+            Some((text, after)) => (text, after),
+            // Non-string values (number/bool/null/object) run to the next
+            // top-level comma or closing brace.
+            None => match value.find([',', '}']) {
+                Some(end) => (value[..end].trim().to_string(), &value[end..]),
+                None => break,
+            },
+        };
+        if key != "tool" {
+            pairs.push((key, text));
+        }
+        rest = after_value;
     }
+    pairs
+}
+
+/// Read one quoted JSON string from the front of `text` (the opening quote
+/// is part of `text`), honouring backslash escapes. `None` if `text` does
+/// not start with a quote or the string never closes.
+fn json_string(text: &str) -> Option<(String, &str)> {
+    let rest = text.strip_prefix('\"')?;
+    let mut unescaped = String::new();
+    let mut prev_was_backslash = false;
+    for (idx, ch) in rest.char_indices() {
+        if prev_was_backslash {
+            prev_was_backslash = false;
+            unescaped.push(ch);
+            continue;
+        }
+        match ch {
+            '\\' => prev_was_backslash = true,
+            '\"' => return Some((unescaped, &rest[idx + 1..])),
+            _ => unescaped.push(ch),
+        }
+    }
+    None
+}
+
+/// Live view of a partial tag-style body (the `<function=` header is already
+/// stripped): the tool name plus every fully-received parameter.
+fn salvage_tag_tool_call(body: &str) -> LiveToolCall {
+    let tool = match body.find('>') {
+        Some(end) => body[..end].trim().to_string(),
+        None => "?".to_string(),
+    };
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut rest = body;
+    while let Some(open) = rest.find(PARAM_OPEN) {
+        rest = &rest[open + PARAM_OPEN.len()..];
+        let Some(key_end) = rest.find('>') else { break };
+        let key = rest[..key_end].trim();
+        rest = &rest[key_end + 1..];
+        let Some(close) = rest.find(PARAM_CLOSE) else {
+            break;
+        };
+        pairs.push((key.to_string(), rest[..close].trim().to_string()));
+        rest = &rest[close + PARAM_CLOSE.len()..];
+    }
+    let args_preview = if pairs.is_empty() {
+        one_line_truncated(body.trim(), 72)
+    } else {
+        tool_args_summary(&tool, &pairs)
+    };
+    LiveToolCall { tool, args_preview }
 }
 
 /// Pull `"tool": "name"` out of partial JSON without a full parse.
@@ -406,22 +569,74 @@ fn salvage_tool_name(body: &str) -> String {
     quoted[..close].to_string()
 }
 
-/// `key=value` pairs (excluding `tool`), one line, truncated.
-fn compact_args(value: &Value) -> String {
-    let mut parts: Vec<String> = Vec::new();
+/// One-line argument summary for a tool card, shared by the live streaming
+/// card and the finished card. `write`/`edit` carry file bodies, so their
+/// card shows only the target path plus a size receipt for the hidden
+/// payload — the transcript never dumps file content into the chat.
+/// Every other tool keeps truncated `key=value` pairs.
+pub fn tool_args_summary(tool: &str, pairs: &[(String, String)]) -> String {
+    let find = |key: &str| {
+        pairs
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    };
+    match tool {
+        "write" => match (find("file_path"), find("content")) {
+            (Some(path), Some(content)) => format!("{path} · {}", human_size(content.len())),
+            (Some(path), None) => path.to_string(),
+            (None, _) => "?".to_string(),
+        },
+        "edit" => find("file_path").unwrap_or("?").to_string(),
+        _ => {
+            let rendered: Vec<String> = pairs
+                .iter()
+                .map(|(key, value)| format!("{key}={}", one_line_truncated(value, 48)))
+                .collect();
+            one_line_truncated(&rendered.join(", "), 120)
+        }
+    }
+}
+
+/// Argument summary straight from a complete tool-call JSON object.
+pub fn tool_args_summary_of(call: &Value) -> String {
+    let tool = call.get("tool").and_then(Value::as_str).unwrap_or("?");
+    tool_args_summary(tool, &pairs_from_value(call))
+}
+
+/// Stringified `key=value` pairs of a tool-call JSON object, minus the
+/// `tool` key itself.
+fn pairs_from_value(value: &Value) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
     if let Some(object) = value.as_object() {
         for (key, val) in object {
             if key == "tool" {
                 continue;
             }
-            let rendered = match val {
-                Value::String(text) => one_line_truncated(text, 48),
-                other => one_line_truncated(&other.to_string(), 48),
+            let text = match val {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
             };
-            parts.push(format!("{key}={rendered}"));
+            pairs.push((key.clone(), text));
         }
     }
-    one_line_truncated(&parts.join(", "), 120)
+    pairs
+}
+
+/// Human-readable byte size for the card receipt (`12.4 KB`).
+pub fn human_size(bytes: usize) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// Collapse to one line and truncate with an ellipsis past `max` chars.
@@ -437,14 +652,15 @@ fn one_line_truncated(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_context_window, salvage_live_tool_call, split_tool_block,
-        text_without_tool_call, Config, LlmClient,
+        extract_tool_call, human_size, parse_context_window, salvage_live_tool_call,
+        split_tool_block, text_without_tool_call, tool_args_summary_of, Config, LlmClient,
     };
     use serde_json::json;
 
     #[test]
     fn strips_every_closed_tool_block() {
-        let content = "before ```tool {\"tool\":\"read\"}``` middle ```tool {\"tool\":\"bash\"}``` after";
+        let content =
+            "before ```tool {\"tool\":\"read\"}``` middle ```tool {\"tool\":\"bash\"}``` after";
         let prose = text_without_tool_call(content);
         assert!(prose.contains("before") && prose.contains("middle") && prose.contains("after"));
         assert!(!prose.contains("tool"));
@@ -494,9 +710,138 @@ mod tests {
     }
 
     #[test]
+    fn salvage_shows_write_target_without_payload() {
+        // Partial stream: the unterminated content pair is dropped, so the
+        // card shows just the path — never the file body.
+        let live = salvage_live_tool_call(
+            "{\"tool\": \"write\", \"file_path\": \"snakris.html\", \"content\": \"<!DOCTYPE ht",
+        );
+        assert_eq!(live.tool, "write");
+        assert_eq!(live.args_preview, "snakris.html");
+        assert!(!live.args_preview.contains('{'));
+        assert!(!live.args_preview.contains("DOCTYPE"));
+    }
+
+    #[test]
+    fn salvage_ignores_half_written_string_value() {
+        // The trailing pair is unterminated, so only the first pair shows.
+        let live = salvage_live_tool_call(
+            "{\"tool\": \"write\", \"file_path\": \"a.txt\", \"content\": \"ab",
+        );
+        assert_eq!(live.args_preview, "a.txt");
+    }
+
+    #[test]
+    fn write_summary_hides_content_behind_size_receipt() {
+        let call = json!({
+            "tool": "write",
+            "file_path": "snakris.html",
+            "content": "<!DOCTYPE html>",
+        });
+        assert_eq!(tool_args_summary_of(&call), "snakris.html · 15 B");
+    }
+
+    #[test]
+    fn edit_summary_shows_path_only() {
+        let live = salvage_live_tool_call(
+            "{\"tool\": \"edit\", \"file_path\": \"notes.txt\", \"old_string\": \"old\", \"new_string\": \"new\"}",
+        );
+        assert_eq!(live.args_preview, "notes.txt");
+        assert!(!live.args_preview.contains("old"));
+    }
+
+    #[test]
+    fn tag_style_write_gets_size_receipt_too() {
+        let live = salvage_live_tool_call(
+            "<function=write><parameter=file_path>a.txt</parameter><parameter=content>hello</parameter></function>",
+        );
+        assert_eq!(live.tool, "write");
+        assert_eq!(live.args_preview, "a.txt · 5 B");
+    }
+
+    #[test]
+    fn human_size_formats_units() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(2048), "2.0 KB");
+        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn salvage_handles_escaped_strings_in_values() {
+        let live = salvage_live_tool_call("{\"tool\": \"bash\", \"command\": \"echo \\\"hi\\\"\"}");
+        assert_eq!(live.args_preview, "command=echo \"hi\"");
+    }
+
+    #[test]
+    fn salvage_reads_non_string_values() {
+        let live = salvage_live_tool_call("{\"tool\": \"x\", \"limit\": 50, \"force\": true}");
+        assert!(live.args_preview.contains("limit=50"));
+        assert!(live.args_preview.contains("force=true"));
+    }
+
+    #[test]
     fn salvage_falls_back_to_question_mark() {
         let live = salvage_live_tool_call("{\"comm");
         assert_eq!(live.tool, "?");
+    }
+
+    #[test]
+    fn extract_reads_tag_style_block() {
+        let content = "prose <function=bash><parameter=command>ls -la</parameter></function> tail";
+        let call = extract_tool_call(content).expect("tag block should parse");
+        assert_eq!(call["tool"], "bash");
+        assert_eq!(call["command"], "ls -la");
+    }
+
+    #[test]
+    fn extract_reads_multiple_tag_parameters() {
+        let content = "<function=write><parameter=file_path>a.txt</parameter><parameter=content>hi</parameter></function>";
+        let call = extract_tool_call(content).unwrap();
+        assert_eq!(call["tool"], "write");
+        assert_eq!(call["file_path"], "a.txt");
+        assert_eq!(call["content"], "hi");
+    }
+
+    #[test]
+    fn extract_rejects_unclosed_tag_block() {
+        assert_eq!(
+            extract_tool_call("<function=bash><parameter=command>ls"),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_rejects_missing_tool_name() {
+        assert_eq!(
+            extract_tool_call("<function=><parameter=command>ls</parameter></function>"),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_skips_malformed_parameter_but_keeps_call() {
+        let content = "<function=bash><parameter=command</parameter>x</function>";
+        let call = extract_tool_call(content).expect("name + close tag are enough");
+        assert_eq!(call["tool"], "bash");
+    }
+
+    #[test]
+    fn strips_tag_style_blocks_from_prose() {
+        let content = "before <function=bash><parameter=command>ls</parameter></function> after";
+        // Whitespace around the block is preserved (harmless in the transcript).
+        assert_eq!(text_without_tool_call(content), "before  after");
+    }
+
+    #[test]
+    fn strips_unclosed_trailing_tag_block() {
+        assert_eq!(text_without_tool_call("prose <function=bash><par"), "prose");
+    }
+
+    #[test]
+    fn salvage_reads_tag_header_without_parameters() {
+        let live = salvage_live_tool_call("<function=write>");
+        assert_eq!(live.tool, "write");
+        assert!(!live.args_preview.is_empty());
     }
 
     #[test]
@@ -541,10 +886,50 @@ mod tests {
     }
 }
 
-/// Pull the first ```tool {...}``` JSON block out of the model output.
+/// Pull the first tool-call block out of the model output, in either format:
+/// a ```tool {...}``` JSON fence (preferred) or a complete
+/// `<function=name><parameter=key>value</parameter>...</function>` tag block.
+/// Both failing (or only partial blocks present) yields `None`.
 fn extract_tool_call(content: &str) -> Option<Value> {
-    let start = content.find("```tool")?;
-    let body = &content[start + 7..];
-    let end = body.find("```")?;
-    serde_json::from_str(body[..end].trim()).ok()
+    if let Some(start) = content.find(TOOL_FENCE) {
+        let body = &content[start + TOOL_FENCE.len()..];
+        if let Some(end) = body.find("```") {
+            if let Ok(value) = serde_json::from_str::<Value>(body[..end].trim()) {
+                return Some(value);
+            }
+        }
+    }
+    extract_tag_tool_call(content)
+}
+
+/// Parse a complete tag-style block into the harness tool-call JSON shape.
+/// Fail-closed: no block, no closing tag or a missing name yields `None`.
+/// Malformed inner parameters are skipped, not fatal — the tool call itself
+/// is still recoverable.
+fn extract_tag_tool_call(content: &str) -> Option<Value> {
+    let start = content.find(TAG_OPEN)?;
+    let after_marker = &content[start + TAG_OPEN.len()..];
+    let name_end = after_marker.find('>')?;
+    let name = after_marker[..name_end].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let after_name = &after_marker[name_end + 1..];
+    let close = after_name.find(TAG_CLOSE)?;
+    let mut call = json!({"tool": name});
+    let mut rest = &after_name[..close];
+    while let Some(open) = rest.find(PARAM_OPEN) {
+        rest = &rest[open + PARAM_OPEN.len()..];
+        let Some(key_end) = rest.find('>') else { break };
+        let key = rest[..key_end].trim();
+        rest = &rest[key_end + 1..];
+        let Some(param_close) = rest.find(PARAM_CLOSE) else {
+            break;
+        };
+        if !key.is_empty() {
+            call[key] = json!(rest[..param_close].trim());
+        }
+        rest = &rest[param_close + PARAM_CLOSE.len()..];
+    }
+    Some(call)
 }
