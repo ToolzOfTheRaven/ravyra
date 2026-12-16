@@ -43,8 +43,13 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         );
     }
 
-    let mut content =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut content = std::fs::read_to_string(&path).map_err(|err| {
+        anyhow::anyhow!(
+            "reading {}: {err} — the file vanished or changed since the read. \
+             Re-read it, or use `write` to (re)create it.",
+            path.display()
+        )
+    })?;
 
     let mut applied = 0;
     for (i, op) in ops.iter().enumerate() {
@@ -53,6 +58,21 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         } else {
             "old_string".to_string()
         };
+        // P4: an empty anchor would match every position (`matches("")` counts
+        // all char boundaries) — reject it before that confusing count, and
+        // state that `edit` replaces text, it does not insert.
+        if op.old.is_empty() {
+            anyhow::bail!(
+                "{label} is empty — `edit` replaces existing text, it cannot insert at a position. \
+                 Use `write` for new files, or anchor on the surrounding non-empty text you want to keep."
+            );
+        }
+        if op.old == op.new {
+            anyhow::bail!(
+                "{label} equals new_string — this edit would change nothing. \
+                 Remove it from the batch or provide the intended replacement text."
+            );
+        }
         let matches = content.matches(op.old.as_str()).count();
         if matches == 0 {
             anyhow::bail!(miss_error(&path, &label, &op.old, &content));
@@ -193,6 +213,76 @@ fn verify_region(updated: &str, first_op: &EditOp) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::test_tool_context;
+
+    /// Write `content` into the temp dir and mark it read, so guards pass.
+    fn prep(ctx: &mut ToolContext, dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
+        let file = dir.join(name);
+        std::fs::write(&file, content).unwrap();
+        ctx.mark_read(&file);
+        file
+    }
+
+    #[test]
+    fn empty_old_string_is_rejected_with_insert_remedy() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "a.txt", "hello world\n");
+        let err = edit_file(
+            &mut ctx,
+            &json!({
+                "file_path": "a.txt", "old_string": "", "new_string": "x"
+            }),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("empty"), "names the problem: {msg}");
+        assert!(msg.contains("insert"), "explains why: {msg}");
+        assert!(msg.contains("write"), "offers the create remedy: {msg}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "hello world\n",
+            "content untouched"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unchanged_edit_is_rejected() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "b.txt", "same\n");
+        let err = edit_file(
+            &mut ctx,
+            &json!({
+                "file_path": "b.txt", "old_string": "same", "new_string": "same"
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("change nothing"),
+            "explains the no-op: {}",
+            err
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "same\n");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn vanished_file_error_offers_reread_remedy() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "c.txt", "gone soon\n");
+        std::fs::remove_file(&file).unwrap();
+        let err = edit_file(
+            &mut ctx,
+            &json!({
+                "file_path": "c.txt", "old_string": "gone", "new_string": "here"
+            }),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("vanished"), "names the problem: {msg}");
+        assert!(msg.contains("Re-read"), "offers recovery: {msg}");
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn parse_ops_accepts_single_pair() {

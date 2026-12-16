@@ -33,9 +33,26 @@ pub fn read_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     Ok(json!({"ok": true, "content": rendered}))
 }
 
-/// Read a file as text, failing with remedies for directories and binaries.
+/// Read a file as text, failing with remedies for missing files, directories
+/// and binaries (P3: every failure states the violated invariant and the
+/// one-step recovery).
 fn read_text_file(path: &std::path::Path) -> Result<String> {
-    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let dir = path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ".".to_string());
+            anyhow::bail!(
+                "{} does not exist. Check nearby paths with bash (`ls {dir}`), or create the file with `write`.",
+                path.display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", path.display()));
+        }
+    };
     if meta.is_dir() {
         anyhow::bail!(
             "{} is a directory, not a file. List it with bash (`ls {}`) and read individual files.",
@@ -134,6 +151,18 @@ fn cap_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::test_tool_context;
+
+    #[test]
+    fn missing_file_error_names_create_and_check_remedies() {
+        let (mut ctx, dir) = test_tool_context();
+        let err = read_file(&mut ctx, &json!({"file_path": "nope.txt"})).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("does not exist"), "names the problem: {msg}");
+        assert!(msg.contains("`write`"), "names the create remedy: {msg}");
+        assert!(msg.contains("ls "), "names the check remedy: {msg}");
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn window_renders_guttered_slice_from_offset() {

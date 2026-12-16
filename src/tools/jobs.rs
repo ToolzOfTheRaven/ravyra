@@ -44,7 +44,7 @@ fn list_jobs(ctx: &mut ToolContext) -> Result<Value> {
 
 /// Report one job's state and output tail; dead ids fail with the live ones.
 fn poll_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
-    let id = require_job_id(call)?;
+    let id = require_job_id(ctx, call)?;
     let job = get_job_mut(ctx, &id)?;
     let (running, exit_code) = job_status(job);
     Ok(json!({
@@ -58,7 +58,7 @@ fn poll_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
 
 /// Kill a running job (SIGKILL via std::process::Child::kill) and reap it.
 fn kill_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
-    let id = require_job_id(call)?;
+    let id = require_job_id(ctx, call)?;
     let job = get_job_mut(ctx, &id)?;
     let (running, _) = job_status(job);
     if running {
@@ -88,11 +88,15 @@ fn tail_output(path: &std::path::Path) -> String {
     format!("[... {hidden} earlier lines omitted ...]\n{tail}")
 }
 
-fn require_job_id(call: &Value) -> Result<String> {
-    call["job_id"]
-        .as_str()
-        .map(String::from)
-        .context("jobs poll/kill missing 'job_id'")
+/// Require a `job_id`, with the live job ids as the remedy (P3: the model
+/// can recover in one step without a separate `list` call).
+fn require_job_id(ctx: &ToolContext, call: &Value) -> Result<String> {
+    call["job_id"].as_str().map(String::from).with_context(|| {
+        format!(
+            "jobs poll/kill missing 'job_id' — known jobs: {}",
+            known_ids(ctx)
+        )
+    })
 }
 
 /// Fetch a job by id; unknown ids fail with the live job ids as remedy.
@@ -113,6 +117,7 @@ fn known_ids(ctx: &ToolContext) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::test_tool_context;
 
     #[test]
     fn tail_output_omits_earlier_lines() {
@@ -140,11 +145,30 @@ mod tests {
     }
 
     #[test]
-    fn missing_job_id_is_an_error() {
-        assert!(require_job_id(&json!({})).is_err());
+    fn missing_job_id_error_lists_known_ids() {
+        let (mut ctx, dir) = test_tool_context();
+        ctx.jobs.insert(
+            "job-7".to_string(),
+            super::super::JobRecord {
+                command: "sleep 1".to_string(),
+                child: std::process::Command::new("sleep")
+                    .arg("5")
+                    .spawn()
+                    .unwrap(),
+                out_path: std::env::temp_dir(),
+            },
+        );
+        let err = require_job_id(&ctx, &json!({})).unwrap_err();
+        assert!(
+            err.to_string().contains("job-7"),
+            "remedy names the live job: {}",
+            err
+        );
         assert_eq!(
-            require_job_id(&json!({"job_id": "job-1"})).unwrap(),
+            require_job_id(&ctx, &json!({"job_id": "job-1"})).unwrap(),
             "job-1"
         );
+        let _ = ctx.jobs.values_mut().next().map(|j| j.child.kill());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

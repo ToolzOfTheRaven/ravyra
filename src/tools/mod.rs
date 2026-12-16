@@ -64,6 +64,11 @@ impl ToolContext {
         let raw = call["file_path"]
             .as_str()
             .context("tool call missing 'file_path'")?;
+        // An empty path would silently resolve to the workdir itself, turning
+        // into a bizarre "is a directory" error three layers down (P3).
+        if raw.trim().is_empty() {
+            anyhow::bail!("'file_path' is empty — pass the path of the file to operate on");
+        }
         let path = Path::new(raw);
         Ok(if path.is_absolute() {
             path.to_path_buf()
@@ -100,6 +105,10 @@ pub(crate) fn render_guttered(text: &str, first_line: usize) -> String {
     out
 }
 
+/// Every tool name `dispatch` accepts — the single source of truth for the
+/// unknown-tool remedy, so the error can never drift from reality.
+const KNOWN_TOOLS: &[&str] = &["read", "write", "edit", "bash", "jobs", "remember"];
+
 /// Dispatch a parsed tool call to its implementation.
 pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let tool = call["tool"]
@@ -112,8 +121,28 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "bash" => bash::run_bash(ctx, call).await,
         "jobs" => jobs::run_jobs(ctx, call),
         "remember" => remember(ctx, call),
-        other => anyhow::bail!("unknown tool: {other}"),
+        // P3/P8: a typo'd or hallucinated tool name must carry the full valid
+        // list plus the closest match, so recovery is one step, not a guess.
+        other => anyhow::bail!(
+            "unknown tool: '{other}'. Available tools: {}.{}",
+            KNOWN_TOOLS.join(", "),
+            near_miss_hint(other)
+        ),
     }
+}
+
+/// Suggest the closest known tool when the given name is a near-miss
+/// (substring in either direction); empty string otherwise.
+fn near_miss_hint(given: &str) -> String {
+    if given.trim().is_empty() {
+        return String::new();
+    }
+    KNOWN_TOOLS
+        .iter()
+        .find(|known| given.contains(*known) || known.contains(given))
+        .map(|known| format!(" Did you mean `{known}`?"))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// JSON schema describing available tools, injected into the system prompt.
@@ -124,7 +153,7 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "tool": "read",
-            "description": "Read a text file as 1-based `cat -n` guttered output. Use for any file you may write or edit — write/edit fail on files not read this session. Directories and binaries fail with a bash remedy instead of garbage. Output is capped at 2000 lines or 50KB; truncation markers name the exact offset to continue from.",
+            "description": "Read a text file as 1-based `cat -n` guttered output. Use for any file you may write or edit — write/edit fail on files not read this session. Missing files fail with a remedy (check with `ls`, create with `write`); directories and binaries fail with a bash remedy instead of garbage. Output is capped at 2000 lines or 50KB; truncation markers name the exact offset to continue from.",
             "parameters": {
                 "file_path": "string, required — file to read (relative paths resolve against the working directory)",
                 "offset": "integer, default 1 — first line to return (1-based)",
@@ -141,7 +170,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "tool": "edit",
-            "description": "Exact string replacement in a file read this session. `old_string` must be copied verbatim from read output. Batch multiple disjoint replacements into one file in a single call via the `edits` array (saves turns). Fails closed: 0 matches (check whitespace, re-read) or multiple matches without replace_all (add context or set replace_all). Success returns the edited region with line numbers — no re-read needed.",
+            "description": "Exact string replacement in a file read this session. `old_string` must be copied verbatim from read output, and must be non-empty and differ from `new_string` — `edit` replaces existing text, it cannot insert at a position (use `write` for new files). Batch multiple disjoint replacements into one file in a single call via the `edits` array (saves turns). Fails closed: 0 matches (check whitespace, re-read) or multiple matches without replace_all (add context or set replace_all). Success returns the edited region with line numbers — no re-read needed.",
             "parameters": {
                 "file_path": "string, required — file to edit",
                 "old_string": "string, one of old_string/new_string or edits — exact text to replace, verbatim from read output",
@@ -152,7 +181,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "tool": "bash",
-            "description": "Run a shell command (`bash -c`) in a working directory that persists across calls — `cd` sticks, verify with `pwd`. No TTY: interactive commands hang until timeout, prefer non-interactive flags. stdout+stderr are combined into one output, head+tail-truncated with a marker; when truncated the full output is saved to a temp file and its path is returned as `full_output_path`. Timeout kills the command and returns partial output plus a remedy. Long-running commands: run_in_background=true returns a job_id immediately; manage jobs with the `jobs` tool.",
+            "description": "Run a shell command (`bash -c`, must be non-empty) in a working directory that persists across calls — `cd` sticks, verify with `pwd`. No TTY: interactive commands hang until timeout, prefer non-interactive flags. stdout+stderr are combined into one output, head+tail-truncated with a marker; when truncated the full output is saved to a temp file and its path is returned as `full_output_path`. Timeout kills the command and returns partial output plus a remedy. Long-running commands: run_in_background=true returns a job_id immediately; manage jobs with the `jobs` tool.",
             "parameters": {
                 "command": "string, required — shell command to run",
                 "timeout": "integer ms, default 120000, max 600000 — kill after this long",
@@ -161,7 +190,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "tool": "jobs",
-            "description": "List, poll or kill bash background jobs from this session. `list` shows every job with its running state, exit code and output tail; `poll` does the same for one job; `kill` terminates a running job. Unknown job_ids fail with the known ids as remedy.",
+            "description": "List, poll or kill bash background jobs from this session. `list` shows every job with its running state, exit code and output tail; `poll` does the same for one job; `kill` terminates a running job. Missing or unknown job_ids fail with the known ids as remedy.",
             "parameters": {
                 "action": "string, default 'list' — one of: list, poll, kill",
                 "job_id": "string, required for poll/kill — id returned by bash run_in_background"
@@ -218,9 +247,77 @@ fn remember(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         .context("writing memory")?;
     Ok(json!({"ok": true, "stored": fact}))
 }
+/// Build a throwaway ToolContext over a unique temp workdir for unit tests
+/// (no tempfile crate; the dir is the caller's to clean up).
+#[cfg(test)]
+pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
+    use crate::settings::Settings;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pixy-test-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = Config {
+        base_url: String::new(),
+        model: String::new(),
+        thinking: Default::default(),
+        vision: Default::default(),
+        model_supports_images: false,
+        workdir: dir.clone(),
+        home: dir.clone(),
+        initial_message: None,
+        settings: Settings::default(),
+    };
+    (ToolContext::new(config), dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unknown_tool_error_lists_valid_tools_and_suggests_near_miss() {
+        let (mut ctx, dir) = test_tool_context();
+        let err = dispatch(&mut ctx, &json!({"tool": "readdir"}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("read"), "names the near miss: {msg}");
+        assert!(msg.contains("write, edit"), "lists valid tools: {msg}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_without_near_miss_lists_valid_tools() {
+        let (mut ctx, dir) = test_tool_context();
+        let err = dispatch(&mut ctx, &json!({"tool": "glob"}))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Available tools"), "lists valid tools: {msg}");
+        assert!(
+            !msg.contains("Did you mean"),
+            "no misleading suggestion: {msg}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn empty_file_path_is_rejected_explicitly() {
+        let (mut ctx, dir) = test_tool_context();
+        let err = dispatch(&mut ctx, &json!({"tool": "read", "file_path": ""}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("'file_path' is empty"),
+            "explicit remedy: {}",
+            err
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn gutter_numbers_lines_from_first_line() {

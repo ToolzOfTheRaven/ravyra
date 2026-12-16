@@ -20,6 +20,13 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Run a bash command in the foreground, or start it as a background job.
 pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let command = call["command"].as_str().context("bash missing 'command'")?;
+    // An empty command would run the cwd preamble and nothing else, reporting
+    // a successful no-op — reject it before any side effect (P4).
+    if command.trim().is_empty() {
+        anyhow::bail!(
+            "'command' is empty — pass the shell command to run, e.g. {{\"tool\": \"bash\", \"command\": \"ls -la\"}}"
+        );
+    }
     let timeout_ms = call["timeout"]
         .as_u64()
         .unwrap_or(DEFAULT_TIMEOUT_MS)
@@ -191,4 +198,33 @@ fn temp_paths() -> (std::path::PathBuf, std::path::PathBuf) {
 /// Single-quote a string for safe embedding in a bash script.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_command_is_rejected_without_running_anything() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let err = run_bash(&mut ctx, &json!({"command": "   "}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("'command' is empty"),
+            "explicit remedy: {}",
+            err
+        );
+        assert!(
+            err.to_string().contains("bash"),
+            "shows the call shape: {}",
+            err
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("a'b"), r"'a'\''b'");
+    }
 }

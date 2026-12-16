@@ -251,8 +251,9 @@ no more, and (iii) failures carry the remedy, so recovery takes one step.
 - **read** — `cat -n` gutter, 1-based (gutters serve navigation/citation only;
   never address edits by line number — models miscount and lines shift).
   `offset`/`limit` with server-side defaults (2000 lines, 2000 chars/line).
-  Truncation markers name the exact retrieval offset. Directories and binaries
-  fail with a bash remedy instead of garbage bytes. A successful read marks
+  Truncation markers name the exact retrieval offset. Missing files fail with
+  a remedy (`ls` to check, `write` to create); directories and binaries fail
+  with a bash remedy instead of garbage bytes. A successful read marks
   the path in `ToolContext` read-state.
 - **write** — refuses to overwrite a file not read this session (P4); creates
   missing parent dirs; returns a receipt (path + byte count), never an echo of
@@ -262,25 +263,33 @@ no more, and (iii) failures carry the remedy, so recovery takes one step.
 - **edit** — exact string match (`old_string`/`new_string`) copied verbatim
   from read output; no line-number or diff-format addressing (evidence: models
   are terrible at line-number-addressed edits; removing flexible diff patching
-  in aider caused a 9× error increase). Read-before-edit enforced. 0 matches
-  → whitespace/stale-content check + re-read remedy; >1 matches → fail closed
-  with the occurrence count and both remedies (add surrounding context, or
-  `replace_all: true`). Success returns the edited region with gutters
-  (verify-by-return) so no verification re-read is needed.
+  in aider caused a 9× error increase). Read-before-edit enforced. Empty
+  `old_string` or `old_string == new_string` fail closed before any match
+  counting (an empty anchor matches every position; a no-op edit is waste).
+  0 matches → whitespace/stale-content check + re-read remedy; >1 matches →
+  fail closed with the occurrence count and both remedies (add surrounding
+  context, or `replace_all: true`). Success returns the edited region with
+  gutters (verify-by-return) so no verification re-read is needed.
 - **bash** — fresh shell per call, but the working directory persists (adopted
   via a trailing `pwd` capture); env vars, aliases and exit codes die with the
   process — the description says so, because models assume a continuous
-  session. stdout+stderr combined into one file in order (never split — a
-  failed build's errors interleave with warnings), exit code always reported.
-  Head+tail truncation (1000+500 lines) with a loud marker. Timeout default
-  120 s / max 600 s; expiry returns partial output plus the remedy (larger
-  timeout or `run_in_background`). No TTY: interactive commands (`vim`,
-  `git rebase -i`, plain `ssh`) hang until timeout — prefer non-interactive
-  flags. `run_in_background` returns a job handle immediately so long jobs
-  don't block the loop (turns are the loop's clock).
+  session. Empty `command` is rejected before running (a silent no-op would
+  read as success). stdout+stderr combined into one file in order (never
+  split — a failed build's errors interleave with warnings), exit code always
+  reported. Head+tail truncation (1000+500 lines) with a loud marker. Timeout
+  default 120 s / max 600 s; expiry returns partial output plus the remedy
+  (larger timeout or `run_in_background`). No TTY: interactive commands
+  (`vim`, `git rebase -i`, plain `ssh`) hang until timeout — prefer
+  non-interactive flags. `run_in_background` returns a job handle immediately
+  so long jobs don't block the loop (turns are the loop's clock).
 - **jobs** — list/poll/kill background jobs; a finished job reports its exit
-  code instead of an empty observation; unknown ids fail with the live ids as
-  remedy; output tails bounded like bash output.
+  code instead of an empty observation; missing *or* unknown ids fail with the
+  live ids as remedy; output tails bounded like bash output.
+
+Dispatch-level guards shared by all file tools: an empty or missing
+`file_path` is rejected explicitly (it would otherwise resolve to the
+workdir), and an unknown `tool` name fails with the full valid-tool list plus
+a near-miss suggestion — recovery for both is one step, not a guess.
 
 No `glob`/`grep` tool exists yet; `bash` covers search. If they are added they
 must return shaped, bounded output (paths, or line-numbered matches with a
