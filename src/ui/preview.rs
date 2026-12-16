@@ -107,12 +107,6 @@ impl PreviewOverlay {
         self.lines.len()
     }
 
-    /// Index of the first visible line (scroll position).
-    #[cfg(test)]
-    pub fn top(&self) -> usize {
-        self.top
-    }
-
     /// Move the viewport, clamped to `[0, max_top]`.
     fn scroll_by(&mut self, delta: isize) {
         let target = self.top as isize + delta;

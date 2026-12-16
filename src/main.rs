@@ -2,6 +2,7 @@ mod agent;
 mod compaction;
 mod config;
 mod llm;
+mod memory;
 mod models;
 mod plan;
 mod prompt;

@@ -18,7 +18,8 @@ use crate::compaction::{
 };
 use crate::config::Config;
 use crate::llm::{text_without_tool_call, tool_args_summary_of, LlmClient};
-use crate::models::ModelConfig;
+use crate::memory;
+use crate::models::{ModelConfig, VisionMode};
 use crate::prompt::system_prompt;
 use crate::session::Session;
 use crate::tools;
@@ -65,17 +66,36 @@ async fn one_shot(config: Config, message: String) -> Result<()> {
     conversation_loop(&client, &mut ctx, &mut session, policy).await
 }
 
-/// The system message for a session: persona + current tool schemas.
+/// The system message for a session: persona + tool schemas + durable
+/// memory facts + image capability note.
 fn system_message(config: &Config) -> Value {
     json!({
         "role": "system",
         "content": format!(
-            "{}\n\nAvailable tools:\n{}{}",
+            "{}\n\nAvailable tools:\n{}{}{}",
             system_prompt(&config.settings),
             tools::tool_schemas(),
+            memory_note(config),
             image_capability_note(config)
         ),
     })
+}
+
+/// Durable-memory section: the most recent facts stored via the `remember`
+/// tool in earlier sessions (the tool was write-only before Review M3).
+fn memory_note(config: &Config) -> String {
+    let facts = memory::load_recent_facts(&config.home);
+    if facts.is_empty() {
+        return String::new();
+    }
+    let mut note = String::from(
+        "\n\nDurable memory (facts stored via the remember tool in earlier sessions, most recent last):",
+    );
+    for fact in &facts {
+        note.push_str("\n- ");
+        note.push_str(fact);
+    }
+    note
 }
 
 /// Note about multimodal image input so the model knows how to use it.
@@ -154,8 +174,10 @@ pub async fn worker(
                 }
             }
             WorkerCommand::SetModel(cfg) => match worker.apply_model_config(cfg).await {
-                Ok(cfg) => {
-                    let _ = worker.events.send(UiEvent::ModelChanged(cfg.clone()));
+                Ok((cfg, supports_images)) => {
+                    let _ = worker
+                        .events
+                        .send(UiEvent::ModelChanged(cfg.clone(), supports_images));
                     let _ = worker.events.send(UiEvent::Note(format!(
                         "model config saved: {}",
                         cfg.summary()
@@ -221,11 +243,25 @@ impl Worker {
         self.cancel.store(false, Ordering::Relaxed);
     }
 
-    async fn apply_model_config(&mut self, cfg: ModelConfig) -> Result<ModelConfig> {
+    async fn apply_model_config(&mut self, cfg: ModelConfig) -> Result<(ModelConfig, bool)> {
         // Persist in config/home and update runtime client + tool context config.
         self.tools.config.apply_model_config(&cfg)?;
         self.client.set_model_config(&cfg);
-        Ok(self.client.model_config())
+        // The new model invalidates the old probe; re-probe so an Auto setting
+        // reflects the new model instead of staying stuck on stale data.
+        let probe = if matches!(cfg.vision, VisionMode::Auto) {
+            self.client.fetch_model_supports_images().await
+        } else {
+            None
+        };
+        self.client.set_vision_probe(probe);
+        self.tools.config.vision_probe = probe;
+        self.tools.config.model_supports_images =
+            crate::models::resolve_image_support(cfg.vision, probe);
+        Ok((
+            self.client.model_config(),
+            self.tools.config.model_supports_images,
+        ))
     }
 
     /// Swap in a saved transcript and re-seed the system message with the
@@ -254,14 +290,15 @@ impl Worker {
             let _ = self.events.send(UiEvent::Cancelled);
             return Ok(());
         }
-        let (user_text, image_paths) = parse_user_attachments(text);
-        let image_paths = match resolve_image_paths(&self.tools.config, &image_paths) {
-            Ok(paths) => paths,
-            Err(error) => {
-                let _ = self.events.send(UiEvent::Error(error.to_string()));
-                return Ok(());
-            }
-        };
+        let (user_text, candidates) = parse_user_attachments(text);
+        let (image_paths, unresolved) = resolve_image_paths(&self.tools.config, &candidates);
+        if !unresolved.is_empty() {
+            let _ = self.events.send(UiEvent::Note(format!(
+                "ignored unresolvable image reference(s): {}",
+                unresolved.join(", ")
+            )));
+        }
+        let user_text = effective_user_text(text, &user_text, &candidates, &image_paths);
         if !image_paths.is_empty() {
             let names = image_paths
                 .iter()
@@ -532,8 +569,13 @@ fn looks_like_image_path(s: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-fn resolve_image_paths(config: &Config, paths: &[String]) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
+/// Resolve attachment candidates leniently: existing files become paths,
+/// everything else is reported back as an unresolved reference. A filename
+/// *mentioned* in prose must never abort the user's turn (Review M1) — the
+/// caller surfaces unresolved refs as a transcript Note.
+fn resolve_image_paths(config: &Config, paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut resolved = Vec::new();
+    let mut unresolved = Vec::new();
     for raw in paths {
         let p = Path::new(raw);
         let full = if p.is_absolute() {
@@ -541,14 +583,28 @@ fn resolve_image_paths(config: &Config, paths: &[String]) -> Result<Vec<PathBuf>
         } else {
             config.workdir.join(p)
         };
-        let meta = std::fs::metadata(&full)
-            .with_context(|| format!("image not found: {}", full.display()))?;
-        if !meta.is_file() {
-            anyhow::bail!("image path is not a file: {}", full.display());
+        match std::fs::metadata(&full) {
+            Ok(meta) if meta.is_file() => resolved.push(full),
+            _ => unresolved.push(raw.clone()),
         }
-        out.push(full);
     }
-    Ok(out)
+    (resolved, unresolved)
+}
+
+/// Text actually sent to the model: the cleaned text, except when every
+/// token was an image ref that failed to resolve — then the original prose
+/// is kept so the turn is not reduced to an empty "analyze nothing" message.
+fn effective_user_text(
+    original: &str,
+    cleaned: &str,
+    candidates: &[String],
+    resolved: &[PathBuf],
+) -> String {
+    if cleaned.is_empty() && !candidates.is_empty() && resolved.is_empty() {
+        original.to_string()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
@@ -620,5 +676,133 @@ fn describe_tool(call: &Value) -> String {
         call["tool"].as_str().unwrap_or("?").to_string()
     } else {
         summary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    /// A Config over a unique temp dir (same pattern as the tool-layer tests).
+    fn temp_config() -> (Config, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "pixy-agent-test-{}-{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config {
+            base_url: String::new(),
+            model: String::new(),
+            thinking: Default::default(),
+            vision: Default::default(),
+            model_supports_images: false,
+            vision_probe: None,
+            workdir: dir.clone(),
+            home: dir.clone(),
+            initial_message: None,
+            settings: Settings::default(),
+        };
+        (config, dir)
+    }
+
+    #[test]
+    fn prose_mentioning_missing_images_keeps_the_turn() {
+        let (config, _dir) = temp_config();
+        let original = "rename logo.png to banner.png";
+        let (text, candidates) = parse_user_attachments(original);
+        let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
+        assert_eq!(candidates.len(), 2);
+        assert!(resolved.is_empty());
+        assert_eq!(
+            unresolved,
+            vec!["logo.png".to_string(), "banner.png".to_string()]
+        );
+        assert_eq!(text, original, "prose is kept verbatim");
+        assert_eq!(
+            effective_user_text(original, &text, &candidates, &resolved),
+            original
+        );
+    }
+
+    #[test]
+    fn existing_image_refs_resolve_and_prose_survives() {
+        let (config, dir) = temp_config();
+        std::fs::write(dir.join("shot.png"), "fake png").unwrap();
+        let (text, candidates) = parse_user_attachments("look at shot.png please");
+        let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
+        assert_eq!(resolved, vec![dir.join("shot.png")]);
+        assert!(unresolved.is_empty());
+        assert_eq!(text, "look at shot.png please");
+    }
+
+    #[test]
+    fn directories_are_unresolved_not_attached() {
+        let (config, dir) = temp_config();
+        std::fs::create_dir_all(dir.join("pics.png")).unwrap();
+        let (_, candidates) = parse_user_attachments("pics.png");
+        let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
+        assert!(resolved.is_empty());
+        assert_eq!(unresolved, vec!["pics.png".to_string()]);
+    }
+
+    #[test]
+    fn all_refs_unresolved_falls_back_to_original_text() {
+        let (config, _dir) = temp_config();
+        let original = "@missing.png";
+        let (text, candidates) = parse_user_attachments(original);
+        assert!(text.is_empty(), "an all-refs message strips to empty");
+        let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
+        assert!(resolved.is_empty());
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(
+            effective_user_text(original, &text, &candidates, &resolved),
+            original,
+            "a dead all-refs message keeps its original text instead of vanishing"
+        );
+    }
+
+    #[test]
+    fn resolved_all_refs_keeps_empty_text_for_the_analyze_prompt() {
+        let (config, dir) = temp_config();
+        std::fs::write(dir.join("real.png"), "x").unwrap();
+        let (text, candidates) = parse_user_attachments("real.png");
+        let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
+        assert!(unresolved.is_empty());
+        assert_eq!(
+            effective_user_text("real.png", &text, &candidates, &resolved),
+            "",
+            "build_user_message substitutes the analyze prompt for empty text"
+        );
+    }
+
+    #[test]
+    fn system_message_injects_stored_memory_facts() {
+        let (config, dir) = temp_config();
+        std::fs::write(
+            dir.join("memory.jsonl"),
+            "{\"fact\":\"Mike likes Berlin\"}\nnot json\n{\"nope\":true}\n{\"fact\":\"prefers dark themes\"}\n",
+        )
+        .unwrap();
+        let content = system_message(&config)["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(content.contains("Durable memory"), "section present");
+        assert!(content.contains("Mike likes Berlin"), "fact injected");
+        assert!(content.contains("prefers dark themes"), "latest included");
+        assert!(!content.contains("not json"), "malformed line skipped");
+    }
+
+    #[test]
+    fn system_message_omits_the_memory_section_without_facts() {
+        let (config, _dir) = temp_config();
+        let message = system_message(&config);
+        let content = message["content"].as_str().unwrap();
+        assert!(!content.contains("Durable memory"));
     }
 }

@@ -35,7 +35,19 @@ impl LlmClient {
         self.config.model = cfg.model.trim().to_string();
         self.config.thinking = cfg.thinking;
         self.config.vision = cfg.vision;
-        self.config.model_supports_images = matches!(cfg.vision, crate::models::VisionMode::On);
+        // A new model invalidates any earlier probe result; the worker
+        // re-probes right after and refreshes via set_vision_probe.
+        self.config.vision_probe = None;
+        self.config.model_supports_images =
+            crate::models::resolve_image_support(self.config.vision, None);
+    }
+
+    /// Record a fresh server probe for the current model and refresh the
+    /// resolved image-support flag through the shared vision rule.
+    pub fn set_vision_probe(&mut self, probe: Option<bool>) {
+        self.config.vision_probe = probe;
+        self.config.model_supports_images =
+            crate::models::resolve_image_support(self.config.vision, probe);
     }
 
     /// Current model configuration.
@@ -1128,6 +1140,7 @@ mod tests {
             thinking: crate::models::ThinkingMode::Off,
             vision: crate::models::VisionMode::Auto,
             model_supports_images: false,
+            vision_probe: None,
             workdir: std::env::current_dir().unwrap(),
             home: std::env::temp_dir(),
             initial_message: None,

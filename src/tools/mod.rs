@@ -198,12 +198,45 @@ pub fn tool_schemas() -> Value {
         },
         {
             "tool": "remember",
-            "description": "Persist a durable fact (decision, preference, fix) for future sessions. Use sparingly — only facts worth keeping, not transient state.",
+            "description": "Persist a durable fact (decision, preference, fix) for future sessions. The most recent stored facts are injected into the system prompt at every future session start. Use sparingly — only facts worth keeping, not transient state.",
             "parameters": {
                 "fact": "string, required — the durable fact to store"
             }
         }
     ])
+}
+
+/// Write bytes via a sibling temp file + atomic rename, so a failure mid-write
+/// never leaves the target half-written. The temp file is removed on error.
+/// Shared by `write` and `edit` so both mutation paths are crash-safe (P8).
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = sibling_tmp_path(path);
+    if let Err(err) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).context("writing via temp file");
+    }
+    Ok(())
+}
+
+/// Unique-ish sibling name for the temp file (same directory ⇒ same
+/// filesystem, so the rename stays atomic).
+fn sibling_tmp_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{:x}",
+        std::process::id(),
+        nanos()
+    ))
+}
+
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 /// Bound combined output head+tail with a loud, actionable marker
@@ -266,6 +299,7 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
         thinking: Default::default(),
         vision: Default::default(),
         model_supports_images: false,
+        vision_probe: None,
         workdir: dir.clone(),
         home: dir.clone(),
         initial_message: None,
@@ -277,6 +311,36 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Collect non-target file names in `dir` (for temp-leftover checks).
+    fn dir_entries(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "pixy-atomic-write-test-{}-{:x}",
+            std::process::id(),
+            nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("note.txt");
+        atomic_write(&target, b"old content").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old content");
+        atomic_write(&target, b"new content").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new content");
+        let leftovers: Vec<_> = dir_entries(&dir)
+            .into_iter()
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp leftovers: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[tokio::test]
     async fn unknown_tool_error_lists_valid_tools_and_suggests_near_miss() {

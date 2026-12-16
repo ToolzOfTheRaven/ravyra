@@ -13,6 +13,9 @@ pub struct Config {
     pub vision: VisionMode,
     /// Resolved capability for the current model (after startup probe/mode).
     pub model_supports_images: bool,
+    /// Most recent server probe for the current model's image capability
+    /// (None = never probed). Invalidated whenever the model config changes.
+    pub vision_probe: Option<bool>,
     pub workdir: PathBuf,
     pub home: PathBuf,
     pub initial_message: Option<String>,
@@ -50,8 +53,10 @@ impl Config {
             model,
             thinking,
             vision,
-            // Conservative default until startup probe runs (TUI probes /models).
-            model_supports_images: matches!(vision, VisionMode::On),
+            // Conservative default until startup probe runs (TUI probes /models);
+            // Auto with no probe yet resolves through the shared vision rule.
+            model_supports_images: models::resolve_image_support(vision, None),
+            vision_probe: None,
             workdir,
             home,
             initial_message: cli.message,
@@ -66,7 +71,10 @@ impl Config {
         self.model = cfg.model.trim().to_string();
         self.thinking = cfg.thinking;
         self.vision = cfg.vision;
-        self.model_supports_images = matches!(self.vision, models::VisionMode::On);
+        // A new model invalidates any earlier probe; the worker re-probes and
+        // refreshes both slots through the shared vision rule.
+        self.vision_probe = None;
+        self.model_supports_images = models::resolve_image_support(self.vision, None);
         Ok(())
     }
 
@@ -98,4 +106,47 @@ fn dirs_home() -> Result<PathBuf> {
     std::env::var("HOME")
         .map(PathBuf::from)
         .context("HOME environment variable not set")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_model_config_resets_the_probe_and_resolves_through_the_rule() {
+        let home = std::env::temp_dir().join(format!("pixy-cfg-m4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut config = Config {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            model: "m".to_string(),
+            thinking: ThinkingMode::Off,
+            vision: VisionMode::Auto,
+            model_supports_images: true,
+            vision_probe: Some(true),
+            workdir: home.clone(),
+            home: home.clone(),
+            initial_message: None,
+            settings: Settings::default(),
+        };
+
+        // Explicit On wins even without a probe; the stale probe is cleared.
+        let on = ModelConfig::new_with_vision(
+            "http://127.0.0.1:8080/v1",
+            "vision-model",
+            ThinkingMode::Off,
+            VisionMode::On,
+        );
+        config.apply_model_config(&on).unwrap();
+        assert!(config.model_supports_images);
+        assert_eq!(config.vision_probe, None);
+
+        // Auto with no probe resolves through the shared rule to unsupported.
+        let auto = ModelConfig::new("http://127.0.0.1:8080/v1", "auto-model", ThinkingMode::Off);
+        config.apply_model_config(&auto).unwrap();
+        assert!(!config.model_supports_images);
+        assert_eq!(config.vision_probe, None);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

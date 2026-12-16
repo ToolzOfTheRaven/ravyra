@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
-use super::{render_guttered, ToolContext};
+use super::{atomic_write, render_guttered, ToolContext};
 
 /// Lines of context shown around an edit in the verify-by-return payload.
 const CONTEXT_LINES: usize = 3;
@@ -91,7 +91,8 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         applied += matches;
     }
 
-    std::fs::write(&path, &content).with_context(|| format!("writing {}", path.display()))?;
+    atomic_write(&path, content.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
 
     Ok(json!({
         "ok": true,
@@ -221,6 +222,25 @@ mod tests {
         std::fs::write(&file, content).unwrap();
         ctx.mark_read(&file);
         file
+    }
+
+    #[test]
+    fn successful_edit_leaves_no_temp_files_next_to_the_target() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "b.txt", "hello world\n");
+        edit_file(
+            &mut ctx,
+            &json!({"file_path": "b.txt", "old_string": "hello", "new_string": "bye"}),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bye world\n");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp leftovers: {leftovers:?}");
     }
 
     #[test]

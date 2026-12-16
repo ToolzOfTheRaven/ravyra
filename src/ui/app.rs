@@ -50,8 +50,9 @@ pub enum UiEvent {
     Cancelled,
     /// Context was compacted mid-conversation (L2 summary or L1 prune).
     Compacted { tokens_freed: usize, note: String },
-    /// Active model configuration changed.
-    ModelChanged(ModelConfig),
+    /// Active model configuration changed; the bool is the freshly resolved
+    /// image-support flag (probe-aware, resolved worker-side).
+    ModelChanged(ModelConfig, bool),
     /// A note to show in the transcript.
     Note(String),
     /// An error occurred.
@@ -482,12 +483,12 @@ impl App {
                     glyphs::gear()
                 )));
             }
-            UiEvent::ModelChanged(cfg) => {
+            UiEvent::ModelChanged(cfg, supports_images) => {
                 self.model = cfg.model.clone();
                 self.base_url = Some(cfg.base_url.clone());
                 self.thinking = Some(cfg.thinking.label().to_string());
                 self.vision = cfg.vision;
-                self.model_supports_images = matches!(cfg.vision, crate::models::VisionMode::On);
+                self.model_supports_images = supports_images;
             }
             UiEvent::Note(text) => {
                 self.transcript.push(TranscriptItem::Note(text));
@@ -527,7 +528,7 @@ impl App {
             })
     }
 
-    /// Toggle expansion of the most recent tool card (`e` key).
+    /// Toggle expansion of the most recent tool card (Ctrl+T key).
     fn toggle_last_card(&mut self) {
         let last = self.transcript.iter().rev().find_map(|item| match item {
             TranscriptItem::Tool(card) => Some(card.id),
@@ -718,10 +719,6 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => self.handle_esc(),
-            KeyCode::Char('e') if self.input.is_empty() => {
-                self.toggle_last_card();
-                InputAction::None
-            }
             KeyCode::Char(c) => {
                 self.insert_at_cursor(&c.to_string());
                 InputAction::None
@@ -964,6 +961,13 @@ impl App {
             // Full write/edit preview overlay for the latest diff card (§4).
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.open_preview();
+                InputAction::None
+            }
+            // Keyboard path for the card toggle (click also toggles, §2).
+            // Was a bare `e` on an empty input line, which swallowed the
+            // first character of every message starting with "e".
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                self.toggle_last_card();
                 InputAction::None
             }
             // Cancel the last queued message (design notes §6).
@@ -2480,6 +2484,7 @@ shortcut: /model list · /model set <name> · /model url <local-url> · /themes 
 editing: Alt+Enter newline · Tab completes /commands and @paths\n\
          Ctrl+W kill word · Ctrl+A/E line start/end · Ctrl+P/N move lines\n\
          Ctrl+U clear · Ctrl+K cancel last queued · Ctrl+R edit last queued\n\
+         cards:   click a card to expand/collapse · Ctrl+T toggles the last one\n\
 preview: Ctrl+O opens the full write/edit preview (line numbers + syntax\n\
          highlighting) of the latest file change; arrows scroll, Esc closes\n\
 sessions: transcripts live in ~/.pixy/sessions/, each tagged with its working_dir";
@@ -2986,7 +2991,7 @@ mod tests {
             Some(TranscriptItem::Note(note)) => {
                 assert!(note.contains("no PLAN.md"), "unexpected note: {note}");
             }
-            other => panic!("expected a note, got something else"),
+            _other => panic!("expected a note, got something else"),
         }
     }
 
@@ -3005,7 +3010,7 @@ mod tests {
                 assert!(note.contains("[█████░░░░░] 50% (1/2)"), "note: {note}");
                 assert!(note.contains("Next step: \"two\""), "note: {note}");
             }
-            other => panic!("expected a note, got something else"),
+            _other => panic!("expected a note, got something else"),
         }
     }
 
@@ -3033,7 +3038,7 @@ mod tests {
             Some(TranscriptItem::Error(error)) => {
                 assert!(error.contains("usage: /plan"), "error: {error}");
             }
-            other => panic!("expected an error, got something else"),
+            _other => panic!("expected an error, got something else"),
         }
     }
 
@@ -3400,6 +3405,26 @@ mod tests {
         assert!(app.selection.is_some());
     }
 
+    /// Regression: a bare `e` used to toggle the last card and swallow the
+    /// first character of every message starting with "e".
+    #[test]
+    fn typing_e_into_empty_input_inserts_the_character() {
+        let mut app = tool_app("e-key-types", 13);
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.input, "e", "bare e must type, not toggle a card");
+        assert!(!card_expanded(&app, 13), "no card may collapse on typing");
+    }
+
+    #[test]
+    fn ctrl_t_toggles_the_last_tool_card() {
+        let mut app = tool_app("ctrl-t-toggle", 15);
+        assert!(!card_expanded(&app, 15));
+        app.handle_key(ctrl(KeyCode::Char('t')));
+        assert!(card_expanded(&app, 15), "Ctrl+T expands the last card");
+        app.handle_key(ctrl(KeyCode::Char('t')));
+        assert!(!card_expanded(&app, 15), "Ctrl+T toggles it back");
+    }
+
     fn ctrl(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::CONTROL)
     }
@@ -3485,6 +3510,7 @@ mod tests {
             thinking: ThinkingMode::Off,
             vision: crate::models::VisionMode::Auto,
             model_supports_images: false,
+            vision_probe: None,
             workdir: workdir.to_path_buf(),
             home: home.to_path_buf(),
             initial_message: None,

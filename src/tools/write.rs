@@ -20,7 +20,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
-use super::ToolContext;
+use super::{atomic_write, ToolContext};
 
 /// Create or overwrite a file with full content.
 pub fn write_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
@@ -89,38 +89,6 @@ fn ensure_parent_dir(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Write bytes via a sibling temp file + atomic rename, so a failure mid-write
-/// never leaves the target half-written. The temp file is removed on error.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = sibling_tmp_path(path);
-    if let Err(err) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err).context("writing via temp file");
-    }
-    Ok(())
-}
-
-/// Unique-ish sibling name for the temp file (same directory ⇒ same
-/// filesystem, so the rename stays atomic).
-fn sibling_tmp_path(path: &Path) -> std::path::PathBuf {
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
-    path.with_file_name(format!(
-        ".{file_name}.tmp-{}-{:x}",
-        std::process::id(),
-        nanos()
-    ))
-}
-
-fn nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +112,7 @@ mod tests {
             thinking: Default::default(),
             vision: Default::default(),
             model_supports_images: false,
+            vision_probe: None,
             workdir: dir.clone(),
             home: dir.clone(),
             initial_message: None,

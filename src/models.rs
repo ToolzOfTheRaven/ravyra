@@ -43,6 +43,18 @@ impl VisionMode {
     }
 }
 
+/// Resolve the effective image-support flag from the user's explicit setting
+/// and an optional server probe result. This is the single vision rule used
+/// everywhere: explicit On/Off always wins; Auto trusts the most recent
+/// probe and falls back to unsupported when nothing has been probed yet.
+pub fn resolve_image_support(vision: VisionMode, probe: Option<bool>) -> bool {
+    match vision {
+        VisionMode::On => true,
+        VisionMode::Off => false,
+        VisionMode::Auto => probe.unwrap_or(false),
+    }
+}
+
 /// Thinking/reasoning effort for models that support it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,6 +203,21 @@ pub fn is_local_base_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_vision_modes_win_regardless_of_probe() {
+        assert!(resolve_image_support(VisionMode::On, Some(false)));
+        assert!(resolve_image_support(VisionMode::On, None));
+        assert!(!resolve_image_support(VisionMode::Off, Some(true)));
+        assert!(!resolve_image_support(VisionMode::Off, None));
+    }
+
+    #[test]
+    fn auto_vision_follows_the_probe_and_defaults_to_unsupported() {
+        assert!(resolve_image_support(VisionMode::Auto, Some(true)));
+        assert!(!resolve_image_support(VisionMode::Auto, Some(false)));
+        assert!(!resolve_image_support(VisionMode::Auto, None));
+    }
 
     #[test]
     fn missing_file_returns_none() {

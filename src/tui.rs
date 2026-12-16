@@ -133,16 +133,18 @@ async fn event_loop(
     let server_context = client.fetch_context_window().await;
     let context_window = compaction::resolve_context_window(server_context);
 
-    // Resolve image/vision capability: explicit setting wins, else probe /models.
-    let model_supports_images = match config.vision {
-        crate::models::VisionMode::On => true,
-        crate::models::VisionMode::Off => false,
-        crate::models::VisionMode::Auto => {
-            client.fetch_model_supports_images().await.unwrap_or(false)
-        }
+    // Resolve image/vision capability through the single rule in models.rs:
+    // explicit On/Off wins without a probe; Auto probes /models once and the
+    // result is stored so a later model switch can invalidate it.
+    let vision_probe = if matches!(config.vision, crate::models::VisionMode::Auto) {
+        client.fetch_model_supports_images().await
+    } else {
+        None
     };
     let mut config = config;
-    config.model_supports_images = model_supports_images;
+    config.vision_probe = vision_probe;
+    config.model_supports_images =
+        crate::models::resolve_image_support(config.vision, vision_probe);
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();

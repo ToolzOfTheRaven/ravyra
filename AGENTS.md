@@ -119,6 +119,8 @@ src/
   llm.rs        LlmClient: OpenAI-compatible SSE streaming client,
                 ```tool block extraction, text_without_tool_call,
                 fetch_context_window() + parse_context_window()
+  memory.rs     durable-facts loader: recent memory.jsonl entries for
+                system-prompt injection at session start
   tools/
     mod.rs    registry: dispatch() match, ToolContext (config + in-session
               read-state + persistent cwd + bg jobs), tool_schemas(), shared
@@ -543,8 +545,9 @@ aspirational.
   it resets every agent run and keys on canonicalized paths. A file changed by
   another process between read and edit is not detected.
 - Memory (`remember` tool) is append-only JSONL at `~/.pixy/memory.jsonl`;
-  there is no recall/search tool yet, and memory is not injected into the
-  prompt yet either.
+  the most recent 20 facts (each capped at 500 chars) are injected into the
+  system prompt at session start (`src/memory.rs`), but there is no
+  recall/search tool over older entries yet.
 - Persona lives in `prompt.rs`. It is intentionally flirty/uncensored; keep the
   agent-engineering rules below the persona text intact when editing.
 
@@ -552,7 +555,8 @@ aspirational.
 
 In rough priority order:
 
-1. Recall tool + memory injection into the system prompt.
+1. Recall/search tool over stored memory (session-start prompt injection
+   is done — `src/memory.rs`).
 2. Session resume via CLI flag (`--session <path>`); the TUI `/sessions`
    picker already resumes sessions scoped to the current workdir.
 3. Native OpenAI function-calling as a fallback when the model supports it.
