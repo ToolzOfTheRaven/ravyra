@@ -133,7 +133,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "tool": "write",
-            "description": "Create or fully overwrite a file; parent directories are created. Prefer `edit` for partial changes (cheaper and safer). Overwriting an existing file requires reading it this session, or the call fails closed.",
+            "description": "Create or fully overwrite a file; parent directories are created. Prefer `edit` for partial changes (cheaper and safer). Overwriting an existing file requires reading it this session, or the call fails closed. Writing content identical to what is on disk is a no-op (receipt says unchanged: true). Text only — content with NUL bytes fails; use bash for binary files.",
             "parameters": {
                 "file_path": "string, required — file to create/overwrite",
                 "content": "string, required — full new file content"
