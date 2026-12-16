@@ -33,6 +33,8 @@ pub enum WorkerCommand {
     Message(String),
     /// Apply and persist a new local model configuration.
     SetModel(ModelConfig),
+    /// Turn planning mode on or off for this worker lifetime.
+    SetPlanMode(bool),
     /// Replace the live session with a saved transcript for this workdir.
     RestoreSession(Session),
     /// Fetch available models from the configured local inference server.
@@ -99,6 +101,9 @@ struct Worker {
     /// Compaction policy for the context window; `None` when the window is
     /// too small for the margin math (compaction disabled, doc §5.8).
     policy: Option<CompactionPolicy>,
+    /// Planning mode: when on, every model call gets the planning
+    /// instructions plus a fresh PLAN.md reminder (transient, not persisted).
+    plan_mode: bool,
     events: mpsc::UnboundedSender<UiEvent>,
     cancel: Arc<AtomicBool>,
     /// Messages that arrived while a turn was running.
@@ -120,6 +125,7 @@ pub async fn worker(
         tools: ToolContext::new(config),
         session,
         policy: CompactionPolicy::for_window(context_window),
+        plan_mode: false,
         events,
         cancel: Arc::new(AtomicBool::new(false)),
         inbox: VecDeque::new(),
@@ -161,6 +167,15 @@ pub async fn worker(
                     )));
                 }
             },
+            WorkerCommand::SetPlanMode(enabled) => {
+                worker.plan_mode = enabled;
+                let note = if enabled {
+                    "planning mode ON — PLAN.md reminders will accompany every turn".to_string()
+                } else {
+                    "planning mode OFF".to_string()
+                };
+                let _ = worker.events.send(UiEvent::Note(note));
+            }
             WorkerCommand::RestoreSession(session) => worker.restore_session(session),
             WorkerCommand::ListModels => match worker.client.fetch_models().await {
                 Ok(models) if models.is_empty() => {
@@ -269,6 +284,22 @@ impl Worker {
         self.streaming_conversation().await
     }
 
+    /// Messages for the next model call: the session plus a transient
+    /// `<plan_reminder>` while planning mode is on. The reminder is never
+    /// appended to the session, so the JSONL transcript stays clean.
+    fn request_messages(&self) -> Vec<Value> {
+        let mut messages = self.session.messages.clone();
+        if !self.plan_mode {
+            return messages;
+        }
+        let plan_file = crate::plan::load(&self.tools.config.workdir).ok().flatten();
+        messages.push(json!({
+            "role": "user",
+            "content": crate::plan::reminder(plan_file.as_deref()),
+        }));
+        messages
+    }
+
     /// Tool loop with streaming: deltas go to the UI as they arrive.
     async fn streaming_conversation(&mut self) -> Result<()> {
         for _ in 0..MAX_TOOL_ROUNDS {
@@ -286,9 +317,10 @@ impl Worker {
             }
             let stream_events = self.events.clone();
             let cancel = self.cancel.clone();
+            let request_messages = self.request_messages();
             let turn = self
                 .client
-                .chat_stream(&self.session.messages, &cancel, move |delta: &str| {
+                .chat_stream(&request_messages, &cancel, move |delta: &str| {
                     let _ = stream_events.send(UiEvent::Delta(delta.to_string()));
                 })
                 .await?;

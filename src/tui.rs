@@ -205,6 +205,9 @@ async fn event_loop(
                         InputAction::SetModel(cfg) => {
                             let _ = cmd_tx.send(WorkerCommand::SetModel(cfg));
                         }
+                        InputAction::SetPlanMode(enabled) => {
+                            let _ = cmd_tx.send(WorkerCommand::SetPlanMode(enabled));
+                        }
                         InputAction::ListModels => {
                             let _ = cmd_tx.send(WorkerCommand::ListModels);
                         }

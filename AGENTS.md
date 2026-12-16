@@ -28,7 +28,7 @@ cargo build            # debug build (must stay warning-free-ish; see Convention
 cargo build --release  # release binary at target/release/pixy
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal is restored)
-cargo test             # 98 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, compaction.rs, tools/, ui/)
+cargo test             # 196 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, plan.rs, compaction.rs, tools/, ui/)
 cargo fmt              # rustfmt is available
 cargo clippy           # clippy is available
 ```
@@ -112,6 +112,9 @@ src/
   models.rs     ModelConfig + ThinkingMode, local-only URL validation,
                 YAML load/save in ~/.pixy/models.yaml
   prompt.rs     system_prompt(&Settings) template fn (persona + tool rules)
+  plan.rs       planning mode: PLAN.md parser (checkbox steps + objective),
+                progress bar/status, `<plan_reminder>` builder, planning
+                instructions; loaded per turn while `/plan on` is active
   settings.rs   Settings (user + pixy profiles) persisted as settings.yaml
   llm.rs        LlmClient: OpenAI-compatible SSE streaming client,
                 ```tool block extraction, text_without_tool_call,
@@ -451,6 +454,11 @@ aspirational.
   `/sessions` opens the same style of picker, showing only sessions recorded
   with the current working directory; Enter resumes, arrows navigate, Esc
   cancels. `/sessions list` prints the folder's sessions as a transcript note.
+- `/plan on|off|status` toggles planning mode (`src/plan.rs` +
+  `WorkerCommand::SetPlanMode`): while on, every model call gets a transient
+  (never persisted) `<plan_reminder>` user message carrying the planning
+  instructions plus the freshly parsed PLAN.md state from the workdir; `/plan`
+  alone prints the progress bar, percentage and next step as a transcript note.
 - Layered Esc semantics: dismiss dialog > cancel stream > clear/blur input.
 - MAY (not implemented): vi/emacs editing modes.
 

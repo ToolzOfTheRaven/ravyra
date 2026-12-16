@@ -242,6 +242,8 @@ pub enum InputAction {
     None,
     Send(String),
     SetModel(ModelConfig),
+    /// Turn planning mode on/off in the agent worker.
+    SetPlanMode(bool),
     ListModels,
     /// Swap the agent worker onto a saved session for this workdir.
     RestoreSession(Session),
@@ -1091,6 +1093,36 @@ impl App {
         let (name, rest) = text.split_once(' ').unwrap_or((text, ""));
         let arg = rest.trim();
         match name {
+            "/plan" => match arg.to_ascii_lowercase().as_str() {
+                "" | "status" => {
+                    match crate::plan::load(&self.workdir) {
+                        Ok(Some(content)) => {
+                            let plan = crate::plan::parse(&content);
+                            let note = if plan.steps.is_empty() {
+                                "plan status: PLAN.md exists but has no checkbox steps yet"
+                                    .to_string()
+                            } else {
+                                format!("plan status:\n{}", plan.status_line())
+                            };
+                            self.transcript.push(TranscriptItem::Note(note));
+                        }
+                        Ok(None) => self.transcript.push(TranscriptItem::Note(
+                            "plan status: no PLAN.md in this folder yet".to_string(),
+                        )),
+                        Err(error) => self.transcript.push(TranscriptItem::Error(format!(
+                            "could not read PLAN.md: {error}"
+                        ))),
+                    }
+                    Some(InputAction::None)
+                }
+                "on" | "off" => Some(InputAction::SetPlanMode(arg.eq_ignore_ascii_case("on"))),
+                _ => {
+                    self.transcript.push(TranscriptItem::Error(
+                        "usage: /plan {on|off|status}".to_string(),
+                    ));
+                    Some(InputAction::None)
+                }
+            },
             "/quit" => Some(InputAction::Quit),
             "/clear" => {
                 self.transcript.clear();
@@ -2429,12 +2461,16 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show the key & command help"),
     ("/clear", "wipe the transcript"),
     ("/model", "open the local model settings dialog"),
+    ("/plan", "PLAN.md planning mode: on | off | status"),
     ("/sessions", "restore a session for this folder"),
     ("/themes", "open the color theme picker dialog"),
     ("/quit", "leave the harness"),
 ];
 
-const HELP_TEXT: &str = "commands: /help /clear /model /sessions /themes /quit\n\
+const HELP_TEXT: &str = "commands: /help /clear /model /plan /sessions /themes /quit\n\
+plan:    /plan on|off toggles planning mode; while on, PLAN.md in the\n\
+         workdir is re-read every turn and injected as a plan reminder.\n\
+         /plan (or /plan status) shows the current progress\n\
 dialogs:  /model opens the local-model form (url, name, thinking) · /themes opens the theme picker\n\
           /sessions lists saved conversations for this folder; Enter resumes the highlighted one\n\
           Enter saves · Esc cancels · arrows/Tab navigate; all show the current values\n\
@@ -2922,6 +2958,85 @@ mod tests {
         path
     }
 
+    /// A fresh empty workdir, optionally seeded with PLAN.md content.
+    fn temp_workdir(tag: &str, plan: Option<&str>) -> PathBuf {
+        let dir = temp_home(&format!("{tag}-workdir"));
+        if let Some(content) = plan {
+            std::fs::write(dir.join(crate::plan::PLAN_FILE), content).expect("write PLAN.md");
+        }
+        dir
+    }
+
+    fn plan_app(tag: &str, plan: Option<&str>) -> App {
+        App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            temp_workdir(tag, plan),
+            temp_home(tag),
+            None,
+        )
+    }
+
+    #[test]
+    fn plan_command_status_without_file_notes_missing_plan() {
+        let mut app = plan_app("plan-status-none", None);
+        assert!(matches!(app.run_command("/plan"), Some(InputAction::None)));
+        match app.transcript.last() {
+            Some(TranscriptItem::Note(note)) => {
+                assert!(note.contains("no PLAN.md"), "unexpected note: {note}");
+            }
+            other => panic!("expected a note, got something else"),
+        }
+    }
+
+    #[test]
+    fn plan_command_status_with_file_shows_progress() {
+        let mut app = plan_app(
+            "plan-status-file",
+            Some("**Objective:** half\n- [x] one\n- [ ] two\n"),
+        );
+        assert!(matches!(
+            app.run_command("/plan status"),
+            Some(InputAction::None)
+        ));
+        match app.transcript.last() {
+            Some(TranscriptItem::Note(note)) => {
+                assert!(note.contains("[█████░░░░░] 50% (1/2)"), "note: {note}");
+                assert!(note.contains("Next step: \"two\""), "note: {note}");
+            }
+            other => panic!("expected a note, got something else"),
+        }
+    }
+
+    #[test]
+    fn plan_command_on_off_maps_to_set_plan_mode() {
+        let mut app = plan_app("plan-toggle", None);
+        assert!(matches!(
+            app.run_command("/plan on"),
+            Some(InputAction::SetPlanMode(true))
+        ));
+        assert!(matches!(
+            app.run_command("/plan off"),
+            Some(InputAction::SetPlanMode(false))
+        ));
+    }
+
+    #[test]
+    fn plan_command_unknown_arg_is_usage_error() {
+        let mut app = plan_app("plan-bad-arg", None);
+        assert!(matches!(
+            app.run_command("/plan bogus"),
+            Some(InputAction::None)
+        ));
+        match app.transcript.last() {
+            Some(TranscriptItem::Error(error)) => {
+                assert!(error.contains("usage: /plan"), "error: {error}");
+            }
+            other => panic!("expected an error, got something else"),
+        }
+    }
+
     fn type_command(app: &mut App, command: &str) {
         app.input = command.to_string();
         app.cursor = app.input.len();
@@ -3140,11 +3255,11 @@ mod tests {
         let mut app = palette_app("palette-tab");
         app.input = "/".to_string();
         app.cursor = 1;
-        // Alphabetized: /clear, /help, /model, /quit, /sessions, /themes.
-        for _ in 0..5 {
+        // Alphabetized: /clear, /help, /model, /plan, /quit, /sessions, /themes.
+        for _ in 0..6 {
             app.handle_key(key(KeyCode::Down));
         }
-        assert_eq!(app.palette_sel, 5); // /themes
+        assert_eq!(app.palette_sel, 6); // /themes
 
         assert!(matches!(
             app.handle_key(key(KeyCode::Tab)),

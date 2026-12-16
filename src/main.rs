@@ -3,6 +3,7 @@ mod compaction;
 mod config;
 mod llm;
 mod models;
+mod plan;
 mod prompt;
 mod session;
 mod settings;
