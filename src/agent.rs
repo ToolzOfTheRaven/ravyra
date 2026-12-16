@@ -439,12 +439,14 @@ fn build_diff(call: &Value, old: Option<String>) -> Option<ToolDiff> {
     if !matches!(tool, "edit" | "write") {
         return None;
     }
+    let path = call["file_path"].as_str()?.to_string();
     let new = match tool {
         "edit" => call["new_string"].as_str()?.to_string(),
         "write" => call["content"].as_str()?.to_string(),
         _ => return None,
     };
     Some(ToolDiff {
+        path,
         old: old.unwrap_or_default(),
         new,
     })

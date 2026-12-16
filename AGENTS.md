@@ -410,7 +410,12 @@ aspirational.
   status glyph; states queued → running (spinner + elapsed) → ok | error with a
   one-line result summary.
 - MUST truncate large outputs with an expand hint; file edits render as diffs
-  (`ToolDiff` old/new, −red/+green).
+  (`ToolDiff` old/new, −red/+green; the diff carries the mutated `path`).
+- Ctrl+O on a diff-carrying card opens the full-file preview overlay
+  (`ui/preview.rs`): complete edited/new text with a line-number gutter and
+  syntect highlighting (language from the file extension), scrollable with
+  ↑/↓/PgUp/PgDn/Home/End/wheel, dismissed with Esc or Ctrl+O. The overlay owns
+  all keys while open (layered Esc semantics).
 - Tools run immediately; there is no approval gate for side-effectful calls.
   (The old inline approval modal was removed by design.)
 - Cards are drawn as plain ratatui `Line`s with box-drawing glyphs

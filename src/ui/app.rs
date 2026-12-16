@@ -17,7 +17,7 @@ use ratatui::{
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{glyphs, markdown, settings_dialog, theme, widgets, wrap};
+use super::{glyphs, markdown, preview, settings_dialog, theme, widgets, wrap};
 use crate::compaction;
 use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
@@ -58,8 +58,11 @@ pub enum UiEvent {
     Error(String),
 }
 
-/// Old/new text of a file edit, for diff rendering.
+/// Old/new text of a file edit, for diff rendering. `path` names the mutated
+/// file so the full-preview overlay can derive language + title.
+#[derive(Clone)]
 pub struct ToolDiff {
+    pub path: String,
     pub old: String,
     pub new: String,
 }
@@ -254,6 +257,8 @@ pub struct App {
     home: PathBuf,
     /// Interactive /model or /themes dialog, when one is open.
     dialog: Option<settings_dialog::SettingsDialog>,
+    /// Full write/edit preview overlay (Ctrl+O), when one is open.
+    preview: Option<preview::PreviewOverlay>,
     /// Theme active when the dialog opened, restored when it is cancelled.
     opening_theme: Option<theme::ThemeName>,
     state: AgentState,
@@ -332,6 +337,7 @@ impl App {
             thinking: Some(thinking.label().to_string()),
             home,
             dialog: None,
+            preview: None,
             opening_theme: None,
             workdir: workdir.clone(),
             state: AgentState::Idle,
@@ -640,6 +646,12 @@ impl App {
     /// Wheel routing (§2): over the input pane pages editor history,
     /// anywhere else it scrolls the transcript scrollback.
     pub fn handle_wheel(&mut self, row: u16, up: bool) {
+        // An open preview overlay owns the wheel: it scrolls the file view.
+        if let Some(mut overlay) = self.preview.take() {
+            overlay.scroll_wheel(if up { -1 } else { 1 });
+            self.preview = Some(overlay);
+            return;
+        }
         if row >= self.input_area.y && row < self.input_area.bottom() {
             if up {
                 self.history_prev();
@@ -689,6 +701,11 @@ impl App {
 
     /// Translate a key press into an input action and UI state change.
     pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
+        // An open preview overlay owns every key (layered Esc: dismiss it
+        // before dialogs, streams or the input line).
+        if self.preview.is_some() {
+            return self.handle_preview_key(key);
+        }
         // An open settings dialog owns every key (layered Esc: dismiss it
         // before cancelling the stream or clearing the input).
         if self.dialog.is_some() {
@@ -774,6 +791,40 @@ impl App {
             }
             _ => InputAction::None,
         }
+    }
+
+    /// Route a key to the open preview overlay. Esc / Ctrl+C / Ctrl+O close
+    /// it; everything else scrolls or is ignored (the overlay owns all keys).
+    fn handle_preview_key(&mut self, key: KeyEvent) -> InputAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc
+            || (ctrl && matches!(key.code, KeyCode::Char('c' | 'C' | 'o' | 'O')))
+        {
+            self.preview = None;
+            return InputAction::None;
+        }
+        if let Some(mut overlay) = self.preview.take() {
+            match overlay.handle_key(key.code) {
+                preview::PreviewAction::Continue => {
+                    self.preview = Some(overlay);
+                }
+                preview::PreviewAction::Closed => self.preview = None,
+            }
+        }
+        InputAction::None
+    }
+
+    /// Open the full preview of the most recent tool card that carries a
+    /// write/edit diff (Ctrl+O). No-op when there is nothing to preview.
+    fn open_preview(&mut self) {
+        let target = self.transcript.iter().rev().find_map(|item| match item {
+            TranscriptItem::Tool(card) if card.diff.is_some() => Some(card),
+            _ => None,
+        });
+        let Some(card) = target else { return };
+        let diff = card.diff.clone().expect("checked above");
+        let tool = card.tool.clone();
+        self.preview = Some(preview::PreviewOverlay::new(&tool, &diff));
     }
 
     /// Route a key to the open settings dialog and apply its result.
@@ -908,6 +959,11 @@ impl App {
     fn handle_control_key(&mut self, key: KeyEvent) -> InputAction {
         match key.code {
             KeyCode::Char('c') => InputAction::Quit,
+            // Full write/edit preview overlay for the latest diff card (§4).
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                self.open_preview();
+                InputAction::None
+            }
             // Cancel the last queued message (design notes §6).
             KeyCode::Char('k') => {
                 self.queue.pop();
@@ -1560,6 +1616,9 @@ impl App {
         if let Some(dialog) = &self.dialog {
             dialog.draw(frame, chunks[1]);
         }
+        if let Some(overlay) = &self.preview {
+            overlay.draw(frame, chunks[1]);
+        }
     }
 
     /// The tool currently running (or queued), for the status bar (§5).
@@ -1773,6 +1832,16 @@ impl App {
                     )],
                 ));
             }
+            if card.diff.is_some() {
+                lines.push(Self::card_row(
+                    &box_,
+                    width,
+                    vec![Span::styled(
+                        "… full file preview — `^O` to open".to_string(),
+                        theme::tool_text(),
+                    )],
+                ));
+            }
             lines.push(bottom);
             return lines;
         }
@@ -1805,6 +1874,17 @@ impl App {
                     vec![Span::styled(
                         format!("+{}", truncate_chars(line, width.saturating_sub(5))),
                         theme::ok_text(),
+                    )],
+                ));
+            }
+            let total = diff.new.lines().count();
+            if total > 20 {
+                lines.push(Self::card_row(
+                    &box_,
+                    width,
+                    vec![Span::styled(
+                        format!("… {} more lines — `^O` for the full preview", total - 20),
+                        theme::tool_text(),
                     )],
                 ));
             }
@@ -2364,6 +2444,8 @@ shortcut: /model list · /model set <name> · /model url <local-url> · /themes 
 editing: Alt+Enter newline · Tab completes /commands and @paths\n\
          Ctrl+W kill word · Ctrl+A/E line start/end · Ctrl+P/N move lines\n\
          Ctrl+U clear · Ctrl+K cancel last queued · Ctrl+R edit last queued\n\
+preview: Ctrl+O opens the full write/edit preview (line numbers + syntax\n\
+         highlighting) of the latest file change; arrows scroll, Esc closes\n\
 sessions: transcripts live in ~/.pixy/sessions/, each tagged with its working_dir";
 
 /// First line of `text`, truncated with an ellipsis past `max` chars.
@@ -3201,6 +3283,84 @@ mod tests {
         app.handle_mouse_up(20, 1);
         assert!(!card_expanded(&app, 9));
         assert!(app.selection.is_some());
+    }
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    /// App whose transcript ends with a write card carrying a diff.
+    fn diff_app(tag: &str) -> App {
+        let mut app = tool_app(tag, 11);
+        let card = app
+            .transcript
+            .last_mut()
+            .and_then(|item| match item {
+                TranscriptItem::Tool(card) => Some(card),
+                _ => None,
+            })
+            .expect("tool_app seeds one tool card");
+        card.tool = "write".to_string();
+        card.diff = Some(ToolDiff {
+            path: "game.py".to_string(),
+            old: String::new(),
+            new: "def main():\n    print('hi')\n".to_string(),
+        });
+        app
+    }
+
+    #[test]
+    fn ctrl_o_opens_full_preview_of_latest_diff_card() {
+        let mut app = diff_app("preview-open");
+        assert!(matches!(
+            app.handle_key(ctrl(KeyCode::Char('o'))),
+            InputAction::None
+        ));
+        let overlay = app.preview.as_ref().expect("overlay opened");
+        assert_eq!(overlay.path(), "game.py");
+        assert_eq!(overlay.line_count(), 2);
+    }
+
+    #[test]
+    fn ctrl_o_without_any_diff_is_a_noop() {
+        let mut app = tool_app("preview-noop", 12);
+        app.handle_key(ctrl(KeyCode::Char('o')));
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn preview_overlay_owns_keys_and_esc_closes_it() {
+        let mut app = diff_app("preview-esc");
+        app.handle_key(ctrl(KeyCode::Char('o')));
+        // While open, plain chars scroll/no-op — they never reach the input.
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(app.input.is_empty());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.preview.is_none());
+        // And after closing, typing works again.
+        app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(app.input, "h");
+    }
+
+    #[test]
+    fn ctrl_o_again_toggles_nothing_while_overlay_owns_keys() {
+        let mut app = diff_app("preview-ctrl-o-close");
+        app.handle_key(ctrl(KeyCode::Char('o')));
+        assert!(app.preview.is_some());
+        // Ctrl+O while open dismisses (layered dismiss), like the dialogs.
+        app.handle_key(ctrl(KeyCode::Char('o')));
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn wheel_scrolls_the_overlay_not_the_transcript() {
+        let mut app = diff_app("preview-wheel");
+        app.handle_key(ctrl(KeyCode::Char('o')));
+        let scroll_before = app.scroll;
+        app.handle_wheel(5, false);
+        assert_eq!(app.scroll, scroll_before, "transcript must not scroll");
+        // Two lines of content: scroll clamps, but the overlay stays open.
+        assert!(app.preview.is_some());
     }
 
     fn session_config(home: &Path, workdir: &Path) -> crate::config::Config {

@@ -273,7 +273,7 @@ impl Renderer {
             TagEnd::CodeBlock => {
                 if let Some(block) = self.code.take() {
                     self.lines.extend(
-                        highlight_code(&block.lang, &block.body)
+                        code_lines(&block.lang, &block.body)
                             .into_iter()
                             .map(RenderedLine::plain),
                     );
@@ -470,8 +470,10 @@ fn cell_width(cell: &[Span<'static>]) -> usize {
 
 // ------------------------------------------------------------------- code
 
-/// Syntax-highlight a fenced code block; unknown languages fall back to plain.
-fn highlight_code(lang: &str, code: &str) -> Vec<Line<'static>> {
+/// Syntax-highlight `code` for `lang`; unknown languages fall back to plain.
+/// Public so the full-preview overlay (`ui/preview.rs`) can reuse the exact
+/// same highlighting as fenced transcript code blocks (DRY).
+pub fn code_lines(lang: &str, code: &str) -> Vec<Line<'static>> {
     if !theme::colors_enabled() {
         return code
             .lines()
