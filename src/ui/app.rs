@@ -17,7 +17,7 @@ use ratatui::{
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{glyphs, markdown, settings_dialog, theme, widgets};
+use super::{glyphs, markdown, settings_dialog, theme, widgets, wrap};
 use crate::agent::ApprovalDecision;
 use crate::compaction;
 use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
@@ -268,6 +268,9 @@ pub struct App {
 impl App {
     /// `server_context` is the context window reported by the inference
     /// server (see `LlmClient::fetch_context_window`), if available.
+    // A constructor aggregating every App input from config + env probes;
+    // a parameter struct would only rename the same eight fields.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_vision(
         model: String,
         base_url: String,
@@ -1738,7 +1741,28 @@ impl App {
         }
         lines.push(Line::from(""));
         owners.push(None);
-        (lines, owners)
+        Self::wrap_transcript(lines, owners, width)
+    }
+
+    /// Wrap every transcript line to the pane width, expanding the owner map
+    /// in lock-step so click routing keeps pointing wrapped rows at their
+    /// tool card. The viewport must never truncate (design §3): wrapping
+    /// here keeps renderer, scroll math and selection mapping in agreement —
+    /// one wrapped line is exactly one visual row.
+    fn wrap_transcript(
+        lines: Vec<Line<'static>>,
+        owners: Vec<Option<u64>>,
+        width: u16,
+    ) -> (Vec<Line<'static>>, Vec<Option<u64>>) {
+        let mut wrapped_lines = Vec::with_capacity(lines.len());
+        let mut wrapped_owners = Vec::with_capacity(owners.len());
+        for (line, owner) in lines.into_iter().zip(owners) {
+            for wrapped in wrap::wrap_line(line, width) {
+                wrapped_lines.push(wrapped);
+                wrapped_owners.push(owner);
+            }
+        }
+        (wrapped_lines, wrapped_owners)
     }
 
     /// Boxed tool-call card (design example): a top border carrying the
@@ -2731,6 +2755,51 @@ mod tests {
             .filter(|item| matches!(item, TranscriptItem::Assistant { .. }))
             .count();
         assert_eq!(assistants, 0);
+    }
+
+    /// Long transcript lines must wrap to the pane width instead of being
+    /// truncated (design §3): every returned line fits, the owner map stays
+    /// parallel, and no words are lost across the wraps.
+    #[test]
+    fn long_lines_wrap_to_the_pane_width_without_losing_text() {
+        let mut app = seeded_app();
+        app.transcript.push(TranscriptItem::Assistant {
+            content: "alpha ".repeat(40).trim_end().to_string(),
+            cancelled: false,
+        });
+        let (lines, owners) = app.chat_lines(20);
+        assert_eq!(lines.len(), owners.len(), "owners stay parallel to lines");
+
+        let cells_of = |line: &Line| -> usize {
+            line.spans
+                .iter()
+                .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+                .sum()
+        };
+        assert!(
+            lines.iter().all(|line| cells_of(line) <= 20),
+            "no wrapped line may exceed the pane width"
+        );
+
+        let alpha_lines = lines
+            .iter()
+            .filter(|line| line.spans.iter().any(|span| span.content.contains("alpha")))
+            .count();
+        assert!(
+            alpha_lines > 1,
+            "the long assistant line must wrap across rows"
+        );
+
+        let words: Vec<String> = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .flat_map(|span| span.content.split_whitespace().map(str::to_string))
+            .collect();
+        assert_eq!(
+            words.iter().filter(|word| *word == "alpha").count(),
+            40,
+            "wrapping drops break whitespace, never words"
+        );
     }
 
     /// Wide glyphs (emoji, CJK) occupy two display cells; the wrap estimate

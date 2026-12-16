@@ -351,12 +351,18 @@ const TAG_OPEN: &str = "<function=";
 const TAG_CLOSE: &str = "</function>";
 const PARAM_OPEN: &str = "<parameter=";
 const PARAM_CLOSE: &str = "</parameter>";
+/// Chat-template wrapper that encloses a tool call: `<tool_call>…`.
+/// Some templates put the call inside as a `<function=…>` tag, others as a
+/// raw JSON object; both shapes are recognised.
+const WRAPPER_OPEN: &str = "<tool_call>";
+const WRAPPER_CLOSE: &str = "</tool_call>";
 
-/// The two tool-call block formats the model may emit.
+/// The tool-call block formats the model may emit.
 #[derive(Clone, Copy, PartialEq)]
 enum ToolBlockKind {
     Fence,
     Tag,
+    Wrapper,
 }
 
 impl ToolBlockKind {
@@ -365,6 +371,7 @@ impl ToolBlockKind {
         match self {
             Self::Fence => TOOL_FENCE,
             Self::Tag => TAG_OPEN,
+            Self::Wrapper => WRAPPER_OPEN,
         }
     }
 
@@ -373,6 +380,7 @@ impl ToolBlockKind {
         match self {
             Self::Fence => "```",
             Self::Tag => TAG_CLOSE,
+            Self::Wrapper => WRAPPER_CLOSE,
         }
     }
 }
@@ -380,15 +388,16 @@ impl ToolBlockKind {
 /// Locate the earliest tool-call block in `content`: its byte offset and
 /// format. `None` when the text holds no block opening.
 fn locate_tool_block(content: &str) -> Option<(usize, ToolBlockKind)> {
-    let fence = content.find(TOOL_FENCE);
-    let tag = content.find(TAG_OPEN);
-    match (fence, tag) {
-        (Some(f), Some(t)) if f <= t => Some((f, ToolBlockKind::Fence)),
-        (Some(_), Some(t)) => Some((t, ToolBlockKind::Tag)),
-        (Some(f), None) => Some((f, ToolBlockKind::Fence)),
-        (None, Some(t)) => Some((t, ToolBlockKind::Tag)),
-        (None, None) => None,
-    }
+    let candidates = [
+        content
+            .find(TOOL_FENCE)
+            .map(|pos| (pos, ToolBlockKind::Fence)),
+        content.find(TAG_OPEN).map(|pos| (pos, ToolBlockKind::Tag)),
+        content
+            .find(WRAPPER_OPEN)
+            .map(|pos| (pos, ToolBlockKind::Wrapper)),
+    ];
+    candidates.into_iter().flatten().min_by_key(|(pos, _)| *pos)
 }
 
 /// Remove every tool-call block (fence or tag style, closed or still
@@ -429,6 +438,9 @@ pub fn split_tool_block(content: &str) -> (String, Option<String>) {
     let body_start = match kind {
         ToolBlockKind::Fence => start + TOOL_FENCE.len(),
         ToolBlockKind::Tag => start,
+        // The wrapper is a container, not a header: the body is whatever
+        // sits between the wrapper tags (an inner function tag or raw JSON).
+        ToolBlockKind::Wrapper => start + WRAPPER_OPEN.len(),
     };
     let after_marker = &content[body_start..];
     let (body, tail) = match after_marker.find(kind.closer()) {
@@ -528,9 +540,12 @@ fn json_string(text: &str) -> Option<(String, &str)> {
 }
 
 /// Live view of a partial tag-style body (the `<function=` header is already
-/// stripped): the tool name plus every fully-received parameter.
+/// stripped): the tool name plus every fully-received parameter. Two body
+/// shapes are understood: `<parameter=key>value</parameter>` pairs and a raw
+/// JSON object (the Qwen wrapper style, whose header name is often the
+/// generic `tool` — then the JSON's own `tool` name wins).
 fn salvage_tag_tool_call(body: &str) -> LiveToolCall {
-    let tool = match body.find('>') {
+    let mut tool = match body.find('>') {
         Some(end) => body[..end].trim().to_string(),
         None => "?".to_string(),
     };
@@ -546,6 +561,27 @@ fn salvage_tag_tool_call(body: &str) -> LiveToolCall {
         };
         pairs.push((key.to_string(), rest[..close].trim().to_string()));
         rest = &rest[close + PARAM_CLOSE.len()..];
+    }
+    if pairs.is_empty() {
+        // No parameter tags: try a raw-JSON body instead, complete or partial.
+        if let Some(json_start) = body.find('{') {
+            let json_tail = &body[json_start..];
+            if let Some(object) = json_object_in(json_tail) {
+                if let Ok(value) = serde_json::from_str::<Value>(object) {
+                    if let Some(name) = value.get("tool").and_then(Value::as_str) {
+                        tool = name.to_string();
+                    }
+                    pairs = pairs_from_value(&value);
+                }
+            }
+            if pairs.is_empty() {
+                let salvaged_tool = salvage_tool_name(json_tail);
+                if salvaged_tool != "?" {
+                    tool = salvaged_tool;
+                }
+                pairs = salvage_partial_args(json_tail);
+            }
+        }
     }
     let args_preview = if pairs.is_empty() {
         one_line_truncated(body.trim(), 72)
@@ -649,11 +685,128 @@ fn one_line_truncated(text: &str, max: usize) -> String {
     format!("{preview}…")
 }
 
+/// Pull the first tool-call block out of the model output, in any of the
+/// three formats the model may emit: a ```tool {...}``` JSON fence
+/// (preferred), a `<function=name>…</function>` tag block, or a
+/// `<tool_call>{…} wrapper around a raw JSON object. All failing (or only partial
+/// blocks present) yields `None`.
+fn extract_tool_call(content: &str) -> Option<Value> {
+    if let Some(start) = content.find(TOOL_FENCE) {
+        let body = &content[start + TOOL_FENCE.len()..];
+        if let Some(end) = body.find("```") {
+            if let Ok(value) = serde_json::from_str::<Value>(body[..end].trim()) {
+                return Some(value);
+            }
+        }
+    }
+    extract_tag_tool_call(content).or_else(|| extract_wrapper_tool_call(content))
+}
+
+/// Parse a complete tag-style block into the harness tool-call JSON shape.
+/// Fail-closed: no block, no closing tag or a missing name yields `None`.
+/// Malformed inner parameters are skipped, not fatal — the tool call itself
+/// is still recoverable. Two body shapes are understood: `<parameter=key>`
+/// pairs and a raw JSON object (some templates wrap the JSON in a generic
+/// `<function=tool>` tag, in which case the object's own `tool` name wins).
+fn extract_tag_tool_call(content: &str) -> Option<Value> {
+    let start = content.find(TAG_OPEN)?;
+    let after_marker = &content[start + TAG_OPEN.len()..];
+    let name_end = after_marker.find('>')?;
+    let name = after_marker[..name_end].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let after_name = &after_marker[name_end + 1..];
+    let close = after_name.find(TAG_CLOSE)?;
+    let inner = &after_name[..close];
+    if inner.contains(PARAM_OPEN) {
+        return Some(call_from_tag_parameters(name, inner));
+    }
+    // Raw-JSON body: the object may carry the real tool name itself.
+    if let Some(object) = json_object_in(inner) {
+        if let Ok(mut value) = serde_json::from_str::<Value>(object) {
+            if value.get("tool").and_then(Value::as_str).is_none() {
+                value["tool"] = json!(name);
+            }
+            return Some(value);
+        }
+    }
+    // Neither body style parseable: the name alone still dispatches, so the
+    // tool itself reports the missing arguments (errors are prompts).
+    Some(json!({"tool": name}))
+}
+
+/// Assemble the tool-call JSON from a `<parameter=key>value</parameter>`
+/// body. A malformed parameter ends the loop; the call survives it.
+fn call_from_tag_parameters(name: &str, inner: &str) -> Value {
+    let mut call = json!({"tool": name});
+    let mut rest = inner;
+    while let Some(open) = rest.find(PARAM_OPEN) {
+        rest = &rest[open + PARAM_OPEN.len()..];
+        let Some(key_end) = rest.find('>') else { break };
+        let key = rest[..key_end].trim();
+        rest = &rest[key_end + 1..];
+        let Some(param_close) = rest.find(PARAM_CLOSE) else {
+            break;
+        };
+        if !key.is_empty() {
+            call[key] = json!(rest[..param_close].trim());
+        }
+        rest = &rest[param_close + PARAM_CLOSE.len()..];
+    }
+    call
+}
+
+/// Parse a `<tool_call>{…}  wrapper whose body is a raw JSON object
+/// (no inner `<function=` tag — that shape is handled by
+/// [`extract_tag_tool_call`], which runs first). Fail-closed: a body without
+/// a parseable object carrying a `tool` name yields `None`.
+fn extract_wrapper_tool_call(content: &str) -> Option<Value> {
+    let start = content.find(WRAPPER_OPEN)?;
+    let after_open = &content[start + WRAPPER_OPEN.len()..];
+    let end = after_open.find(WRAPPER_CLOSE)?;
+    let object = json_object_in(after_open[..end].trim())?;
+    let value = serde_json::from_str::<Value>(object).ok()?;
+    value.get("tool").and_then(Value::as_str)?;
+    Some(value)
+}
+
+/// Slice of the first balanced `{…}` JSON object in `text`, honouring string
+/// literals and backslash escapes. `None` when no object closes (e.g. a
+/// half-streamed payload). Byte scanning is safe: the JSON structural bytes
+/// `{`, `}` and `"` never appear inside multi-byte UTF-8 sequences.
+fn json_object_in(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &byte) in text.as_bytes().iter().enumerate().skip(start) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b'{' if !in_string => depth += 1,
+            b'}' if !in_string => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_tool_call, human_size, parse_context_window, salvage_live_tool_call,
-        split_tool_block, text_without_tool_call, tool_args_summary_of, Config, LlmClient,
+        extract_tool_call, human_size, json_object_in, parse_context_window,
+        salvage_live_tool_call, split_tool_block, text_without_tool_call, tool_args_summary_of,
+        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
     use serde_json::json;
 
@@ -845,6 +998,107 @@ mod tests {
     }
 
     #[test]
+    fn extract_reads_json_body_inside_generic_function_tag() {
+        // Qwen wrapper style: the call is a raw JSON object inside a
+        // `<function=tool>` tag — the object's own tool name wins.
+        let content = "<function=tool>{\"tool\":\"edit\",\"file_path\":\"a.txt\",\"old_string\":\"x\",\"new_string\":\"y\"}</function>";
+        let call = extract_tool_call(content).expect("JSON body should parse");
+        assert_eq!(call["tool"], "edit");
+        assert_eq!(call["file_path"], "a.txt");
+        assert_eq!(call["old_string"], "x");
+        assert_eq!(call["new_string"], "y");
+    }
+
+    #[test]
+    fn extract_json_body_tool_name_wins_over_tag_name() {
+        let content = "<function=bash>{\"tool\":\"read\",\"file_path\":\"a.txt\"}</function>";
+        assert_eq!(extract_tool_call(content).unwrap()["tool"], "read");
+    }
+
+    #[test]
+    fn extract_reads_raw_json_inside_tool_call_wrapper() {
+        // Wrapper without an inner `<function=` tag: the body is the call.
+        let content = format!(
+            "prefix {0}{{\"tool\":\"write\",\"file_path\":\"a.txt\",\"content\":\"hi\"}}{1} suffix",
+            WRAPPER_OPEN, WRAPPER_CLOSE
+        );
+        let call = extract_tool_call(&content).expect("wrapper JSON should parse");
+        assert_eq!(call["tool"], "write");
+        assert_eq!(call["content"], "hi");
+    }
+
+    #[test]
+    fn extract_wrapper_without_tool_name_fails_closed() {
+        // A JSON object without a tool name is not a tool call.
+        let content = format!(
+            "prefix {0}{{\"command\":\"ls\"}}{1}",
+            WRAPPER_OPEN, WRAPPER_CLOSE
+        );
+        assert_eq!(extract_tool_call(&content), None);
+    }
+
+    #[test]
+    fn strips_tool_call_wrapper_blocks_from_prose() {
+        // Real-session shape: wrapper around a generic function tag with a
+        // mismatched `</parameter>` closer before the real `</function>`.
+        let content = format!(
+            "before {0}<function=tool>{{\"tool\":\"bash\",\"command\":\"ls\"}}</parameter></function>{1} after",
+            WRAPPER_OPEN, WRAPPER_CLOSE
+        );
+        assert_eq!(text_without_tool_call(&content), "before  after");
+    }
+
+    #[test]
+    fn strips_unclosed_trailing_tool_call_wrapper() {
+        let content = format!("prose {0}{{\"tool\":\"ba", WRAPPER_OPEN);
+        assert_eq!(text_without_tool_call(&content), "prose");
+    }
+
+    #[test]
+    fn split_detects_wrapper_block_while_streaming() {
+        let content = format!(
+            "let me {0}<function=tool>{{\"tool\":\"bash\", \"par",
+            WRAPPER_OPEN
+        );
+        let (prose, body) = split_tool_block(&content);
+        assert_eq!(prose, "let me");
+        assert_eq!(
+            body.as_deref(),
+            Some("<function=tool>{\"tool\":\"bash\", \"par")
+        );
+    }
+
+    #[test]
+    fn salvage_reads_partial_json_inside_function_tag() {
+        // Stream stopped mid-pair: complete pairs show, the half pair does not.
+        let live = salvage_live_tool_call(
+            "<function=tool>{\"tool\":\"edit\",\"file_path\":\"notes.txt\",\"old_str",
+        );
+        assert_eq!(live.tool, "edit");
+        assert_eq!(live.args_preview, "notes.txt");
+    }
+
+    #[test]
+    fn salvage_reads_json_body_with_stray_closer() {
+        // Real-session shape: a stray `</parameter>` follows the JSON body;
+        // salvage still names the tool and shows its target.
+        let live = salvage_live_tool_call("<function=tool>{\"tool\":\"edit\",\"file_path\":\"tetris3d.html\",\"old_string\":\"a\",\"new_string\":\"b\"}</parameter>");
+        assert_eq!(live.tool, "edit");
+        assert_eq!(live.args_preview, "tetris3d.html");
+    }
+
+    #[test]
+    fn json_object_in_respects_strings_and_escapes() {
+        assert_eq!(json_object_in(r#"x {"a":"}"}y"#), Some("{\"a\":\"}\"}"));
+        assert_eq!(json_object_in(r#"{"a":"\""}"#), Some("{\"a\":\"\\\"\"}"));
+        assert_eq!(
+            json_object_in(r#"{"nested":{"b":1}}"#),
+            Some("{\"nested\":{\"b\":1}}")
+        );
+        assert_eq!(json_object_in("{\"unterminated"), None);
+    }
+
+    #[test]
     fn reads_context_length_for_configured_model() {
         let body = json!({"data": [{"id": "other", "context_length": 8192},
                                    {"id": "mine", "context_length": 131072}]});
@@ -884,52 +1138,4 @@ mod tests {
         eprintln!("live context window: {ctx:?}");
         assert_eq!(ctx, Some(131_072));
     }
-}
-
-/// Pull the first tool-call block out of the model output, in either format:
-/// a ```tool {...}``` JSON fence (preferred) or a complete
-/// `<function=name><parameter=key>value</parameter>...</function>` tag block.
-/// Both failing (or only partial blocks present) yields `None`.
-fn extract_tool_call(content: &str) -> Option<Value> {
-    if let Some(start) = content.find(TOOL_FENCE) {
-        let body = &content[start + TOOL_FENCE.len()..];
-        if let Some(end) = body.find("```") {
-            if let Ok(value) = serde_json::from_str::<Value>(body[..end].trim()) {
-                return Some(value);
-            }
-        }
-    }
-    extract_tag_tool_call(content)
-}
-
-/// Parse a complete tag-style block into the harness tool-call JSON shape.
-/// Fail-closed: no block, no closing tag or a missing name yields `None`.
-/// Malformed inner parameters are skipped, not fatal — the tool call itself
-/// is still recoverable.
-fn extract_tag_tool_call(content: &str) -> Option<Value> {
-    let start = content.find(TAG_OPEN)?;
-    let after_marker = &content[start + TAG_OPEN.len()..];
-    let name_end = after_marker.find('>')?;
-    let name = after_marker[..name_end].trim();
-    if name.is_empty() {
-        return None;
-    }
-    let after_name = &after_marker[name_end + 1..];
-    let close = after_name.find(TAG_CLOSE)?;
-    let mut call = json!({"tool": name});
-    let mut rest = &after_name[..close];
-    while let Some(open) = rest.find(PARAM_OPEN) {
-        rest = &rest[open + PARAM_OPEN.len()..];
-        let Some(key_end) = rest.find('>') else { break };
-        let key = rest[..key_end].trim();
-        rest = &rest[key_end + 1..];
-        let Some(param_close) = rest.find(PARAM_CLOSE) else {
-            break;
-        };
-        if !key.is_empty() {
-            call[key] = json!(rest[..param_close].trim());
-        }
-        rest = &rest[param_close + PARAM_CLOSE.len()..];
-    }
-    Some(call)
 }

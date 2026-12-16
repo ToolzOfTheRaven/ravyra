@@ -7,3 +7,4 @@ pub mod onboarding;
 pub mod settings_dialog;
 pub mod theme;
 pub mod widgets;
+pub mod wrap;

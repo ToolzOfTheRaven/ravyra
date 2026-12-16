@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
 
@@ -84,7 +84,13 @@ pub fn draw_chat(frame: &mut Frame, area: Rect, lines: Vec<Line>, scroll: u16) {
             glyphs::heart()
         ))
         .title_style(theme::pixy_label());
-    let paragraph = Paragraph::new(lines).block(block).scroll((scroll, 0));
+    // Lines arrive pre-wrapped to the pane width from the app, so this wrap
+    // is a safety net only — it keeps pathological lines visible instead of
+    // silently truncating them.
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .scroll((scroll, 0))
+        .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
 }
 
