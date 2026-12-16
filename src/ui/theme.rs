@@ -85,7 +85,6 @@ struct Palette {
     gold: Color,
     red: Color,
     ok: Color,
-    warn: Color,
     surface: Color,
     code_bg: Color,
 }
@@ -102,7 +101,6 @@ const fn p(
     gold: (u8, u8, u8),
     red: (u8, u8, u8),
     ok: (u8, u8, u8),
-    warn: (u8, u8, u8),
     surface: (u8, u8, u8),
     code_bg: (u8, u8, u8),
 ) -> Palette {
@@ -117,7 +115,6 @@ const fn p(
         gold: Color::Rgb(gold.0, gold.1, gold.2),
         red: Color::Rgb(red.0, red.1, red.2),
         ok: Color::Rgb(ok.0, ok.1, ok.2),
-        warn: Color::Rgb(warn.0, warn.1, warn.2),
         surface: Color::Rgb(surface.0, surface.1, surface.2),
         code_bg: Color::Rgb(code_bg.0, code_bg.1, code_bg.2),
     }
@@ -135,7 +132,6 @@ const DARK_CHERRY: Palette = p(
     (232, 180, 100),
     (242, 92, 92),
     (147, 199, 116),
-    (255, 179, 107),
     (43, 27, 37),
     (56, 36, 48),
 );
@@ -150,7 +146,6 @@ const DARK_PURPLE: Palette = p(
     (232, 190, 120),
     (242, 96, 120),
     (150, 210, 140),
-    (255, 186, 120),
     (38, 28, 52),
     (50, 38, 66),
 );
@@ -165,7 +160,6 @@ const DARK_GREEN: Palette = p(
     (230, 200, 120),
     (242, 96, 96),
     (140, 220, 150),
-    (255, 190, 110),
     (24, 38, 30),
     (32, 52, 40),
 );
@@ -180,7 +174,6 @@ const DARK_BLUE: Palette = p(
     (236, 200, 120),
     (242, 96, 110),
     (140, 210, 170),
-    (255, 190, 120),
     (24, 34, 48),
     (32, 46, 64),
 );
@@ -195,7 +188,6 @@ const DARK_ORANGE: Palette = p(
     (255, 214, 120),
     (242, 96, 86),
     (150, 210, 130),
-    (255, 186, 100),
     (46, 32, 22),
     (62, 42, 28),
 );
@@ -212,7 +204,6 @@ const LIGHT_CHERRY: Palette = p(
     (156, 106, 26),
     (214, 69, 69),
     (62, 142, 82),
-    (201, 106, 31),
     (243, 229, 222),
     (239, 223, 216),
 );
@@ -227,7 +218,6 @@ const LIGHT_PURPLE: Palette = p(
     (150, 110, 20),
     (210, 70, 90),
     (58, 140, 84),
-    (196, 110, 40),
     (236, 228, 246),
     (232, 222, 244),
 );
@@ -242,7 +232,6 @@ const LIGHT_GREEN: Palette = p(
     (150, 112, 20),
     (210, 70, 70),
     (46, 140, 76),
-    (196, 116, 30),
     (228, 242, 232),
     (222, 238, 228),
 );
@@ -257,7 +246,6 @@ const LIGHT_BLUE: Palette = p(
     (150, 112, 20),
     (210, 70, 80),
     (46, 140, 110),
-    (196, 116, 30),
     (228, 238, 248),
     (222, 234, 246),
 );
@@ -272,7 +260,6 @@ const LIGHT_ORANGE: Palette = p(
     (150, 108, 16),
     (214, 70, 60),
     (56, 140, 78),
-    (196, 106, 24),
     (246, 232, 220),
     (242, 224, 210),
 );
@@ -519,24 +506,19 @@ pub fn table_header() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Approval modal border: bold accent demands attention.
+/// Dialog/modal border: bold accent demands attention.
 pub fn modal_border() -> Style {
     Style::default()
         .fg(tint(palette().accent_strong))
         .add_modifier(Modifier::BOLD)
 }
 
-/// Approval modal title: inverted accent chip.
+/// Dialog/modal title: inverted accent chip.
 pub fn modal_title() -> Style {
     Style::default()
         .fg(tint(palette().bg))
         .bg(tint(palette().accent_strong))
         .add_modifier(Modifier::BOLD)
-}
-
-/// Warning amber.
-pub fn warn_text() -> Style {
-    Style::default().fg(tint(palette().warn))
 }
 
 /// Reasoning/thinking blocks: dimmed and italic, visually distinct from answer.

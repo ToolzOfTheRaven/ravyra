@@ -202,9 +202,6 @@ async fn event_loop(
                             app.begin_turn();
                             let _ = cmd_tx.send(WorkerCommand::Message(text));
                         }
-                        InputAction::Approve(decision) => {
-                            let _ = cmd_tx.send(WorkerCommand::Approval(decision));
-                        }
                         InputAction::SetModel(cfg) => {
                             let _ = cmd_tx.send(WorkerCommand::SetModel(cfg));
                         }

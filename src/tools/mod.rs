@@ -18,12 +18,6 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 
-/// Tools that change state and must be approved before running (Design Spec
-/// §4). `remember` only appends to our own memory file, `jobs` only inspects.
-pub fn is_side_effectful(tool: &str) -> bool {
-    matches!(tool, "bash" | "write" | "edit")
-}
-
 /// A bash background job: handle + where its combined output lands.
 pub struct JobRecord {
     pub command: String,

@@ -135,7 +135,7 @@ pub fn heart() -> &'static str {
     pick("♥", "<3")
 }
 
-/// Tool/approval gear.
+/// Tool gear.
 pub fn gear() -> &'static str {
     pick("⚙", "[tool]")
 }

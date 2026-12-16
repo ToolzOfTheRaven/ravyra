@@ -18,7 +18,6 @@ use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{glyphs, markdown, settings_dialog, theme, widgets, wrap};
-use crate::agent::ApprovalDecision;
 use crate::compaction;
 use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
@@ -34,14 +33,8 @@ pub enum UiEvent {
         tool: String,
         summary: String,
     },
-    /// A queued tool begins execution (after approval if needed).
+    /// A queued tool begins execution.
     ToolRunning { id: u64 },
-    /// A side-effectful tool awaits user approval.
-    ApprovalRequest {
-        id: u64,
-        tool: String,
-        summary: String,
-    },
     /// A tool finished; `diff` is set for file edits/writes.
     ToolOutput {
         id: u64,
@@ -84,7 +77,6 @@ pub enum AgentState {
     Idle,
     Thinking,
     Running,
-    AwaitingApproval,
     Cancelled,
     Errored,
 }
@@ -93,7 +85,6 @@ pub enum AgentState {
 #[derive(Clone, Copy, PartialEq)]
 pub enum ToolStatus {
     Queued,
-    WaitingApproval,
     Running,
     Ok,
     Err,
@@ -104,7 +95,6 @@ impl ToolStatus {
     fn label(self) -> (&'static str, &'static str) {
         match self {
             ToolStatus::Queued => (glyphs::queued(), "queued"),
-            ToolStatus::WaitingApproval => ("?", "approve?"),
             ToolStatus::Running => (glyphs::running(), "running"),
             ToolStatus::Ok => (glyphs::ok(), "ok"),
             ToolStatus::Err => (glyphs::err(), "error"),
@@ -194,7 +184,6 @@ struct VisualRow {
 pub enum InputAction {
     None,
     Send(String),
-    Approve(ApprovalDecision),
     SetModel(ModelConfig),
     ListModels,
     /// Swap the agent worker onto a saved session for this workdir.
@@ -334,10 +323,7 @@ impl App {
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(
-            self.state,
-            AgentState::Thinking | AgentState::Running | AgentState::AwaitingApproval
-        )
+        matches!(self.state, AgentState::Thinking | AgentState::Running)
     }
 
     /// Remove and return every queued message for delivery to the worker (§6).
@@ -388,25 +374,6 @@ impl App {
                 if let Some(card) = self.tool_card_mut(id) {
                     card.status = ToolStatus::Running;
                 }
-            }
-            UiEvent::ApprovalRequest { id, tool, summary } => {
-                self.flush_streaming(false);
-                if let Some(card) = self.tool_card_mut(id) {
-                    card.status = ToolStatus::WaitingApproval;
-                } else {
-                    self.transcript.push(TranscriptItem::Tool(ToolCard {
-                        id,
-                        tool,
-                        summary,
-                        status: ToolStatus::WaitingApproval,
-                        output: String::new(),
-                        diff: None,
-                        expanded: false,
-                        started: Instant::now(),
-                        finished: None,
-                    }));
-                }
-                self.state = AgentState::AwaitingApproval;
             }
             UiEvent::ToolOutput {
                 id,
@@ -676,9 +643,6 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return self.handle_control_key(key);
         }
-        if self.state == AgentState::AwaitingApproval {
-            return self.handle_approval_key(key);
-        }
         match key.code {
             KeyCode::Esc => self.handle_esc(),
             KeyCode::Char('e') if self.input.is_empty() => {
@@ -931,23 +895,7 @@ impl App {
         }
     }
 
-    /// Approval modal keys: yes / no / always; Esc means no (§4).
-    fn handle_approval_key(&mut self, key: KeyEvent) -> InputAction {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                InputAction::Approve(ApprovalDecision::Approve)
-            }
-            KeyCode::Char('a') | KeyCode::Char('A') => {
-                InputAction::Approve(ApprovalDecision::ApproveAlways)
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                InputAction::Approve(ApprovalDecision::Reject)
-            }
-            _ => InputAction::None,
-        }
-    }
-
-    /// Layered Esc: cancel stream > clear input (approval handled earlier).
+    /// Layered Esc: cancel stream > clear input.
     fn handle_esc(&mut self) -> InputAction {
         if self.is_busy() {
             return InputAction::Cancel;
@@ -1557,19 +1505,7 @@ impl App {
         widgets::draw_status(frame, chunks[3], self.status_line(chunks[3].width));
         if let Some(dialog) = &self.dialog {
             dialog.draw(frame, chunks[1]);
-        } else if self.state == AgentState::AwaitingApproval {
-            if let Some(card) = self.pending_approval() {
-                widgets::draw_approval_modal(frame, chunks[1], &card.tool, &card.summary);
-            }
         }
-    }
-
-    /// The tool card currently awaiting approval, if any.
-    fn pending_approval(&self) -> Option<&ToolCard> {
-        self.transcript.iter().rev().find_map(|item| match item {
-            TranscriptItem::Tool(card) if card.status == ToolStatus::WaitingApproval => Some(card),
-            _ => None,
-        })
     }
 
     /// The tool currently running (or queued), for the status bar (§5).
@@ -2011,12 +1947,6 @@ impl App {
                 let tool = self.running_tool().unwrap_or("tool");
                 spans.push(Span::styled(
                     format!(" {spin} running: {tool} "),
-                    theme::status_bar(),
-                ));
-            }
-            AgentState::AwaitingApproval => {
-                spans.push(Span::styled(
-                    " ? APPROVE? y=yes n=no a=always ",
                     theme::status_bar(),
                 ));
             }

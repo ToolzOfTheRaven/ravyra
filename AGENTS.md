@@ -11,8 +11,8 @@ agent loop with file/bash/memory tools, and offers two modes:
 
 - **One-shot** — `pixy "some message"` prints the final answer and exits.
 - **Interactive TUI** — launched without a message; a ratatui chat interface
-  with markdown-rendered streaming replies, collapsible tool cards, approval
-  modals, a message queue and full mouse support ("candlelit edition": warm
+  with markdown-rendered streaming replies, collapsible tool cards, a message
+  queue and full mouse support ("candlelit edition": warm
   plum/wine palette with rose + gold accents, plus a light theme, NO_COLOR and
   ASCII-glyph fallbacks).
 
@@ -151,7 +151,7 @@ src/
     onboarding.rs first-run two-page form: user profile + pixy persona
     settings_dialog.rs /model + /themes + /sessions modals: prefilled review/
                 edit, live theme preview, session picker, Enter commit / Esc cancel
-    widgets.rs  header/chat-viewport/input/status-bar/approval-modal helpers
+    widgets.rs  header/chat-viewport/input/status-bar helpers
 ```
 
 ~7200 lines of Rust total; `ui/app.rs` is the bulk (~1770), `compaction.rs`
@@ -177,9 +177,10 @@ is ~1050, the tool layer is ~780 across `src/tools/`.
    a message appended immediately (crash-safe by design — keep it that way).
    `/sessions` lists only files whose stored `working_dir` matches the current
    `--workdir`; restoring swaps the worker's session and rebuilds the view.
-5. In the TUI the worker pauses for approval on side-effectful tools
-   (`bash`/`write`/`edit`), streams deltas as `UiEvent`s, and the main loop
-   flushes `App.queue` to the worker whenever the agent goes idle. `Esc` sets
+5. In the TUI the worker streams deltas as `UiEvent`s and runs side-effectful
+   tools (`bash`/`write`/`edit`) immediately — no approval prompts — while
+   the main loop flushes `App.queue` to the worker whenever the agent goes
+   idle. `Esc` sets
    the per-turn `AtomicBool` cancel flag; partial output is kept and marked.
 
 ### Tool protocol (important — read before changing agent.rs/llm.rs)
@@ -401,8 +402,8 @@ aspirational.
   one-line result summary.
 - MUST truncate large outputs with an expand hint; file edits render as diffs
   (`ToolDiff` old/new, −red/+green).
-- MUST gate side-effectful tools (`bash`/`write`/`edit`) behind an inline
-  approval modal: yes / no / always-this-session; Esc means no.
+- Tools run immediately; there is no approval gate for side-effectful calls.
+  (The old inline approval modal was removed by design.)
 - Cards are drawn as plain ratatui `Line`s with box-drawing glyphs
   (`┌─ [TOOL: name] ─ status ─┐` … `└─┘`, ASCII fallback) inside the chat
   Paragraph viewport — never as overlay widgets or raw buffer writes.
@@ -416,7 +417,7 @@ aspirational.
 - Reasoning/"thinking" blocks are dimmed.
 
 ### 6. Harness integration
-- The agent loop is a state machine: idle → thinking → tool_call → approval →
+- The agent loop is a state machine: idle → thinking → tool_call →
   running → done | error | cancelled.
 - The UI is a pure function of the append-only transcript (Elm-style): events
   update state; the view never mutates it.
@@ -436,7 +437,7 @@ aspirational.
   `/sessions` opens the same style of picker, showing only sessions recorded
   with the current working directory; Enter resumes, arrows navigate, Esc
   cancels. `/sessions list` prints the folder's sessions as a transcript note.
-- Layered Esc semantics: dismiss dialog/approval > cancel stream > clear/blur input.
+- Layered Esc semantics: dismiss dialog > cancel stream > clear/blur input.
 - MAY (not implemented): vi/emacs editing modes.
 
 ### 8. Look & feel
@@ -535,8 +536,8 @@ In rough priority order:
 3. Native OpenAI function-calling as a fallback when the model supports it.
 4. Hover tooltips for tool cards / links (Design Spec §2 MAY).
 5. OSC 8 clickable paths (Design Spec §2 MAY).
-6. Broaden test coverage beyond the current 98 inline tests (agent-loop
-   parsing, compaction against a live server, approval flow).
+6. Broaden test coverage beyond the current inline tests (agent-loop
+   parsing, compaction against a live server).
 7. Tool-ergonomics telemetry (Tool Ergonomics §Evaluating): recovery rate,
    error-class histogram, post-edit re-read rate, observation token share.
 8. Structured search tools (`glob`/`grep`) with bounded, shaped output so

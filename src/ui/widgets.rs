@@ -274,59 +274,6 @@ pub fn draw_status(frame: &mut Frame, area: Rect, status: Line) {
     frame.render_widget(ratatui::widgets::Paragraph::new(status), area);
 }
 
-/// Inline approval modal for a side-effectful tool call (design notes §4).
-/// Centered over the chat area; the keys (y/a/n/Esc) are handled by the app.
-pub fn draw_approval_modal(frame: &mut Frame, area: Rect, tool: &str, summary: &str) {
-    let height = 6u16.min(area.height);
-    let width = area.width.clamp(46, 62).min(area.width);
-    let modal = Rect {
-        x: area.x + area.width.saturating_sub(width) / 2,
-        y: area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    };
-
-    let summary: String = summary
-        .chars()
-        .take(width.saturating_sub(14) as usize)
-        .collect();
-    let block = Block::default()
-        .title(Span::styled(
-            format!(
-                " {} {} pixy wants to run a tool {} ",
-                glyphs::heart(),
-                glyphs::gear(),
-                glyphs::heart()
-            ),
-            theme::modal_title(),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::modal_border())
-        .style(Style::default().bg(theme::bg()));
-    let text = vec![
-        Line::from(vec![
-            Span::styled(" tool: ", theme::tool_text()),
-            Span::styled(tool.to_string(), theme::pixy_label()),
-        ]),
-        Line::from(vec![
-            Span::styled(" args: ", theme::tool_text()),
-            Span::styled(summary, theme::user_text()),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(" [y] ", theme::ok_text()),
-            Span::styled("yes   ", theme::body_text()),
-            Span::styled(" [a] ", theme::warn_text()),
-            Span::styled("always   ", theme::body_text()),
-            Span::styled(" [n/Esc] ", theme::error_text()),
-            Span::styled("no", theme::body_text()),
-        ]),
-    ];
-    frame.render_widget(Clear, modal);
-    frame.render_widget(Paragraph::new(text).block(block), modal);
-}
-
 /// Bottom-right rect of the "↓ new output" follow pill inside the chat area.
 /// Pure function of the area so render and click routing agree.
 pub fn follow_pill_rect(area: Rect) -> Rect {

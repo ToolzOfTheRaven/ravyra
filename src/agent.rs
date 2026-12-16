@@ -1,8 +1,7 @@
 //! The agent loop: prompt -> model -> tool calls -> results -> repeat.
 //!
 //! The interactive TUI drives the worker through `WorkerCommand`s; all
-//! progress is streamed back as `UiEvent`s. Side-effectful tools pause for
-//! approval; `Cancel` interrupts mid-stream or mid-approval.
+//! progress is streamed back as `UiEvent`s. `Cancel` interrupts mid-turn.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,8 +31,6 @@ const MAX_TOOL_ROUNDS: usize = 25;
 pub enum WorkerCommand {
     /// Start (or queue) a user turn.
     Message(String),
-    /// The user's answer to a pending approval request.
-    Approval(ApprovalDecision),
     /// Apply and persist a new local model configuration.
     SetModel(ModelConfig),
     /// Replace the live session with a saved transcript for this workdir.
@@ -44,14 +41,6 @@ pub enum WorkerCommand {
     Cancel,
     /// Stop the worker and exit.
     Shutdown,
-}
-
-/// The user's answer to an approval modal.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ApprovalDecision {
-    Approve,
-    ApproveAlways,
-    Reject,
 }
 
 /// Run one conversation: single message (one-shot) or interactive TUI.
@@ -112,9 +101,6 @@ struct Worker {
     policy: Option<CompactionPolicy>,
     events: mpsc::UnboundedSender<UiEvent>,
     cancel: Arc<AtomicBool>,
-    notify: Arc<tokio::sync::Notify>,
-    /// Tools the user approved with "always this session".
-    always_approved: Vec<String>,
     /// Messages that arrived while a turn was running.
     inbox: VecDeque<String>,
     next_tool_id: u64,
@@ -136,8 +122,6 @@ pub async fn worker(
         policy: CompactionPolicy::for_window(context_window),
         events,
         cancel: Arc::new(AtomicBool::new(false)),
-        notify: Arc::new(tokio::sync::Notify::new()),
-        always_approved: Vec::new(),
         inbox: VecDeque::new(),
         next_tool_id: 1,
     };
@@ -146,14 +130,14 @@ pub async fn worker(
         match command {
             WorkerCommand::Message(text) => {
                 worker.reset_cancel();
-                let outcome = worker.run_turn(&text, &mut commands).await;
+                let outcome = worker.run_turn(&text).await;
                 match outcome {
                     Ok(()) => {
                         let _ = worker.events.send(UiEvent::TurnDone);
                         // Drain messages that queued up during the turn.
                         while let Some(next) = worker.inbox.pop_front() {
                             worker.reset_cancel();
-                            if worker.run_turn(&next, &mut commands).await.is_err() {
+                            if worker.run_turn(&next).await.is_err() {
                                 break;
                             }
                         }
@@ -212,7 +196,6 @@ pub async fn worker(
                 }
             },
             WorkerCommand::Cancel => worker.cancel_turn(),
-            WorkerCommand::Approval(_) => {}
             WorkerCommand::Shutdown => break,
         }
     }
@@ -232,7 +215,7 @@ impl Worker {
 
     /// Swap in a saved transcript and re-seed the system message with the
     /// current persona/tool schemas (a restored file contains only the
-    /// conversation messages). Approvals and tool ids start fresh.
+    /// conversation messages). Tool ids start fresh.
     fn restore_session(&mut self, mut session: Session) {
         session
             .messages
@@ -243,23 +226,15 @@ impl Worker {
         let note = format!("session restored: {}", session.id());
         self.session = session;
         self.next_tool_id = 1;
-        self.always_approved.clear();
         let _ = self.events.send(UiEvent::Note(note));
     }
 
     fn cancel_turn(&self) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.notify.notify_waiters();
     }
 
-    /// One full turn: stream the model, run approved tools, repeat.
-    /// `commands` stays reachable so approvals/cancels are not missed
-    /// while the turn is mid-flight.
-    async fn run_turn(
-        &mut self,
-        text: &str,
-        commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
-    ) -> Result<()> {
+    /// One full turn: stream the model, run tools, repeat.
+    async fn run_turn(&mut self, text: &str) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             let _ = self.events.send(UiEvent::Cancelled);
             return Ok(());
@@ -291,14 +266,11 @@ impl Worker {
             }
         };
         self.session.push_message(message)?;
-        self.streaming_conversation(commands).await
+        self.streaming_conversation().await
     }
 
     /// Tool loop with streaming: deltas go to the UI as they arrive.
-    async fn streaming_conversation(
-        &mut self,
-        commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
-    ) -> Result<()> {
+    async fn streaming_conversation(&mut self) -> Result<()> {
         for _ in 0..MAX_TOOL_ROUNDS {
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -349,9 +321,8 @@ impl Worker {
             // Capture pre-mutation content BEFORE the tool runs, so the TUI
             // diff shows real old/new instead of post-write garbage.
             let pre_content = pre_edit_content(&self.tools.config, &call);
-            let result = self
-                .run_tool_with_approval(&call, id, &tool, &summary, commands)
-                .await;
+            let _ = self.events.send(UiEvent::ToolRunning { id });
+            let result = tools::dispatch(&mut self.tools, &call).await;
 
             let (ok, output) = match &result {
                 Ok(value) => (
@@ -384,76 +355,6 @@ impl Worker {
             }
         }
         anyhow::bail!("agent exceeded {MAX_TOOL_ROUNDS} tool rounds")
-    }
-
-    /// Dispatch a tool, gating side-effectful ones behind the approval modal.
-    async fn run_tool_with_approval(
-        &mut self,
-        call: &Value,
-        id: u64,
-        tool: &str,
-        summary: &str,
-        commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
-    ) -> Result<Value> {
-        let needs_approval =
-            tools::is_side_effectful(tool) && !self.always_approved.iter().any(|t| t == tool);
-        if !needs_approval {
-            let _ = self.events.send(UiEvent::ToolRunning { id });
-            return tools::dispatch(&mut self.tools, call).await;
-        }
-
-        let _ = self.events.send(UiEvent::ApprovalRequest {
-            id,
-            tool: tool.to_string(),
-            summary: summary.to_string(),
-        });
-        match self.await_approval(commands).await {
-            ApprovalDecision::Approve => {
-                let _ = self.events.send(UiEvent::ToolRunning { id });
-                tools::dispatch(&mut self.tools, call).await
-            }
-            ApprovalDecision::ApproveAlways => {
-                self.always_approved.push(tool.to_string());
-                let _ = self.events.send(UiEvent::ToolRunning { id });
-                tools::dispatch(&mut self.tools, call).await
-            }
-            ApprovalDecision::Reject => Ok(json!({"ok": false, "error": "rejected by user"})),
-        }
-    }
-
-    /// Wait for an approval decision, noticing cancels and shutdowns.
-    async fn await_approval(
-        &mut self,
-        commands: &mut mpsc::UnboundedReceiver<WorkerCommand>,
-    ) -> ApprovalDecision {
-        let notify = self.notify.clone();
-        loop {
-            tokio::select! {
-                command = commands.recv() => match command {
-                    Some(WorkerCommand::Approval(decision)) => return decision,
-                    Some(WorkerCommand::Message(text)) => {
-                        self.inbox.push_back(text);
-                    }
-                    Some(WorkerCommand::SetModel(_))
-                    | Some(WorkerCommand::RestoreSession(_))
-                    | Some(WorkerCommand::ListModels) => {
-                        // Ignore config/restore commands while waiting for approval; retry after.
-                    }
-                    Some(WorkerCommand::Cancel) => {
-                        self.cancel_turn();
-                        return ApprovalDecision::Reject;
-                    }
-                    Some(WorkerCommand::Shutdown) | None => {
-                        return ApprovalDecision::Reject;
-                    }
-                },
-                _ = notify.notified() => {
-                    if self.cancel.load(Ordering::Relaxed) {
-                        return ApprovalDecision::Reject;
-                    }
-                }
-            }
-        }
     }
 }
 
