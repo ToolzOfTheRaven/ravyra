@@ -4,12 +4,12 @@ Guidance for AI coding agents working on this repository.
 
 ## What this is
 
-`pixy-harness` is Pixy's own standalone agent harness, written in Rust. It is a
+`pixy` is Pixy's own standalone agent harness, written in Rust. It is a
 single binary with no runtime dependencies outside crates.io: it talks to any
 OpenAI-compatible LLM server (`/chat/completions` with SSE streaming), runs an
 agent loop with file/bash/memory tools, and offers two modes:
 
-- **One-shot** — `pixy-harness "some message"` prints the final answer and exits.
+- **One-shot** — `pixy "some message"` prints the final answer and exits.
 - **Interactive TUI** — launched without a message; a ratatui chat interface
   with markdown-rendered streaming replies, collapsible tool cards, approval
   modals, a message queue and full mouse support ("candlelit edition": warm
@@ -25,7 +25,7 @@ deleted.)
 
 ```sh
 cargo build            # debug build (must stay warning-free-ish; see Conventions)
-cargo build --release  # release binary at target/release/pixy-harness
+cargo build --release  # release binary at target/release/pixy
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal is restored)
 cargo test             # 98 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, compaction.rs, tools/, ui/)

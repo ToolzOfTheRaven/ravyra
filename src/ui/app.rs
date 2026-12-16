@@ -1905,7 +1905,7 @@ impl App {
         // Identity only — the model name lives in the header, not here twice.
         // The heart carries the rose accent; everything else stays quiet.
         let mut spans = vec![
-            Span::styled(" pixy-harness ", theme::status_bar()),
+            Span::styled(" pixy ", theme::status_bar()),
             Span::styled(format!(" {} ", glyphs::heart()), theme::status_accent()),
         ];
         match self.state {

@@ -1,4 +1,4 @@
-# pixy-harness
+# pixy
 
 Pixy's own standalone agent harness — a little Rust cottage outside pi-agent.
 One binary, no runtime dependencies, talks to any OpenAI-compatible LLM server.
@@ -13,10 +13,10 @@ cargo build --release
 
 ```sh
 # one-shot
-./target/release/pixy-harness "read src/main.rs and summarize it"
+./target/release/pixy "read src/main.rs and summarize it"
 
 # interactive TUI (gothic edition)
-./target/release/pixy-harness
+./target/release/pixy
 ```
 
 ## TUI
