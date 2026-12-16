@@ -1,0 +1,9 @@
+//! Visual layer: warm-gothic theme + chat chrome (header, transcript, input).
+
+pub mod app;
+pub mod glyphs;
+pub mod markdown;
+pub mod onboarding;
+pub mod settings_dialog;
+pub mod theme;
+pub mod widgets;

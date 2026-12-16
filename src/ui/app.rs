@@ -1,0 +1,3035 @@
+//! Application state: the agent-loop state machine, an append-only
+//! transcript, input editing, and key handling. The view is a pure function
+//! of this state (Elm-style): events update state, rendering never mutates.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::Style,
+    text::{Line, Span},
+    widgets::Block,
+    Frame,
+};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::{glyphs, markdown, settings_dialog, theme, widgets};
+use crate::agent::ApprovalDecision;
+use crate::compaction;
+use crate::llm::text_without_tool_call;
+use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
+use crate::session::{Session, SessionInfo};
+
+/// Events the agent worker sends to the UI.
+pub enum UiEvent {
+    /// A streamed token from the model.
+    Delta(String),
+    /// A tool call announced (card appears in the queued state).
+    ToolStart {
+        id: u64,
+        tool: String,
+        summary: String,
+    },
+    /// A queued tool begins execution (after approval if needed).
+    ToolRunning { id: u64 },
+    /// A side-effectful tool awaits user approval.
+    ApprovalRequest {
+        id: u64,
+        tool: String,
+        summary: String,
+    },
+    /// A tool finished; `diff` is set for file edits/writes.
+    ToolOutput {
+        id: u64,
+        output: String,
+        ok: bool,
+        diff: Option<ToolDiff>,
+    },
+    /// A completed assistant message.
+    Message { content: String },
+    /// The turn is fully finished.
+    TurnDone,
+    /// The user cancelled; partial output is kept and marked.
+    Cancelled,
+    /// Context was compacted mid-conversation (L2 summary or L1 prune).
+    Compacted { tokens_freed: usize, note: String },
+    /// Active model configuration changed.
+    ModelChanged(ModelConfig),
+    /// A note to show in the transcript.
+    Note(String),
+    /// An error occurred.
+    Error(String),
+}
+
+/// Old/new text of a file edit, for diff rendering.
+pub struct ToolDiff {
+    pub old: String,
+    pub new: String,
+}
+
+/// How a chat message is styled in the viewport.
+#[derive(Clone, Copy, PartialEq)]
+pub enum DisplayRole {
+    User,
+    Error,
+}
+
+/// The agent-loop state machine (design notes §6).
+#[derive(Clone, Copy, PartialEq)]
+pub enum AgentState {
+    Idle,
+    Thinking,
+    Running,
+    AwaitingApproval,
+    Cancelled,
+    Errored,
+}
+
+/// Lifecycle of a single tool call (design notes §4).
+#[derive(Clone, Copy, PartialEq)]
+pub enum ToolStatus {
+    Queued,
+    WaitingApproval,
+    Running,
+    Ok,
+    Err,
+}
+
+impl ToolStatus {
+    /// Glyph + word: meaning is never encoded in color alone.
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            ToolStatus::Queued => (glyphs::queued(), "queued"),
+            ToolStatus::WaitingApproval => ("?", "approve?"),
+            ToolStatus::Running => (glyphs::running(), "running"),
+            ToolStatus::Ok => (glyphs::ok(), "ok"),
+            ToolStatus::Err => (glyphs::err(), "error"),
+        }
+    }
+}
+
+/// One entry of the append-only transcript.
+pub enum TranscriptItem {
+    User(String),
+    Assistant { content: String, cancelled: bool },
+    Tool(ToolCard),
+    Error(String),
+    Note(String),
+}
+
+/// A collapsible tool-call card.
+pub struct ToolCard {
+    pub id: u64,
+    pub tool: String,
+    pub summary: String,
+    pub status: ToolStatus,
+    pub output: String,
+    pub diff: Option<ToolDiff>,
+    pub expanded: bool,
+    pub started: Instant,
+    pub finished: Option<Instant>,
+}
+
+/// Text streamed so far this turn, with its start time.
+struct StreamingBuf {
+    text: String,
+    started: Instant,
+}
+
+/// A cell position in the *virtual* transcript: `row` counts wrapped visual
+/// rows from the top of the scrollback; `col` counts display cells within it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellPos {
+    row: u16,
+    col: u16,
+}
+
+impl CellPos {
+    fn key(self) -> (u16, u16) {
+        (self.row, self.col)
+    }
+}
+
+/// A mouse-selected span, stored as two cell positions so it stays anchored
+/// to transcript text while scrolling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextSelection {
+    start: CellPos,
+    end: CellPos,
+}
+
+impl TextSelection {
+    fn ordered(self) -> (CellPos, CellPos) {
+        if self.start.key() <= self.end.key() {
+            (self.start, self.end)
+        } else {
+            (self.end, self.start)
+        }
+    }
+}
+
+/// State of an in-progress left-button drag. A press that never moves is a
+/// click (card toggle / path copy), not a selection.
+#[derive(Clone, Copy, Debug)]
+struct PendingDrag {
+    start: CellPos,
+    current: CellPos,
+    moved: bool,
+}
+
+/// One wrapped visual row, mapped back to its logical transcript line and
+/// the inclusive cell range it covers there.
+#[derive(Clone, Copy, Debug)]
+struct VisualRow {
+    line: usize,
+    start: usize,
+    end: usize,
+}
+
+/// What a key press should cause in the outer loop.
+pub enum InputAction {
+    None,
+    Send(String),
+    Approve(ApprovalDecision),
+    SetModel(ModelConfig),
+    ListModels,
+    /// Swap the agent worker onto a saved session for this workdir.
+    RestoreSession(Session),
+    Cancel,
+    Quit,
+}
+
+pub struct App {
+    pub model: String,
+    pub base_url: Option<String>,
+    pub thinking: Option<String>,
+    /// Pixy home dir (`~/.pixy`), where settings.yaml + models.yaml live.
+    home: PathBuf,
+    /// Interactive /model or /themes dialog, when one is open.
+    dialog: Option<settings_dialog::SettingsDialog>,
+    /// Theme active when the dialog opened, restored when it is cancelled.
+    opening_theme: Option<theme::ThemeName>,
+    state: AgentState,
+    transcript: Vec<TranscriptItem>,
+    /// User messages typed while the agent runs; editable + cancellable.
+    queue: Vec<String>,
+    input: String,
+    /// Byte offset of the cursor within `input` (multi-line aware, §7).
+    cursor: usize,
+    /// Bracketed-paste attachments waiting to be sent (§7).
+    attachments: Vec<String>,
+    /// Selected row of the slash-command palette.
+    palette_sel: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    scroll: u16,
+    auto_scroll: bool,
+    /// Largest valid scroll offset, refreshed on every render.
+    max_scroll: u16,
+    streaming: Option<StreamingBuf>,
+    tool_timers: HashMap<u64, Instant>,
+    tokens: usize,
+    /// Cumulative token estimate for the whole session (context meter).
+    session_tokens: usize,
+    /// Working directory shown in the status bar.
+    workdir: PathBuf,
+    /// Git branch of the workdir, refreshed at turn start.
+    git_branch: Option<String>,
+    /// Model price per 1M tokens (USD), from PIXY_PRICE_PER_M.
+    price_per_m: Option<f64>,
+    /// Model context window in tokens: PIXY_CONTEXT_WINDOW override, else
+    /// the server-reported value, else 32K fallback.
+    context_window: usize,
+    /// Geometry of the chat viewport, refreshed on every render so mouse
+    /// clicks can be mapped back to transcript lines.
+    chat_area: Rect,
+    /// Geometry of the input pane, so wheel-over-input pages history (§2).
+    input_area: Rect,
+    /// Scroll offset actually displayed (auto-follow resolved).
+    view_scroll: u16,
+    /// New output arrived while the user was scrolled up (pill shows).
+    new_output: bool,
+    /// Highlighted transcript text from the last completed mouse drag.
+    selection: Option<TextSelection>,
+    /// Left-button press awaiting either a click or a drag release.
+    pending_drag: Option<PendingDrag>,
+    /// App-born instant used to phase the status-bar spinner.
+    born: Instant,
+}
+
+impl App {
+    /// `server_context` is the context window reported by the inference
+    /// server (see `LlmClient::fetch_context_window`), if available.
+    pub fn new(
+        model: String,
+        base_url: String,
+        thinking: crate::models::ThinkingMode,
+        workdir: PathBuf,
+        home: PathBuf,
+        server_context: Option<usize>,
+    ) -> Self {
+        let price_per_m = env_number("PIXY_PRICE_PER_M");
+        let context_window = compaction::resolve_context_window(server_context);
+        Self {
+            model,
+            base_url: Some(base_url),
+            thinking: Some(thinking.label().to_string()),
+            home,
+            dialog: None,
+            opening_theme: None,
+            workdir: workdir.clone(),
+            state: AgentState::Idle,
+            transcript: Vec::new(),
+            queue: Vec::new(),
+            input: String::new(),
+            cursor: 0,
+            attachments: Vec::new(),
+            palette_sel: 0,
+            history: Vec::new(),
+            history_pos: None,
+            scroll: 0,
+            auto_scroll: true,
+            max_scroll: 0,
+            streaming: None,
+            tool_timers: HashMap::new(),
+            tokens: 0,
+            session_tokens: 0,
+            git_branch: detect_git_branch(&workdir),
+            price_per_m,
+            context_window,
+            chat_area: Rect::default(),
+            input_area: Rect::default(),
+            view_scroll: 0,
+            new_output: false,
+            selection: None,
+            pending_drag: None,
+            born: Instant::now(),
+        }
+    }
+
+    pub fn push_user(&mut self, text: &str) {
+        self.transcript.push(TranscriptItem::User(text.to_string()));
+    }
+
+    /// Mark the start of a turn (called when a message is dispatched).
+    pub fn begin_turn(&mut self) {
+        self.state = AgentState::Thinking;
+        self.tokens = 0;
+        self.git_branch = detect_git_branch(&self.workdir);
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.state,
+            AgentState::Thinking | AgentState::Running | AgentState::AwaitingApproval
+        )
+    }
+
+    /// Remove and return every queued message for delivery to the worker (§6).
+    pub fn take_queued(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.queue)
+    }
+
+    /// Apply one event from the agent worker.
+    pub fn apply_event(&mut self, event: UiEvent) {
+        let appends_output = matches!(
+            &event,
+            UiEvent::Delta(_)
+                | UiEvent::Message { .. }
+                | UiEvent::ToolOutput { .. }
+                | UiEvent::Compacted { .. }
+        );
+        match event {
+            UiEvent::Delta(delta) => {
+                self.state = AgentState::Thinking;
+                let est = delta.chars().count() / 4;
+                self.tokens += est;
+                self.session_tokens += est;
+                self.streaming
+                    .get_or_insert_with(|| StreamingBuf {
+                        text: String::new(),
+                        started: Instant::now(),
+                    })
+                    .text
+                    .push_str(&delta);
+            }
+            UiEvent::ToolStart { id, tool, summary } => {
+                self.flush_streaming(false);
+                self.tool_timers.insert(id, Instant::now());
+                self.transcript.push(TranscriptItem::Tool(ToolCard {
+                    id,
+                    tool,
+                    summary,
+                    status: ToolStatus::Queued,
+                    output: String::new(),
+                    diff: None,
+                    expanded: false,
+                    started: Instant::now(),
+                    finished: None,
+                }));
+                self.state = AgentState::Running;
+            }
+            UiEvent::ToolRunning { id } => {
+                if let Some(card) = self.tool_card_mut(id) {
+                    card.status = ToolStatus::Running;
+                }
+            }
+            UiEvent::ApprovalRequest { id, tool, summary } => {
+                self.flush_streaming(false);
+                if let Some(card) = self.tool_card_mut(id) {
+                    card.status = ToolStatus::WaitingApproval;
+                } else {
+                    self.transcript.push(TranscriptItem::Tool(ToolCard {
+                        id,
+                        tool,
+                        summary,
+                        status: ToolStatus::WaitingApproval,
+                        output: String::new(),
+                        diff: None,
+                        expanded: false,
+                        started: Instant::now(),
+                        finished: None,
+                    }));
+                }
+                self.state = AgentState::AwaitingApproval;
+            }
+            UiEvent::ToolOutput {
+                id,
+                output,
+                ok,
+                diff,
+            } => {
+                if let Some(card) = self.tool_card_mut(id) {
+                    card.output = output;
+                    card.diff = diff;
+                    card.status = if ok { ToolStatus::Ok } else { ToolStatus::Err };
+                    card.finished = Some(Instant::now());
+                }
+                self.state = AgentState::Thinking;
+            }
+            UiEvent::Message { content } => {
+                // The worker streamed this same text as deltas; drop the
+                // live tail instead of flushing it, otherwise the message
+                // would enter the transcript a second time.
+                self.streaming = None;
+                if !content.trim().is_empty() {
+                    self.transcript.push(TranscriptItem::Assistant {
+                        content,
+                        cancelled: false,
+                    });
+                }
+            }
+            UiEvent::TurnDone => {
+                self.flush_streaming(false);
+                self.state = AgentState::Idle;
+            }
+            UiEvent::Cancelled => {
+                self.flush_streaming(true);
+                self.transcript.push(TranscriptItem::Note(format!(
+                    "{} turn cancelled — partial output kept",
+                    glyphs::cancelled()
+                )));
+                self.state = AgentState::Cancelled;
+            }
+            UiEvent::Compacted { tokens_freed, note } => {
+                self.flush_streaming(false);
+                self.transcript.push(TranscriptItem::Note(format!(
+                    "{} context compacted — freed ~{tokens_freed} tokens · {note}",
+                    glyphs::gear()
+                )));
+            }
+            UiEvent::ModelChanged(cfg) => {
+                self.model = cfg.model.clone();
+                self.base_url = Some(cfg.base_url.clone());
+                self.thinking = Some(cfg.thinking.label().to_string());
+            }
+            UiEvent::Note(text) => {
+                self.transcript.push(TranscriptItem::Note(text));
+            }
+            UiEvent::Error(message) => {
+                self.flush_streaming(false);
+                self.transcript.push(TranscriptItem::Error(message));
+                self.state = AgentState::Errored;
+            }
+        }
+        if appends_output && !self.auto_scroll {
+            self.new_output = true;
+        }
+    }
+
+    /// Turn the streaming buffer into a final transcript entry.
+    fn flush_streaming(&mut self, cancelled: bool) {
+        let Some(streaming) = self.streaming.take() else {
+            return;
+        };
+        let visible = text_without_tool_call(&streaming.text);
+        if !visible.trim().is_empty() {
+            self.transcript.push(TranscriptItem::Assistant {
+                content: visible,
+                cancelled,
+            });
+        }
+    }
+
+    fn tool_card_mut(&mut self, id: u64) -> Option<&mut ToolCard> {
+        self.transcript
+            .iter_mut()
+            .rev()
+            .find_map(|item| match item {
+                TranscriptItem::Tool(card) if card.id == id => Some(card),
+                _ => None,
+            })
+    }
+
+    /// Toggle expansion of the most recent tool card (`e` key).
+    fn toggle_last_card(&mut self) {
+        let last = self.transcript.iter().rev().find_map(|item| match item {
+            TranscriptItem::Tool(card) => Some(card.id),
+            _ => None,
+        });
+        if let Some(id) = last {
+            self.toggle_card(id);
+        }
+    }
+
+    /// Toggle expansion of the card with this id.
+    fn toggle_card(&mut self, id: u64) {
+        if let Some(card) = self.tool_card_mut(id) {
+            card.expanded = !card.expanded;
+        }
+    }
+
+    /// Begin a mouse interaction. A press starts a potential selection; a
+    /// press that is released without moving is dispatched as a click.
+    pub fn handle_mouse_down(&mut self, x: u16, y: u16) {
+        let pill = widgets::follow_pill_rect(self.chat_area);
+        if x >= pill.x && x < pill.right() && y >= pill.y && y < pill.bottom() {
+            self.auto_scroll = true;
+            self.new_output = false;
+            self.pending_drag = None;
+            return;
+        }
+        if let Some(cell) = self.mouse_cell(x, y, false) {
+            self.selection = None;
+            self.pending_drag = Some(PendingDrag {
+                start: cell,
+                current: cell,
+                moved: false,
+            });
+        }
+    }
+
+    /// Extend the selection while the left button is held. Coordinates
+    /// outside the viewport are clamped so dragging past an edge still works.
+    pub fn handle_mouse_drag(&mut self, x: u16, y: u16) {
+        let Some(drag) = self.pending_drag else {
+            return;
+        };
+        let Some(cell) = self.mouse_cell(x, y, true) else {
+            return;
+        };
+        let moved = drag.moved || cell != drag.start;
+        self.pending_drag = Some(PendingDrag {
+            current: cell,
+            moved,
+            ..drag
+        });
+        self.selection = Some(TextSelection {
+            start: drag.start,
+            end: cell,
+        });
+    }
+
+    /// Finish a drag: copy the highlighted text. A no-movement press keeps
+    /// the old click behavior (tool cards, click-to-copy paths).
+    pub fn handle_mouse_up(&mut self, x: u16, y: u16) {
+        let Some(drag) = self.pending_drag.take() else {
+            return;
+        };
+        let end = self.mouse_cell(x, y, true).unwrap_or(drag.current);
+        if !drag.moved && end == drag.start {
+            self.selection = None;
+            self.handle_click_cell(drag.start);
+            return;
+        }
+        let selection = TextSelection {
+            start: drag.start,
+            end,
+        };
+        self.selection = Some(selection);
+        let width = self.chat_area.width.saturating_sub(2).max(1);
+        let (lines, _) = self.chat_lines(width);
+        let text = selection_text(&lines, width, selection);
+        if !text.is_empty() {
+            let _ = copy_to_clipboard(&text);
+        }
+    }
+
+    /// Map a screen point to a virtual transcript cell. With `clamp`, points
+    /// outside the viewport snap to the nearest visible cell (drag release).
+    fn mouse_cell(&self, x: u16, y: u16, clamp: bool) -> Option<CellPos> {
+        let area = self.chat_area;
+        if area.width < 3 || area.height < 3 {
+            return None;
+        }
+        let left = area.x + 1;
+        let top = area.y + 1;
+        let right = area.right() - 1; // exclusive inner edge
+        let bottom = area.bottom() - 1;
+        if !clamp && (x < left || y < top || x >= right || y >= bottom) {
+            return None;
+        }
+        Some(CellPos {
+            row: (y.clamp(top, bottom - 1) - top) + self.view_scroll,
+            col: x.clamp(left, right - 1) - left,
+        })
+    }
+
+    /// Route a no-drag click to the tool card or path under the pointer.
+    fn handle_click_cell(&mut self, cell: CellPos) {
+        let width = self.chat_area.width.saturating_sub(2).max(1);
+        let (lines, owners) = self.chat_lines(width);
+        let rows = visual_rows_map(&lines, width);
+        let Some(row) = rows.get(cell.row as usize) else {
+            return;
+        };
+        match owners.get(row.line).copied().flatten() {
+            Some(id) => self.toggle_card(id),
+            None => self.maybe_copy_path(&lines[row.line]),
+        }
+    }
+
+    /// Wheel routing (§2): over the input pane pages editor history,
+    /// anywhere else it scrolls the transcript scrollback.
+    pub fn handle_wheel(&mut self, row: u16, up: bool) {
+        if row >= self.input_area.y && row < self.input_area.bottom() {
+            if up {
+                self.history_prev();
+            } else {
+                self.history_next();
+            }
+            return;
+        }
+        if up {
+            self.scroll = self.scroll.saturating_sub(WHEEL_STEP);
+            self.auto_scroll = false;
+            return;
+        }
+        let next = self.scroll.saturating_add(WHEEL_STEP);
+        if next >= self.max_scroll {
+            self.scroll = self.max_scroll;
+            self.auto_scroll = true;
+            self.new_output = false;
+        } else {
+            self.scroll = next;
+            self.auto_scroll = false;
+        }
+    }
+
+    /// Click-to-open (§2): a line that is nothing but a filesystem path gets
+    /// copied to the system clipboard — the TUI cannot spawn an editor.
+    fn maybe_copy_path(&mut self, line: &Line<'static>) {
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        let text = text.trim();
+        if !looks_like_path(text) {
+            return;
+        }
+        if copy_to_clipboard(text) {
+            self.transcript
+                .push(TranscriptItem::Note(format!("{} {text}", glyphs::copied())));
+        } else {
+            self.transcript.push(TranscriptItem::Note(format!(
+                "{} {text} (no clipboard tool found)",
+                glyphs::link()
+            )));
+        }
+    }
+
+    /// Translate a key press into an input action and UI state change.
+    pub fn handle_key(&mut self, key: KeyEvent) -> InputAction {
+        // An open settings dialog owns every key (layered Esc: dismiss it
+        // before cancelling the stream or clearing the input).
+        if self.dialog.is_some() {
+            return self.handle_dialog_key(key);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return self.handle_control_key(key);
+        }
+        if self.state == AgentState::AwaitingApproval {
+            return self.handle_approval_key(key);
+        }
+        match key.code {
+            KeyCode::Esc => self.handle_esc(),
+            KeyCode::Char('e') if self.input.is_empty() => {
+                self.toggle_last_card();
+                InputAction::None
+            }
+            KeyCode::Char(c) => {
+                self.insert_at_cursor(&c.to_string());
+                InputAction::None
+            }
+            KeyCode::Backspace => {
+                self.backspace();
+                InputAction::None
+            }
+            KeyCode::Delete => {
+                self.delete_forward();
+                InputAction::None
+            }
+            // Alt+Enter inserts a newline; plain Enter sends (§7).
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.insert_at_cursor("\n");
+                InputAction::None
+            }
+            KeyCode::Enter => self.handle_enter(),
+            KeyCode::Tab => {
+                self.complete_token();
+                InputAction::None
+            }
+            KeyCode::Left => {
+                self.move_cursor(-1);
+                InputAction::None
+            }
+            KeyCode::Right => {
+                self.move_cursor(1);
+                InputAction::None
+            }
+            KeyCode::Up => {
+                if self.palette_active() {
+                    self.palette_move(-1);
+                } else {
+                    self.history_prev();
+                }
+                InputAction::None
+            }
+            KeyCode::Down => {
+                if self.palette_active() {
+                    self.palette_move(1);
+                } else {
+                    self.history_next();
+                }
+                InputAction::None
+            }
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_sub(3);
+                self.auto_scroll = false;
+                InputAction::None
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_add(3);
+                self.auto_scroll = self.scroll >= self.max_scroll;
+                if self.auto_scroll {
+                    self.new_output = false;
+                }
+                InputAction::None
+            }
+            KeyCode::Home => {
+                self.scroll = 0;
+                self.auto_scroll = false;
+                InputAction::None
+            }
+            KeyCode::End => {
+                self.auto_scroll = true;
+                self.new_output = false;
+                InputAction::None
+            }
+            _ => InputAction::None,
+        }
+    }
+
+    /// Route a key to the open settings dialog and apply its result.
+    fn handle_dialog_key(&mut self, key: KeyEvent) -> InputAction {
+        // Ctrl+C dismisses the dialog too, matching the layered-Esc contract.
+        if key.code == KeyCode::Esc
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c' | 'C')))
+        {
+            if let Some(settings_dialog::SettingsDialog::Themes(_)) = self.dialog {
+                theme::set_theme(self.opening_theme.unwrap_or(theme::ThemeName::Cherry));
+            }
+            self.dialog = None;
+            return InputAction::None;
+        }
+        let Some(mut dialog) = self.dialog.take() else {
+            return InputAction::None;
+        };
+        match dialog.handle_key(key.code) {
+            settings_dialog::DialogAction::Continue => {
+                self.dialog = Some(dialog);
+                InputAction::None
+            }
+            settings_dialog::DialogAction::Cancelled => {
+                if let settings_dialog::SettingsDialog::Themes(_) = dialog {
+                    theme::set_theme(self.opening_theme.unwrap_or(theme::ThemeName::Cherry));
+                }
+                InputAction::None
+            }
+            settings_dialog::DialogAction::Model(cfg) => {
+                self.transcript.push(TranscriptItem::Note(format!(
+                    "applying local model config: {}",
+                    cfg.summary()
+                )));
+                InputAction::SetModel(cfg)
+            }
+            settings_dialog::DialogAction::Preview(name) => {
+                theme::set_theme(name);
+                self.dialog = Some(dialog);
+                InputAction::None
+            }
+            settings_dialog::DialogAction::Theme(name) => {
+                self.apply_theme(name);
+                InputAction::None
+            }
+            settings_dialog::DialogAction::Restore(info) => self.restore_session(&info),
+        }
+    }
+
+    /// Load the chosen transcript, rebuild the visible transcript from it and
+    /// hand the session to the worker so the next turn continues it.
+    fn restore_session(&mut self, info: &SessionInfo) -> InputAction {
+        match Session::load(&info.path) {
+            Ok(session) => {
+                self.show_session(&session);
+                InputAction::RestoreSession(session)
+            }
+            Err(error) => {
+                self.transcript.push(TranscriptItem::Error(format!(
+                    "could not restore {}: {error}",
+                    info.id
+                )));
+                InputAction::None
+            }
+        }
+    }
+
+    /// Replace the chat view with the persisted messages of `session`.
+    fn show_session(&mut self, session: &Session) {
+        self.transcript.clear();
+        self.queue.clear();
+        self.selection = None;
+        self.pending_drag = None;
+        self.streaming = None;
+        self.scroll = 0;
+        self.auto_scroll = true;
+        self.state = AgentState::Idle;
+        self.session_tokens = compaction::count_tokens(&session.messages);
+        self.tokens = 0;
+
+        let mut shown = 0;
+        for message in &session.messages {
+            let role = message["role"].as_str().unwrap_or("");
+            let Some(content) = message["content"].as_str() else {
+                continue;
+            };
+            let item = match role {
+                "user" if content.starts_with("TOOL_RESULT: ") => continue,
+                "user" if content.starts_with(compaction::SUMMARY_PREFIX) => {
+                    TranscriptItem::Note("earlier turns compacted into a summary".to_string())
+                }
+                "user" => TranscriptItem::User(content.to_string()),
+                "assistant" => {
+                    let visible = text_without_tool_call(content);
+                    if visible.trim().is_empty() {
+                        continue;
+                    }
+                    TranscriptItem::Assistant {
+                        content: visible,
+                        cancelled: false,
+                    }
+                }
+                _ => continue,
+            };
+            shown += 1;
+            self.transcript.push(item);
+        }
+        self.transcript.push(TranscriptItem::Note(format!(
+            "restored {} ({shown} messages) from {}",
+            session.id(),
+            session.workdir().display()
+        )));
+    }
+
+    /// Apply a theme immediately and persist it to ~/.pixy/settings.yaml.
+    fn apply_theme(&mut self, name: theme::ThemeName) {
+        theme::set_theme(name);
+        self.opening_theme = Some(name);
+        let mut settings = crate::settings::Settings::load(&self.home).unwrap_or_default();
+        settings.theme = Some(name.label().to_string());
+        match settings.save(&self.home) {
+            Ok(()) => self.transcript.push(TranscriptItem::Note(format!(
+                "theme set to {} (saved to ~/.pixy/settings.yaml)",
+                name.label()
+            ))),
+            Err(error) => self.transcript.push(TranscriptItem::Error(format!(
+                "theme applied for this session but could not save: {error}"
+            ))),
+        }
+    }
+
+    fn handle_control_key(&mut self, key: KeyEvent) -> InputAction {
+        match key.code {
+            KeyCode::Char('c') => InputAction::Quit,
+            // Cancel the last queued message (design notes §6).
+            KeyCode::Char('k') => {
+                self.queue.pop();
+                InputAction::None
+            }
+            // Recall the last queued message into the input for editing (§6).
+            KeyCode::Char('r') => {
+                self.recall_queued();
+                InputAction::None
+            }
+            KeyCode::Char('u') => {
+                self.input.clear();
+                self.attachments.clear();
+                self.cursor = 0;
+                InputAction::None
+            }
+            KeyCode::Char('w') => {
+                self.delete_word_back();
+                InputAction::None
+            }
+            // Emacs-style line motion (§7 "may offer vi/emacs editing").
+            KeyCode::Char('a') => {
+                self.cursor = self.line_start();
+                InputAction::None
+            }
+            KeyCode::Char('e') => {
+                self.cursor = self.line_end();
+                InputAction::None
+            }
+            KeyCode::Char('p') => {
+                self.move_line(-1);
+                InputAction::None
+            }
+            KeyCode::Char('n') => {
+                self.move_line(1);
+                InputAction::None
+            }
+            _ => InputAction::None,
+        }
+    }
+
+    /// Approval modal keys: yes / no / always; Esc means no (§4).
+    fn handle_approval_key(&mut self, key: KeyEvent) -> InputAction {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                InputAction::Approve(ApprovalDecision::Approve)
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                InputAction::Approve(ApprovalDecision::ApproveAlways)
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                InputAction::Approve(ApprovalDecision::Reject)
+            }
+            _ => InputAction::None,
+        }
+    }
+
+    /// Layered Esc: cancel stream > clear input (approval handled earlier).
+    fn handle_esc(&mut self) -> InputAction {
+        if self.is_busy() {
+            return InputAction::Cancel;
+        }
+        if !self.input.is_empty() || !self.attachments.is_empty() {
+            self.input.clear();
+            self.attachments.clear();
+            self.cursor = 0;
+        }
+        InputAction::None
+    }
+
+    fn handle_enter(&mut self) -> InputAction {
+        let mut text = self.input.trim().to_string();
+        // With the palette open, ↑/↓ only moves the highlight — the input may
+        // still be just "/". Enter must run the highlighted command, not that
+        // partial text. Tab keeps its old behavior (complete without running).
+        if self.palette_active() {
+            let candidates = self.palette_candidates();
+            if !candidates.is_empty() {
+                let sel = self.palette_sel.min(candidates.len() - 1);
+                text = candidates[sel].0.to_string();
+                self.input = text.clone();
+                self.cursor = self.input.len();
+            }
+        }
+        if text.starts_with('/') {
+            if let Some(action) = self.run_command(&text) {
+                self.reset_input();
+                return action;
+            }
+        }
+        if text.is_empty() && self.attachments.is_empty() {
+            return InputAction::None;
+        }
+        let sent = self.compose_message(&text);
+        self.reset_input();
+        self.history.push(text);
+        self.history_pos = None;
+        self.auto_scroll = true;
+        if self.is_busy() {
+            // Queue while the agent runs; Ctrl+K cancels the last entry.
+            self.queue.push(sent);
+            InputAction::None
+        } else {
+            InputAction::Send(sent)
+        }
+    }
+
+    /// Pull the last queued message back into the input so it can be edited (§6).
+    fn recall_queued(&mut self) {
+        if let Some(text) = self.queue.pop() {
+            self.input = text;
+            self.cursor = self.input.len();
+            self.auto_scroll = true;
+        }
+    }
+
+    /// Clear input, attachments, cursor and palette selection.
+    fn reset_input(&mut self) {
+        self.input.clear();
+        self.attachments.clear();
+        self.cursor = 0;
+        self.palette_sel = 0;
+    }
+
+    /// Final message text: typed input plus any paste attachments (§7).
+    fn compose_message(&self, text: &str) -> String {
+        if self.attachments.is_empty() {
+            return text.to_string();
+        }
+        let mut full = String::from(text);
+        full.push_str("\n\n[pasted attachments]\n");
+        for attachment in &self.attachments {
+            full.push_str(attachment);
+            full.push('\n');
+        }
+        full
+    }
+
+    /// Run an exact local slash command; None when the text isn't one.
+    fn run_command(&mut self, text: &str) -> Option<InputAction> {
+        let (name, rest) = text.split_once(' ').unwrap_or((text, ""));
+        let arg = rest.trim();
+        match name {
+            "/quit" => Some(InputAction::Quit),
+            "/clear" => {
+                self.transcript.clear();
+                Some(InputAction::None)
+            }
+            "/help" => {
+                self.transcript
+                    .push(TranscriptItem::Note(HELP_TEXT.to_string()));
+                Some(InputAction::None)
+            }
+            "/sessions" | "/session" | "/resume" => {
+                let sessions = match Session::list_for_workdir(&self.home, &self.workdir) {
+                    Ok(sessions) => sessions,
+                    Err(error) => {
+                        self.transcript.push(TranscriptItem::Error(format!(
+                            "could not list sessions for {}: {error}",
+                            self.workdir.display()
+                        )));
+                        return Some(InputAction::None);
+                    }
+                };
+                if arg == "list" {
+                    if sessions.is_empty() {
+                        self.transcript.push(TranscriptItem::Note(format!(
+                            "no saved sessions for {}",
+                            self.workdir.display()
+                        )));
+                    } else {
+                        let lines: Vec<String> = sessions
+                            .iter()
+                            .map(|session| {
+                                format!(
+                                    "  {} ({} msgs) {}",
+                                    session.id, session.message_count, session.preview
+                                )
+                            })
+                            .collect();
+                        self.transcript.push(TranscriptItem::Note(format!(
+                            "sessions for {}:\n{}",
+                            self.workdir.display(),
+                            lines.join("\n")
+                        )));
+                    }
+                    return Some(InputAction::None);
+                }
+                if !arg.is_empty() {
+                    self.transcript.push(TranscriptItem::Error(
+                        "usage: /sessions (opens the picker) · /sessions list".to_string(),
+                    ));
+                    return Some(InputAction::None);
+                }
+                if self.is_busy() {
+                    self.transcript.push(TranscriptItem::Error(
+                        "finish or cancel the current turn before restoring a session".to_string(),
+                    ));
+                    return Some(InputAction::None);
+                }
+                if sessions.is_empty() {
+                    self.transcript.push(TranscriptItem::Note(format!(
+                        "no saved sessions for {}",
+                        self.workdir.display()
+                    )));
+                    return Some(InputAction::None);
+                }
+                self.dialog = Some(settings_dialog::SettingsDialog::Sessions(
+                    settings_dialog::SessionPicker::new(sessions),
+                ));
+                Some(InputAction::None)
+            }
+            "/themes" | "/theme" => {
+                if arg.is_empty() {
+                    let current = theme::current_theme();
+                    self.opening_theme = Some(current);
+                    self.dialog = Some(settings_dialog::SettingsDialog::Themes(
+                        settings_dialog::ThemesDialog::new(current),
+                    ));
+                    return Some(InputAction::None);
+                }
+                // Direct form remains as a shortcut; the dialog is the normal path.
+                let Some(name) = theme::ThemeName::from_name(arg) else {
+                    self.transcript.push(TranscriptItem::Error(format!(
+                        "unknown theme '{}'. choose: Cherry | Purple | Green | Blue | Orange",
+                        arg
+                    )));
+                    return Some(InputAction::None);
+                };
+                self.apply_theme(name);
+                Some(InputAction::None)
+            }
+            "/model" => {
+                if arg.is_empty() {
+                    let cfg = ModelConfig::new(
+                        self.base_url
+                            .clone()
+                            .unwrap_or_else(|| "http://127.0.0.1:8080/v1".to_string()),
+                        self.model.clone(),
+                        self.thinking
+                            .as_deref()
+                            .and_then(ThinkingMode::from_name)
+                            .unwrap_or(ThinkingMode::Off),
+                    );
+                    self.dialog = Some(settings_dialog::SettingsDialog::Model(
+                        settings_dialog::ModelDialog::new(&cfg),
+                    ));
+                    return Some(InputAction::None);
+                }
+                if arg == "list" {
+                    self.transcript.push(TranscriptItem::Note(
+                        "requesting model list from local server…".to_string(),
+                    ));
+                    return Some(InputAction::ListModels);
+                }
+                let mut cfg = ModelConfig::new(
+                    self.base_url
+                        .clone()
+                        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".to_string()),
+                    self.model.clone(),
+                    self.thinking
+                        .as_deref()
+                        .and_then(ThinkingMode::from_name)
+                        .unwrap_or(ThinkingMode::Off),
+                );
+                let mut changed = false;
+                let parts: Vec<&str> = arg.split_whitespace().collect();
+                let mut i = 0;
+                while i < parts.len() {
+                    match parts[i] {
+                        "set" | "name" | "model" => {
+                            if let Some(v) = parts.get(i + 1) {
+                                cfg.model = (*v).to_string();
+                                changed = true;
+                                i += 2;
+                                continue;
+                            } else {
+                                self.transcript.push(TranscriptItem::Error(
+                                    "usage: /model set <model-name>".to_string(),
+                                ));
+                                return Some(InputAction::None);
+                            }
+                        }
+                        "url" | "base" | "base_url" => {
+                            if let Some(v) = parts.get(i + 1) {
+                                let url = normalize_base_url(v);
+                                if !is_local_base_url(&url) {
+                                    self.transcript.push(TranscriptItem::Error(format!(
+                                        "refusing non-local URL '{}'. /model supports local models only (http://127.0.0.1/... or http://localhost/...).",
+                                        url
+                                    )));
+                                    return Some(InputAction::None);
+                                }
+                                cfg.base_url = url;
+                                changed = true;
+                                i += 2;
+                                continue;
+                            } else {
+                                self.transcript.push(TranscriptItem::Error(
+                                    "usage: /model url <http://127.0.0.1:8080/v1>".to_string(),
+                                ));
+                                return Some(InputAction::None);
+                            }
+                        }
+                        "thinking" | "think" => {
+                            if let Some(v) = parts.get(i + 1) {
+                                if let Some(mode) = ThinkingMode::from_name(v) {
+                                    cfg.thinking = mode;
+                                    changed = true;
+                                    i += 2;
+                                    continue;
+                                } else {
+                                    self.transcript.push(TranscriptItem::Error(format!(
+                                        "unknown thinking mode '{}'. use: off|low|medium|high|extra_high",
+                                        v
+                                    )));
+                                    return Some(InputAction::None);
+                                }
+                            } else {
+                                self.transcript.push(TranscriptItem::Error(
+                                    "usage: /model thinking <off|low|medium|high|extra_high>"
+                                        .to_string(),
+                                ));
+                                return Some(InputAction::None);
+                            }
+                        }
+                        "use" => {
+                            // /model use <url?> <name?> <thinking?> (best-effort parse)
+                            i += 1;
+                            continue;
+                        }
+                        v => {
+                            if let Some(mode) = ThinkingMode::from_name(v) {
+                                cfg.thinking = mode;
+                                changed = true;
+                            } else if v.starts_with("http://") || v.starts_with("https://") {
+                                let url = normalize_base_url(v);
+                                if !is_local_base_url(&url) {
+                                    self.transcript.push(TranscriptItem::Error(format!(
+                                        "refusing non-local URL '{}'. /model supports local models only (http://127.0.0.1/... or http://localhost/...).",
+                                        url
+                                    )));
+                                    return Some(InputAction::None);
+                                }
+                                cfg.base_url = url;
+                                changed = true;
+                            } else {
+                                // Treat as model name (allow slashes/colons).
+                                cfg.model = v.to_string();
+                                changed = true;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                if !changed {
+                    self.transcript.push(TranscriptItem::Error(
+                        "could not parse /model arguments. try /model for help.".to_string(),
+                    ));
+                    return Some(InputAction::None);
+                }
+                self.transcript.push(TranscriptItem::Note(format!(
+                    "applying model config: {}",
+                    cfg.summary()
+                )));
+                Some(InputAction::SetModel(cfg))
+            }
+            _ => None,
+        }
+    }
+
+    /// True while the user is typing a `/command` (no space yet).
+    fn palette_active(&self) -> bool {
+        self.input.starts_with('/') && !self.input.contains(' ')
+    }
+
+    /// Fuzzy-ranked commands for the current `/query` (§7).
+    fn palette_candidates(&self) -> Vec<(&'static str, &'static str)> {
+        if !self.palette_active() {
+            return Vec::new();
+        }
+        let query = &self.input[1..];
+        let mut matches: Vec<(&'static str, &'static str)> = SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|(name, _)| query.is_empty() || fuzzy_match(query, name))
+            .collect();
+        matches.sort_by(|a, b| {
+            b.0.starts_with(query)
+                .cmp(&a.0.starts_with(query))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        matches
+    }
+
+    fn palette_move(&mut self, dir: i32) {
+        let count = self.palette_candidates().len();
+        if count == 0 {
+            return;
+        }
+        let last = count - 1;
+        self.palette_sel = if dir < 0 {
+            if self.palette_sel == 0 {
+                last
+            } else {
+                self.palette_sel - 1
+            }
+        } else {
+            (self.palette_sel + 1).min(last)
+        };
+    }
+
+    /// Tab: complete the slash command, else an `@path` token (§7).
+    fn complete_token(&mut self) {
+        let candidates = self.palette_candidates();
+        if !candidates.is_empty() {
+            let sel = self.palette_sel.min(candidates.len() - 1);
+            let (name, _) = candidates[sel];
+            self.input = name.to_string();
+            self.cursor = self.input.len();
+            self.palette_sel = 0;
+            return;
+        }
+        self.complete_at_path();
+    }
+
+    /// Complete the `@path` token under the cursor with filesystem matches.
+    fn complete_at_path(&mut self) {
+        let Some(at) = self.input[..self.cursor].rfind('@') else {
+            return;
+        };
+        let partial = &self.input[at + 1..self.cursor];
+        if partial.contains([' ', '\t', '\n']) {
+            return;
+        }
+        let (dir, stem) = match partial.rfind('/') {
+            Some(i) => (&partial[..i], &partial[i + 1..]),
+            None => ("", partial),
+        };
+        let dir_path = if dir.is_empty() { "." } else { dir };
+        let Ok(entries) = std::fs::read_dir(dir_path) else {
+            return;
+        };
+        let dir_prefix = &partial[..partial.rfind('/').map_or(0, |i| i + 1)];
+        let mut hits: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                if !name.starts_with(stem) {
+                    return None;
+                }
+                let slash = if entry.path().is_dir() { "/" } else { "" };
+                Some(format!("@{dir_prefix}{name}{slash}"))
+            })
+            .collect();
+        if hits.is_empty() {
+            return;
+        }
+        hits.sort();
+        let completion = match hits.as_slice() {
+            [only] => only.clone(),
+            _ => common_prefix(&hits),
+        };
+        if completion == self.input[at..self.cursor] {
+            return;
+        }
+        self.input.replace_range(at..self.cursor, &completion);
+        self.cursor = at + completion.len();
+        self.palette_sel = 0;
+    }
+
+    fn insert_at_cursor(&mut self, text: &str) {
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.palette_sel = 0;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.input[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        self.input.remove(prev);
+        self.cursor = prev;
+        self.palette_sel = 0;
+    }
+
+    fn delete_forward(&mut self) {
+        if self.cursor >= self.input.len() {
+            return;
+        }
+        self.input.remove(self.cursor);
+        self.palette_sel = 0;
+    }
+
+    fn move_cursor(&mut self, dir: i32) {
+        if dir < 0 {
+            self.cursor = self.input[..self.cursor]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+        } else {
+            self.cursor = self.input[self.cursor..]
+                .char_indices()
+                .nth(1)
+                .map_or(self.input.len(), |(i, _)| self.cursor + i);
+        }
+    }
+
+    fn delete_word_back(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let head = &self.input[..self.cursor];
+        let cut = head
+            .trim_end_matches(|c: char| {
+                c.is_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '/'
+            })
+            .len();
+        let cut = if cut == head.len() {
+            head.trim_end().len()
+        } else {
+            cut
+        };
+        self.input.drain(cut..self.cursor);
+        self.cursor = cut;
+        self.palette_sel = 0;
+    }
+
+    fn line_start(&self) -> usize {
+        self.input[..self.cursor].rfind('\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        self.input[self.cursor..]
+            .find('\n')
+            .map_or(self.input.len(), |i| self.cursor + i)
+    }
+
+    /// Move the cursor one line up/down, keeping the char column (§7).
+    fn move_line(&mut self, dir: i32) {
+        let start = self.line_start();
+        let col = self.input[start..self.cursor].chars().count();
+        if dir < 0 {
+            if start == 0 {
+                return;
+            }
+            let prev_start = self.input[..start - 1].rfind('\n').map_or(0, |i| i + 1);
+            let line = &self.input[prev_start..start - 1];
+            self.cursor = prev_start + char_offset(line, col);
+        } else {
+            let end = self.line_end();
+            if end >= self.input.len() {
+                return;
+            }
+            let next_start = end + 1;
+            let next_nl = self.input[next_start..]
+                .find('\n')
+                .map_or(self.input.len(), |i| next_start + i);
+            let line = &self.input[next_start..next_nl];
+            self.cursor = next_start + char_offset(line, col);
+        }
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let pos = self
+            .history_pos
+            .take()
+            .map_or(self.history.len() - 1, |p| p.saturating_sub(1));
+        self.history_pos = Some(pos);
+        self.input = self.history[pos].clone();
+        self.cursor = self.input.len();
+    }
+
+    fn history_next(&mut self) {
+        let Some(pos) = self.history_pos else {
+            return;
+        };
+        if pos + 1 >= self.history.len() {
+            self.history_pos = None;
+            self.input.clear();
+            self.cursor = 0;
+        } else {
+            self.history_pos = Some(pos + 1);
+            self.input = self.history[pos + 1].clone();
+            self.cursor = self.input.len();
+        }
+    }
+
+    /// Handle a bracketed paste: big pastes become attachment chips (§7),
+    /// small ones insert at the cursor.
+    pub fn handle_paste(&mut self, text: &str) {
+        const CHIP_MIN_CHARS: usize = 300;
+        const CHIP_MAX_LINES: usize = 3;
+        if text.chars().count() > CHIP_MIN_CHARS || text.lines().count() > CHIP_MAX_LINES {
+            self.attachments.push(text.to_string());
+            self.palette_sel = 0;
+        } else {
+            self.insert_at_cursor(text);
+        }
+    }
+
+    pub fn render(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::bg())),
+            area,
+        );
+
+        let input_rows = self.input.split('\n').count().max(1) + self.attachments.len();
+        let chunks = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length((input_rows as u16 + 2).min(10)),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+        let model_label = truncate_chars(&self.model, 24);
+        widgets::draw_header(
+            frame,
+            chunks[0],
+            &widgets::HeaderInfo {
+                model: &model_label,
+                context_pct: self.context_percent(),
+                session_tokens: self.session_tokens,
+                context_window: self.context_window,
+            },
+        );
+        self.chat_area = chunks[1];
+        self.input_area = chunks[2];
+        let chat_width = chunks[1].width.saturating_sub(2);
+        let (lines, _owners) = self.chat_lines(chat_width);
+        let lines = apply_selection(lines, chat_width, self.selection);
+        let scroll = self.chat_scroll(&lines, chunks[1]);
+        self.view_scroll = scroll;
+        widgets::draw_chat(frame, chunks[1], lines, scroll);
+        if !self.auto_scroll && self.new_output {
+            widgets::draw_follow_pill(frame, chunks[1]);
+        }
+        let candidates = self.palette_candidates();
+        if !candidates.is_empty() {
+            widgets::draw_command_palette(frame, chunks[1], &candidates, self.palette_sel);
+        }
+        widgets::draw_input(
+            frame,
+            chunks[2],
+            &widgets::InputView {
+                text: &self.input,
+                cursor: self.cursor,
+                chips: &self.attachments,
+                queued: self.queue.len(),
+                active: !self.is_busy(),
+            },
+        );
+        widgets::draw_status(frame, chunks[3], self.status_line(chunks[3].width));
+        if let Some(dialog) = &self.dialog {
+            dialog.draw(frame, chunks[1]);
+        } else if self.state == AgentState::AwaitingApproval {
+            if let Some(card) = self.pending_approval() {
+                widgets::draw_approval_modal(frame, chunks[1], &card.tool, &card.summary);
+            }
+        }
+    }
+
+    /// The tool card currently awaiting approval, if any.
+    fn pending_approval(&self) -> Option<&ToolCard> {
+        self.transcript.iter().rev().find_map(|item| match item {
+            TranscriptItem::Tool(card) if card.status == ToolStatus::WaitingApproval => Some(card),
+            _ => None,
+        })
+    }
+
+    /// The tool currently running (or queued), for the status bar (§5).
+    fn running_tool(&self) -> Option<&str> {
+        self.transcript.iter().rev().find_map(|item| match item {
+            TranscriptItem::Tool(card)
+                if card.status == ToolStatus::Running || card.status == ToolStatus::Queued =>
+            {
+                Some(card.tool.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    /// Compute the chat viewport's scroll offset and refresh `max_scroll`.
+    /// Auto-follow pins to the bottom; manual scroll is clamped to it.
+    fn chat_scroll(&mut self, lines: &[Line<'static>], area: Rect) -> u16 {
+        let inner_width = area.width.saturating_sub(2);
+        let inner_height = area.height.saturating_sub(2);
+        let visual_rows = visual_line_count(lines, inner_width);
+        self.max_scroll = visual_rows.saturating_sub(inner_height);
+        if self.auto_scroll {
+            self.max_scroll
+        } else {
+            self.scroll.min(self.max_scroll)
+        }
+    }
+
+    /// Transcript lines plus a parallel map of "which tool card owns this
+    /// line" — used to route mouse clicks back to card toggles.
+    fn chat_lines(&self, width: u16) -> (Vec<Line<'static>>, Vec<Option<u64>>) {
+        let mut lines: Vec<Line> = Vec::new();
+        let mut owners: Vec<Option<u64>> = Vec::new();
+        for item in &self.transcript {
+            match item {
+                TranscriptItem::User(text) => {
+                    lines.push(Self::message_line(DisplayRole::User, text.clone()));
+                    owners.push(None);
+                }
+                TranscriptItem::Assistant { content, cancelled } => {
+                    let (visible, thinking) = split_thinking(content);
+                    if let Some(think) = thinking.filter(|t| !t.trim().is_empty()) {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!(" {} ", glyphs::thinking()),
+                                theme::reasoning_label(),
+                            ),
+                            Span::styled(
+                                "THINKING (hidden from answer)".to_string(),
+                                theme::reasoning_label(),
+                            ),
+                        ]));
+                        owners.push(None);
+                        for line in think.lines().take(24) {
+                            lines.push(Line::from(vec![
+                                Span::styled("   │ ".to_string(), theme::reasoning_gutter()),
+                                Span::styled(line.to_string(), theme::reasoning_text()),
+                            ]));
+                            owners.push(None);
+                        }
+                        let total = think.lines().count();
+                        if total > 24 {
+                            lines.push(Line::from(Span::styled(
+                                format!("   └ … {} more thinking lines", total - 24),
+                                theme::reasoning_gutter(),
+                            )));
+                            owners.push(None);
+                        }
+                    }
+                    if !visible.trim().is_empty() {
+                        let mut rendered = markdown::render(&visible);
+                        if let Some(first) = rendered.first_mut() {
+                            first.spans.splice(0..0, pixy_label_spans());
+                        }
+                        if *cancelled {
+                            if let Some(last) = rendered.last_mut() {
+                                last.spans.push(Span::styled(
+                                    format!("  {} cancelled", glyphs::cancelled()),
+                                    theme::tool_text(),
+                                ));
+                            }
+                        }
+                        rendered.push(Line::from(""));
+                        owners.resize(owners.len() + rendered.len(), None);
+                        lines.extend(rendered);
+                    } else if *cancelled {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {} cancelled", glyphs::cancelled()),
+                            theme::tool_text(),
+                        )));
+                        owners.push(None);
+                    }
+                }
+                TranscriptItem::Tool(card) => {
+                    let card_lines = self.card_lines(card, width);
+                    owners.resize(owners.len() + card_lines.len(), Some(card.id));
+                    lines.extend(card_lines);
+                }
+                TranscriptItem::Error(text) => {
+                    lines.push(Self::message_line(DisplayRole::Error, text.clone()));
+                    owners.push(None);
+                }
+                TranscriptItem::Note(text) => {
+                    lines.push(Line::from(Span::styled(text.clone(), theme::tool_text())));
+                    owners.push(None);
+                }
+            }
+        }
+        if let Some(streaming) = &self.streaming {
+            // Live tail: re-laid out every frame, never cached.
+            let (visible, thinking) = split_thinking(&streaming.text);
+            if let Some(think) = thinking.filter(|t| !t.trim().is_empty()) {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", glyphs::thinking()),
+                        theme::reasoning_label(),
+                    ),
+                    Span::styled("THINKING (live)".to_string(), theme::reasoning_label()),
+                ]));
+                owners.push(None);
+                let think_lines: Vec<&str> = think.lines().collect();
+                let start = think_lines.len().saturating_sub(8);
+                if start > 0 {
+                    lines.push(Line::from(Span::styled(
+                        format!("   ┆ … {} earlier thinking lines", start),
+                        theme::reasoning_gutter(),
+                    )));
+                    owners.push(None);
+                }
+                for line in &think_lines[start..] {
+                    lines.push(Line::from(vec![
+                        Span::styled("   │ ".to_string(), theme::reasoning_gutter()),
+                        Span::styled((*line).to_string(), theme::reasoning_text()),
+                    ]));
+                    owners.push(None);
+                }
+            }
+            if !visible.trim().is_empty() {
+                let mut rendered = markdown::render_live(&visible);
+                if let Some(first) = rendered.first_mut() {
+                    first.spans.splice(0..0, pixy_label_spans());
+                }
+                owners.resize(owners.len() + rendered.len(), None);
+                lines.extend(rendered);
+            }
+        }
+        // Queued messages stay visible while the agent runs (§6 MUST).
+        for text in &self.queue {
+            let preview = first_line_preview(text, 48);
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {} {} {preview}",
+                    glyphs::queued_msg(),
+                    glyphs::user_marker()
+                ),
+                theme::reasoning_text(),
+            )));
+            owners.push(None);
+        }
+        lines.push(Line::from(""));
+        owners.push(None);
+        (lines, owners)
+    }
+
+    /// Boxed tool-call card (design example): a top border carrying the
+    /// `[TOOL: name]` title and a live status, a `▸` arg line, a `✔`/`✗`
+    /// result line, and the full output when expanded. Plain `Line`s only,
+    /// so the card flows through the same Paragraph viewport as the rest.
+    fn card_lines(&self, card: &ToolCard, width: u16) -> Vec<Line<'static>> {
+        let width = width.max(16) as usize;
+        let box_ = glyphs::tool_box();
+        let top = self.card_top_border(card, width);
+        let bottom = Line::from(Span::styled(
+            format!(
+                "{}{}{}",
+                box_.bottom_left,
+                box_.horizontal.repeat(width.saturating_sub(2)),
+                box_.bottom_right
+            ),
+            theme::chat_border(),
+        ));
+
+        let mut lines = vec![
+            top,
+            Self::card_row(&box_, width, Self::card_arg_spans(card, width)),
+        ];
+        if let Some(result) = Self::card_result_spans(card, width) {
+            lines.push(Self::card_row(&box_, width, result));
+        }
+        if !card.expanded {
+            let hidden = card.output.lines().count();
+            if hidden > 3 {
+                lines.push(Self::card_row(
+                    &box_,
+                    width,
+                    vec![Span::styled(
+                        format!("… {hidden} lines hidden — `e` to expand"),
+                        theme::tool_text(),
+                    )],
+                ));
+            }
+            lines.push(bottom);
+            return lines;
+        }
+
+        for line in card.output.lines().take(60) {
+            lines.push(Self::card_row(
+                &box_,
+                width,
+                vec![Span::styled(
+                    truncate_chars(line, width.saturating_sub(4)),
+                    theme::tool_text(),
+                )],
+            ));
+        }
+        if let Some(diff) = &card.diff {
+            for line in diff.old.lines().take(20) {
+                lines.push(Self::card_row(
+                    &box_,
+                    width,
+                    vec![Span::styled(
+                        format!("−{}", truncate_chars(line, width.saturating_sub(5))),
+                        theme::error_text(),
+                    )],
+                ));
+            }
+            for line in diff.new.lines().take(20) {
+                lines.push(Self::card_row(
+                    &box_,
+                    width,
+                    vec![Span::styled(
+                        format!("+{}", truncate_chars(line, width.saturating_sub(5))),
+                        theme::ok_text(),
+                    )],
+                ));
+            }
+        }
+        lines.push(bottom);
+        lines
+    }
+
+    /// Top border of a card: `┌─ [TOOL: name] ─── <status> ┐`, filled with
+    /// the horizontal border char up to exactly `width` columns.
+    fn card_top_border(&self, card: &ToolCard, width: usize) -> Line<'static> {
+        let box_ = glyphs::tool_box();
+        let title = format!("[TOOL: {}] ", card.tool);
+        let status = self.card_status(card);
+        let fill = width.saturating_sub(title.chars().count() + status.chars().count() + 4);
+        Line::from(vec![
+            Span::styled(
+                format!("{}{} ", box_.top_left, box_.horizontal),
+                theme::chat_border(),
+            ),
+            Span::styled(title, theme::pixy_label()),
+            Span::styled(box_.horizontal.repeat(fill), theme::chat_border()),
+            Span::styled(status, theme::tool_text()),
+            Span::styled(box_.top_right.to_string(), theme::chat_border()),
+        ])
+    }
+
+    /// Status segment of the top border: an animated spinner while running,
+    /// otherwise the final glyph + word + elapsed seconds.
+    fn card_status(&self, card: &ToolCard) -> String {
+        let (glyph, word) = card.status.label();
+        let elapsed = card
+            .finished
+            .unwrap_or_else(Instant::now)
+            .duration_since(card.started)
+            .as_secs_f32();
+        let marker = if card.status == ToolStatus::Running {
+            glyphs::spinner(self.born.elapsed().as_millis())
+        } else {
+            glyph
+        };
+        format!("{marker} {word} · {elapsed:.1}s ")
+    }
+
+    /// `▸ <summary>` content of the card's argument line.
+    fn card_arg_spans(card: &ToolCard, width: usize) -> Vec<Span<'static>> {
+        vec![
+            Span::styled(format!("{} ", glyphs::user_marker()), theme::pixy_label()),
+            Span::styled(
+                truncate_chars(&card.summary, width.saturating_sub(6)),
+                theme::body_text(),
+            ),
+        ]
+    }
+
+    /// `✔ <first output line>` content, once the call has finished.
+    fn card_result_spans(card: &ToolCard, width: usize) -> Option<Vec<Span<'static>>> {
+        if !matches!(card.status, ToolStatus::Ok | ToolStatus::Err) {
+            return None;
+        }
+        let (glyph, _) = card.status.label();
+        let result = card.output.lines().find(|line| !line.trim().is_empty())?;
+        let style = if card.status == ToolStatus::Ok {
+            theme::ok_text()
+        } else {
+            theme::error_text()
+        };
+        Some(vec![
+            Span::styled(format!("{glyph} "), style),
+            Span::styled(
+                truncate_chars(result, width.saturating_sub(6)),
+                theme::tool_text(),
+            ),
+        ])
+    }
+
+    /// One card body row: `│ content… │` padded to exactly `width` columns
+    /// so both side borders line up.
+    fn card_row(
+        box_: &glyphs::ToolBox,
+        width: usize,
+        content: Vec<Span<'static>>,
+    ) -> Line<'static> {
+        let used: usize = content
+            .iter()
+            .map(|span| span.content.chars().count())
+            .sum();
+        let pad = width.saturating_sub(4 + used);
+        let mut spans = vec![Span::styled(
+            format!("{} ", box_.vertical),
+            theme::chat_border(),
+        )];
+        spans.extend(content);
+        spans.push(Span::styled(
+            format!("{} {}", " ".repeat(pad), box_.vertical),
+            theme::chat_border(),
+        ));
+        Line::from(spans)
+    }
+
+    /// Bottom status bar (§8): model, state, cost, git branch and cwd —
+    /// left activity, right chrome, padded to fit.
+    fn status_line(&self, width: u16) -> Line<'static> {
+        let mut spans = self.status_activity();
+        let right = self.status_chrome();
+        let left_len: usize = spans.iter().map(Span::width).sum();
+        let right_len: usize = right.iter().map(Span::width).sum();
+        let pad = (width as usize).saturating_sub(left_len + right_len);
+        spans.push(Span::styled(" ".repeat(pad), theme::status_bar()));
+        spans.extend(right);
+        Line::from(spans)
+    }
+
+    /// Left side of the status bar: identity, current activity, queue.
+    fn status_activity(&self) -> Vec<Span<'static>> {
+        let spin = glyphs::spinner(self.born.elapsed().as_millis());
+        // Identity only — the model name lives in the header, not here twice.
+        // The heart carries the rose accent; everything else stays quiet.
+        let mut spans = vec![
+            Span::styled(" pixy-harness ", theme::status_bar()),
+            Span::styled(format!(" {} ", glyphs::heart()), theme::status_accent()),
+        ];
+        match self.state {
+            AgentState::Idle => spans.push(Span::styled(" ready ", theme::status_bar())),
+            AgentState::Thinking => {
+                let elapsed = self
+                    .streaming
+                    .as_ref()
+                    .map_or(0.0, |s| s.started.elapsed().as_secs_f32());
+                spans.push(Span::styled(
+                    format!(" {spin} thinking… {elapsed:.0}s · ~{} tok ", self.tokens),
+                    theme::status_bar(),
+                ));
+            }
+            AgentState::Running => {
+                let tool = self.running_tool().unwrap_or("tool");
+                spans.push(Span::styled(
+                    format!(" {spin} running: {tool} "),
+                    theme::status_bar(),
+                ));
+            }
+            AgentState::AwaitingApproval => {
+                spans.push(Span::styled(
+                    " ? APPROVE? y=yes n=no a=always ",
+                    theme::status_bar(),
+                ));
+            }
+            AgentState::Cancelled => spans.push(Span::styled(
+                format!(" {} cancelled ", glyphs::cancelled()),
+                theme::status_bar(),
+            )),
+            AgentState::Errored => spans.push(Span::styled(
+                format!(" {} error ", glyphs::err()),
+                theme::status_bar(),
+            )),
+        }
+        if !self.queue.is_empty() {
+            spans.push(Span::styled(
+                format!(" {}{} queued ", glyphs::queued_msg(), self.queue.len()),
+                theme::status_bar(),
+            ));
+        }
+        spans
+    }
+
+    /// Context usage percent (0-100), shown in the header bar.
+    fn context_percent(&self) -> u8 {
+        (self
+            .session_tokens
+            .saturating_mul(100)
+            .div_euclid(self.context_window.max(1)))
+        .min(100) as u8
+    }
+
+    /// Right side of the status bar: cost, git branch, cwd — the context
+    /// meter lives in the header bar now.
+    fn status_chrome(&self) -> Vec<Span<'static>> {
+        let mut spans = Vec::new();
+        if let Some(price) = self.price_per_m {
+            let cost = self.session_tokens as f64 / 1_000_000.0 * price;
+            spans.push(Span::styled(format!(" ${cost:.3} "), theme::status_bar()));
+        }
+        if let Some(branch) = &self.git_branch {
+            spans.push(Span::styled(
+                format!(" {}{branch} ", glyphs::branch()),
+                theme::status_bar(),
+            ));
+        }
+        spans.push(Span::styled(
+            format!(" {} ", cwd_label(&self.workdir)),
+            theme::status_bar(),
+        ));
+        spans
+    }
+}
+
+impl App {
+    fn message_line(role: DisplayRole, content: String) -> Line<'static> {
+        let (label, label_style, text_style) = match role {
+            DisplayRole::User => (
+                format!("[USER] {} > ", glyphs::star()),
+                theme::user_label(),
+                theme::user_text(),
+            ),
+            DisplayRole::Error => (
+                format!("[ERROR] {} > ", glyphs::err()),
+                theme::error_text(),
+                theme::error_text(),
+            ),
+        };
+        Line::from(vec![
+            Span::styled(label, label_style),
+            Span::styled(content, text_style),
+        ])
+    }
+}
+
+/// Approximate the visual rows a single line occupies after word wrapping.
+/// Counts display cells (emoji/CJK glyphs take two), matching ratatui's
+/// wrapping so scroll math stays aligned with wide characters.
+fn visual_rows(line: &Line<'static>, width: u16) -> u16 {
+    let width = width.max(1) as usize;
+    let cells: usize = line
+        .spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    (cells.div_ceil(width).max(1)) as u16
+}
+
+/// Total visual rows of a block of lines after word wrapping.
+fn visual_line_count(lines: &[Line<'static>], width: u16) -> u16 {
+    lines.iter().map(|line| visual_rows(line, width)).sum()
+}
+
+/// Map every logical transcript line to the wrapped visual rows it occupies.
+/// Cell offsets are relative to the logical line, which is what selection
+/// ranges and span splitting need.
+fn visual_rows_map(lines: &[Line<'static>], width: u16) -> Vec<VisualRow> {
+    let width = width.max(1) as usize;
+    let mut rows = Vec::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        let mut row_start = 0usize;
+        let mut cell = 0usize;
+        for span in &line.spans {
+            for ch in span.content.chars() {
+                let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if ch_width > 0 && (cell - row_start) + ch_width > width {
+                    rows.push(VisualRow {
+                        line: line_idx,
+                        start: row_start,
+                        end: cell,
+                    });
+                    row_start = cell;
+                }
+                cell += ch_width;
+            }
+        }
+        rows.push(VisualRow {
+            line: line_idx,
+            start: row_start,
+            end: cell.max(row_start),
+        });
+    }
+    rows
+}
+
+/// Convert a visual-cell selection into merged cell ranges on logical lines.
+fn selection_ranges(
+    lines: &[Line<'static>],
+    width: u16,
+    selection: TextSelection,
+) -> Vec<(usize, usize, usize)> {
+    let rows = visual_rows_map(lines, width);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let (start, end) = selection.ordered();
+    let last = (rows.len() - 1) as u16;
+    if start.row > last || end.row < start.row {
+        return Vec::new();
+    }
+    let end_row = end.row.min(last);
+    let mut ranges = Vec::new();
+    for row_idx in start.row..=end_row {
+        let row = rows[row_idx as usize];
+        let row_len = row.end.saturating_sub(row.start);
+        let from = if row_idx == start.row {
+            row.start + (start.col as usize).min(row_len)
+        } else {
+            row.start
+        };
+        let to = if row_idx == end_row {
+            row.start + (end.col as usize).min(row_len)
+        } else {
+            row.end
+        };
+        if from < to {
+            ranges.push((row.line, from, to));
+        }
+    }
+    ranges.sort_by_key(|&(line, from, _)| (line, from));
+    let mut merged: Vec<(usize, usize, usize)> = Vec::new();
+    for (line, from, to) in ranges {
+        if let Some(prev) = merged.last_mut() {
+            if prev.0 == line && from <= prev.2 {
+                prev.2 = prev.2.max(to);
+                continue;
+            }
+        }
+        merged.push((line, from, to));
+    }
+    merged
+}
+
+/// Plain text covered by a selection, joined across logical lines so the
+/// clipboard gets transcript text rather than rendering labels or gutters
+/// duplicated at wrap boundaries.
+fn selection_text(lines: &[Line<'static>], width: u16, selection: TextSelection) -> String {
+    selection_ranges(lines, width, selection)
+        .into_iter()
+        .map(|(line, from, to)| line_cell_text(&lines[line], from, to))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn line_cell_text(line: &Line<'static>, from: usize, to: usize) -> String {
+    let mut out = String::new();
+    let mut cell = 0usize;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cell + ch_width.max(1) > from && cell < to {
+                out.push(ch);
+            }
+            cell += ch_width;
+        }
+    }
+    out
+}
+
+/// Re-style selected cells without changing line contents, so scroll math
+/// and click mapping stay identical to the unselected transcript.
+fn apply_selection(
+    mut lines: Vec<Line<'static>>,
+    width: u16,
+    selection: Option<TextSelection>,
+) -> Vec<Line<'static>> {
+    let Some(selection) = selection else {
+        return lines;
+    };
+    for (line, from, to) in selection_ranges(&lines, width, selection) {
+        if let Some(line) = lines.get_mut(line) {
+            *line = style_line_range(line, from, to);
+        }
+    }
+    lines
+}
+
+fn style_line_range(line: &Line<'static>, from: usize, to: usize) -> Line<'static> {
+    let mut out = line.clone();
+    let mut spans = Vec::new();
+    let mut cell = 0usize;
+    for span in &line.spans {
+        let mut piece = String::new();
+        let mut selected: Option<bool> = None;
+        for ch in span.content.chars() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let is_selected = cell + ch_width.max(1) > from && cell < to;
+            if let Some(prev) = selected {
+                if prev != is_selected {
+                    let style = if prev {
+                        theme::selection_text()
+                    } else {
+                        span.style
+                    };
+                    spans.push(Span::styled(std::mem::take(&mut piece), style));
+                }
+            }
+            selected = Some(is_selected);
+            piece.push(ch);
+            cell += ch_width;
+        }
+        if let Some(is_selected) = selected {
+            let style = if is_selected {
+                theme::selection_text()
+            } else {
+                span.style
+            };
+            spans.push(Span::styled(piece, style));
+        }
+    }
+    out.spans = spans;
+    out
+}
+
+/// Truncate `text` to at most `width` chars, marking the cut with `…`.
+fn truncate_chars(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(width.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// "[Pixy] ♥ > " transcript label spans — rose identity for my messages.
+fn pixy_label_spans() -> Vec<Span<'static>> {
+    vec![
+        Span::styled(format!("[Pixy] {}", glyphs::heart()), theme::pixy_label()),
+        Span::styled(" > ", theme::tool_text()),
+    ]
+}
+
+/// Last two path segments — enough context for the status bar.
+fn cwd_label(workdir: &Path) -> String {
+    let text = workdir.display().to_string();
+    let parts: Vec<&str> = text.split('/').collect();
+    parts[parts.len().saturating_sub(2)..].join("/")
+}
+
+/// Current git branch of a directory, if it is a repo with a checkout.
+fn detect_git_branch(workdir: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(workdir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!branch.is_empty()).then_some(branch)
+}
+
+/// Parse a float environment variable, ignoring garbage.
+fn env_number(name: &str) -> Option<f64> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// Split a thinking block off the content. Supports `<thinking>...</thinking>`
+/// and `<think>...</think>`. Reasoning is rendered separately (dim/italic) so it
+/// is clearly distinguishable from normal assistant output.
+fn split_thinking(content: &str) -> (String, Option<String>) {
+    let lower = content.to_ascii_lowercase();
+    for (open, close) in [("<thinking>", "</thinking>"), ("<think>", "</think>")] {
+        let Some(start) = lower.find(open) else {
+            continue;
+        };
+        let after_open = start + open.len();
+        let (think, visible) = match lower[after_open..].find(close) {
+            Some(rel) => {
+                let end = after_open + rel;
+                (
+                    content[after_open..end].trim().to_string(),
+                    format!("{}{}", &content[..start], &content[end + close.len()..]),
+                )
+            }
+            // Unclosed block (streaming): treat remainder as thinking.
+            None => (
+                content[after_open..].trim().to_string(),
+                content[..start].to_string(),
+            ),
+        };
+        return (visible, Some(think));
+    }
+    (content.to_string(), None)
+}
+
+/// Local slash commands shown in the palette (§7).
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "show the key & command help"),
+    ("/clear", "wipe the transcript"),
+    ("/model", "open the local model settings dialog"),
+    ("/sessions", "restore a session for this folder"),
+    ("/themes", "open the color theme picker dialog"),
+    ("/quit", "leave the harness"),
+];
+
+const HELP_TEXT: &str = "commands: /help /clear /model /sessions /themes /quit\n\
+dialogs:  /model opens the local-model form (url, name, thinking) · /themes opens the theme picker\n\
+          /sessions lists saved conversations for this folder; Enter resumes the highlighted one\n\
+          Enter saves · Esc cancels · arrows/Tab navigate; all show the current values\n\
+shortcut: /model list · /model set <name> · /model url <local-url> · /themes <color>\n\
+          /sessions list prints the sessions for this folder\n\
+          saved to ~/.pixy/models.yaml and ~/.pixy/settings.yaml\n\
+editing: Alt+Enter newline · Tab completes /commands and @paths\n\
+         Ctrl+W kill word · Ctrl+A/E line start/end · Ctrl+P/N move lines\n\
+         Ctrl+U clear · Ctrl+K cancel last queued · Ctrl+R edit last queued\n\
+sessions: transcripts live in ~/.pixy/sessions/, each tagged with its working_dir";
+
+/// First line of `text`, truncated with an ellipsis past `max` chars.
+fn first_line_preview(text: &str, max: usize) -> String {
+    let mut chars = text.lines().next().unwrap_or("").chars();
+    let preview: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+/// Case-insensitive subsequence match for the palette (§7 fuzzy match).
+fn fuzzy_match(query: &str, candidate: &str) -> bool {
+    let mut chars = candidate.chars();
+    query
+        .chars()
+        .all(|q| chars.by_ref().any(|c| c == q || c.eq_ignore_ascii_case(&q)))
+}
+
+/// Longest common prefix of `items` (byte-wise; good enough for paths).
+fn common_prefix(items: &[String]) -> String {
+    let first = items.first().map_or("", String::as_str);
+    let mut end = first.len();
+    for item in items {
+        end = end.min(item.len());
+    }
+    let mut cut = 0;
+    while cut < end
+        && items
+            .iter()
+            .all(|item| item.as_bytes()[cut] == first.as_bytes()[cut])
+    {
+        cut += 1;
+    }
+    first[..cut].to_string()
+}
+
+/// Rows moved per wheel notch (§2).
+const WHEEL_STEP: u16 = 3;
+
+/// Clipboard helpers tried in order when a path-like line is clicked (§2).
+const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[
+    ("wl-copy", &[]),
+    ("xclip", &["-selection", "clipboard"]),
+    ("xsel", &["--clipboard", "--input"]),
+    ("pbcopy", &[]),
+];
+
+/// A line qualifies for click-to-copy when it is plausibly a bare path.
+fn looks_like_path(text: &str) -> bool {
+    let bare = text.starts_with('/')
+        || text.starts_with("./")
+        || text.starts_with("../")
+        || text.starts_with("~/")
+        || text == "~";
+    bare && !text.contains(' ') && !text.contains('`') && text.len() > 1
+}
+
+/// Try the usual clipboard helpers; false when none accepts the text.
+fn copy_to_clipboard(text: &str) -> bool {
+    CLIPBOARD_TOOLS
+        .iter()
+        .any(|(program, args)| run_clipboard_tool(program, args, text))
+}
+
+/// Feed `text` into one clipboard program's stdin; false unless it succeeds.
+fn run_clipboard_tool(program: &str, args: &[&str], text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let written = child
+        .stdin
+        .as_mut()
+        .map(|stdin| stdin.write_all(text.as_bytes()))
+        .unwrap_or(Err(std::io::Error::other("no stdin")));
+    match written.and_then(|()| child.wait()) {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
+}
+
+/// Byte offset of the `idx`-th char of `s`, or the end when past it.
+fn char_offset(s: &str, idx: usize) -> usize {
+    s.char_indices().nth(idx).map_or(s.len(), |(i, _)| i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// An app seeded with a small transcript so the chrome has something to draw.
+    fn seeded_app() -> App {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/.pixy"),
+            None,
+        );
+        app.transcript
+            .push(TranscriptItem::User("hey pixy".to_string()));
+        app.transcript.push(TranscriptItem::Assistant {
+            content: "hey mike, what's up?".to_string(),
+            cancelled: false,
+        });
+        app.transcript.push(TranscriptItem::Tool(ToolCard {
+            id: 1,
+            tool: "bash".to_string(),
+            summary: "cargo test".to_string(),
+            status: ToolStatus::Ok,
+            output: "test result: ok. 1 passed".to_string(),
+            diff: None,
+            expanded: false,
+            started: Instant::now(),
+            finished: Some(Instant::now()),
+        }));
+        app.session_tokens = 1_000;
+        app
+    }
+
+    /// Render `app` into an 80x24 test terminal and return one string per row.
+    fn render_rows(app: &mut App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+        }
+        let buffer = terminal.current_buffer_mut();
+        let area = buffer.area;
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chrome_renders_header_labels_and_tool_card() {
+        let joined = render_rows(&mut seeded_app()).join("\n");
+
+        assert!(joined.contains("PIXY v"), "header identity missing");
+        assert!(joined.contains("ctx"), "header context readout missing");
+        assert!(joined.contains("conversation"), "chat pane title missing");
+        assert!(joined.contains("[USER]"), "user label missing");
+        assert!(joined.contains("[Pixy]"), "pixy label missing");
+        // Label spacing is a visual contract: every role label ends with
+        // `glyph > ` so columns line up across roles. Built from the glyph
+        // fns so the assertions hold in ascii and unicode modes alike.
+        assert!(
+            joined.contains(&format!("[USER] {} > ", glyphs::star())),
+            "user label spacing off"
+        );
+        assert!(
+            joined.contains(&format!("[Pixy] {} > ", glyphs::heart())),
+            "pixy label spacing off"
+        );
+        assert!(
+            joined.contains(&format!("{} PIXY v", glyphs::heart())),
+            "header heart spacing off"
+        );
+        assert!(
+            joined.contains(&format!(
+                "{} conversation {}",
+                glyphs::heart(),
+                glyphs::heart()
+            )),
+            "chat title spacing off"
+        );
+        assert!(joined.contains("[TOOL: bash]"), "tool card title missing");
+        assert!(joined.contains("cargo test"), "tool arg line missing");
+        assert!(joined.contains("test result"), "tool result line missing");
+        assert!(
+            joined.contains("say something"),
+            "empty-input placeholder missing"
+        );
+    }
+
+    #[test]
+    fn truncate_chars_keeps_short_text_and_marks_cuts() {
+        assert_eq!(truncate_chars("hello", 10), "hello");
+        assert_eq!(truncate_chars("hello", 5), "hello");
+        assert_eq!(truncate_chars("hello", 3), "he\u{2026}");
+    }
+
+    /// `/themes` opens the picker; `/themes <name>` stays as a direct shortcut.
+    #[test]
+    fn themes_command_shortcut_selects_and_persists_theme() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = theme::current_theme();
+        theme::set_theme(theme::ThemeName::Cherry);
+        let dir = temp_home("themes-shortcut");
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            dir.clone(),
+            None,
+        );
+
+        // No arg: opens the review dialog instead of dumping a list.
+        assert!(matches!(
+            app.run_command("/themes"),
+            Some(InputAction::None)
+        ));
+        assert!(matches!(
+            app.dialog,
+            Some(settings_dialog::SettingsDialog::Themes(_))
+        ));
+        app.dialog = None;
+
+        // Invalid name: error, no change.
+        assert!(matches!(
+            app.run_command("/themes Bogus"),
+            Some(InputAction::None)
+        ));
+        assert!(app
+            .transcript
+            .iter()
+            .any(|i| matches!(i, TranscriptItem::Error(_))));
+        assert_eq!(theme::current_theme(), theme::ThemeName::Cherry);
+
+        // Valid selection: applied + persisted to settings.yaml.
+        assert!(matches!(
+            app.run_command("/themes Blue"),
+            Some(InputAction::None)
+        ));
+        assert_eq!(theme::current_theme(), theme::ThemeName::Blue);
+        let settings = crate::settings::Settings::load(&dir).unwrap();
+        assert_eq!(settings.theme.as_deref(), Some("Blue"));
+
+        theme::set_theme(previous);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamed_message_lands_once_in_transcript() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/.pixy"),
+            None,
+        );
+        app.apply_event(UiEvent::Delta("hey mike".to_string()));
+        app.apply_event(UiEvent::Delta(", what's up?".to_string()));
+        app.apply_event(UiEvent::Message {
+            content: "hey mike, what's up?".to_string(),
+        });
+        app.apply_event(UiEvent::TurnDone);
+
+        let assistants = app
+            .transcript
+            .iter()
+            .filter(|item| matches!(item, TranscriptItem::Assistant { .. }))
+            .count();
+        assert_eq!(
+            assistants, 1,
+            "assistant message landed in the transcript twice"
+        );
+    }
+
+    #[test]
+    fn empty_message_adds_no_transcript_entry() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/.pixy"),
+            None,
+        );
+        app.apply_event(UiEvent::Message {
+            content: "  \n".to_string(),
+        });
+
+        let assistants = app
+            .transcript
+            .iter()
+            .filter(|item| matches!(item, TranscriptItem::Assistant { .. }))
+            .count();
+        assert_eq!(assistants, 0);
+    }
+
+    /// Wide glyphs (emoji, CJK) occupy two display cells; the wrap estimate
+    /// must count cells so scroll math matches what ratatui draws.
+    #[test]
+    fn visual_rows_counts_display_cells_not_chars() {
+        let wide = Line::from("😏😏😏"); // 3 emoji = 6 cells
+        assert_eq!(visual_rows(&wide, 5), 2, "6 cells at width 5 need 2 rows");
+
+        let narrow = Line::from("hello");
+        assert_eq!(visual_rows(&narrow, 10), 1);
+
+        let empty = Line::from("");
+        assert_eq!(visual_rows(&empty, 10), 1, "even an empty line is one row");
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after the epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("pixy-{tag}-{nanos}"));
+        std::fs::create_dir_all(&path).expect("create temp pixy home");
+        path
+    }
+
+    fn type_command(app: &mut App, command: &str) {
+        app.input = command.to_string();
+        app.cursor = app.input.len();
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::None
+        ));
+    }
+
+    #[test]
+    fn model_command_opens_dialog_and_submits_config() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("model-dialog"),
+            None,
+        );
+        type_command(&mut app, "/model");
+        assert!(matches!(
+            app.dialog,
+            Some(settings_dialog::SettingsDialog::Model(_))
+        ));
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::None
+        ));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::None
+        ));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::SetModel(cfg)
+                if cfg.base_url == "http://127.0.0.1:8080/v1"
+                    && cfg.model == "test-model"
+                    && cfg.thinking == ThinkingMode::Off
+        ));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn model_dialog_cancel_keeps_editable_input_out_of_transcript() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("model-cancel"),
+            None,
+        );
+        type_command(&mut app, "/model");
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Esc)),
+            InputAction::None
+        ));
+        assert!(app.dialog.is_none());
+        assert!(app.input.is_empty(), "dialog keys must not leak into input");
+    }
+
+    // Theme is process-global, so serialize the tests that preview it.
+    static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn themes_command_opens_dialog_previews_and_saves() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = theme::current_theme();
+        theme::set_theme(theme::ThemeName::Cherry);
+        let home = temp_home("themes-save");
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            home.clone(),
+            None,
+        );
+
+        type_command(&mut app, "/themes");
+        assert!(matches!(
+            app.dialog,
+            Some(settings_dialog::SettingsDialog::Themes(_))
+        ));
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Right)),
+            InputAction::None
+        ));
+        assert_eq!(theme::current_theme(), theme::ThemeName::Purple);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Right)),
+            InputAction::None
+        ));
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::None
+        ));
+        assert!(app.dialog.is_none());
+
+        let settings = crate::settings::Settings::load(&home).expect("saved settings");
+        assert_eq!(
+            settings.theme.as_deref(),
+            Some(theme::ThemeName::Green.label())
+        );
+        theme::set_theme(previous);
+    }
+
+    #[test]
+    fn themes_dialog_cancel_restores_original_theme() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = theme::current_theme();
+        theme::set_theme(theme::ThemeName::Cherry);
+        let home = temp_home("themes-cancel");
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            home.clone(),
+            None,
+        );
+
+        type_command(&mut app, "/themes");
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(theme::current_theme(), theme::ThemeName::Purple);
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Esc)),
+            InputAction::None
+        ));
+        assert_eq!(theme::current_theme(), theme::ThemeName::Cherry);
+        assert!(app.dialog.is_none());
+        assert!(
+            crate::settings::Settings::load(&home)
+                .expect("settings load")
+                .theme
+                .is_none(),
+            "cancel must not persist a theme"
+        );
+        theme::set_theme(previous);
+    }
+
+    fn palette_app(tag: &str) -> App {
+        App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home(tag),
+            None,
+        )
+    }
+
+    #[test]
+    fn slash_palette_enter_runs_highlighted_command() {
+        let mut app = palette_app("palette-enter");
+        app.input = "/".to_string();
+        app.cursor = 1;
+        assert_eq!(app.palette_candidates().len(), SLASH_COMMANDS.len());
+
+        // Alphabetized: /clear → /help → /model
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.palette_sel, 2);
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::None
+        ));
+        assert!(
+            matches!(app.dialog, Some(settings_dialog::SettingsDialog::Model(_))),
+            "Enter must run the highlighted command, not send the literal '/'"
+        );
+        assert!(app.input.is_empty());
+        assert_eq!(app.palette_sel, 0);
+    }
+
+    #[test]
+    fn slash_palette_enter_with_partial_query_runs_the_match() {
+        let mut app = palette_app("palette-partial");
+        app.input = "/qu".to_string();
+        app.cursor = app.input.len();
+        assert_eq!(app.palette_candidates()[0].0, "/quit");
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::Quit
+        ));
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn slash_palette_enter_with_no_match_still_sends_literal_text() {
+        let mut app = palette_app("palette-nomatch");
+        app.input = "/nope".to_string();
+        app.cursor = app.input.len();
+        assert!(app.palette_candidates().is_empty());
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::Send(text) if text == "/nope"
+        ));
+    }
+
+    #[test]
+    fn slash_palette_tab_completes_without_running() {
+        let mut app = palette_app("palette-tab");
+        app.input = "/".to_string();
+        app.cursor = 1;
+        // Alphabetized: /clear, /help, /model, /quit, /sessions, /themes.
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(app.palette_sel, 5); // /themes
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Tab)),
+            InputAction::None
+        ));
+        assert_eq!(app.input, "/themes");
+        assert!(app.dialog.is_none(), "Tab must only complete, not execute");
+    }
+
+    fn mouse_app(tag: &str) -> App {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home(tag),
+            None,
+        );
+        app.chat_area = Rect {
+            x: 0,
+            y: 0,
+            width: 60,
+            height: 20,
+        };
+        app.view_scroll = 0;
+        app.transcript
+            .push(TranscriptItem::User("hello world".to_string()));
+        app
+    }
+
+    fn line_text(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn mouse_drag_highlights_and_collects_transcript_text() {
+        let mut app = mouse_app("mouse-drag");
+        // Inner chat starts at (1,1); display cell 11 is just after the label.
+        app.handle_mouse_down(12, 1);
+        app.handle_mouse_drag(17, 1);
+        assert!(app.selection.is_some(), "drag must create a selection");
+
+        let (lines, _) = app.chat_lines(58);
+        let decorated = apply_selection(lines.clone(), 58, app.selection);
+        assert!(
+            line_text(&decorated[0]).contains("hello"),
+            "selection must not change line contents"
+        );
+        assert!(
+            decorated[0].spans.iter().any(|span| {
+                span.content.as_ref() == "hello" && span.style == theme::selection_text()
+            }),
+            "selected text must be visibly highlighted"
+        );
+
+        app.handle_mouse_up(17, 1);
+        let (lines, _) = app.chat_lines(58);
+        assert_eq!(
+            selection_text(
+                &lines,
+                58,
+                app.selection.expect("selection survives release")
+            ),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn mouse_drag_backwards_selects_the_same_text() {
+        let mut app = mouse_app("mouse-drag-backwards");
+        app.handle_mouse_down(17, 1);
+        app.handle_mouse_drag(12, 1);
+        app.handle_mouse_up(12, 1);
+
+        let (lines, _) = app.chat_lines(58);
+        assert_eq!(
+            selection_text(&lines, 58, app.selection.expect("backwards drag selects")),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn selection_across_wrapped_rows_has_no_duplicate_text() {
+        let lines = vec![Line::from("abcdefghij")];
+        let selection = TextSelection {
+            start: CellPos { row: 0, col: 1 },
+            end: CellPos { row: 1, col: 3 },
+        };
+        assert_eq!(selection_text(&lines, 5, selection), "bcdefgh");
+    }
+
+    fn tool_app(tag: &str, id: u64) -> App {
+        let mut app = mouse_app(tag);
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Tool(ToolCard {
+            id,
+            tool: "bash".to_string(),
+            summary: "echo hi".to_string(),
+            status: ToolStatus::Ok,
+            output: "hi".to_string(),
+            diff: None,
+            expanded: false,
+            started: Instant::now(),
+            finished: Some(Instant::now()),
+        }));
+        app
+    }
+
+    fn card_expanded(app: &App, id: u64) -> bool {
+        app.transcript
+            .iter()
+            .find_map(|item| match item {
+                TranscriptItem::Tool(card) if card.id == id => Some(card.expanded),
+                _ => None,
+            })
+            .expect("tool card exists")
+    }
+
+    #[test]
+    fn mouse_click_without_drag_still_toggles_tool_cards() {
+        let mut app = tool_app("mouse-click", 7);
+        app.handle_mouse_down(5, 1);
+        app.handle_mouse_up(5, 1);
+        assert!(card_expanded(&app, 7));
+        assert!(app.selection.is_none(), "a click is not a selection");
+    }
+
+    #[test]
+    fn mouse_drag_does_not_toggle_tool_cards() {
+        let mut app = tool_app("mouse-drag-card", 9);
+        app.handle_mouse_down(5, 1);
+        app.handle_mouse_drag(20, 1);
+        app.handle_mouse_up(20, 1);
+        assert!(!card_expanded(&app, 9));
+        assert!(app.selection.is_some());
+    }
+
+    fn session_config(home: &Path, workdir: &Path) -> crate::config::Config {
+        crate::config::Config {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            model: "test-model".to_string(),
+            thinking: ThinkingMode::Off,
+            workdir: workdir.to_path_buf(),
+            home: home.to_path_buf(),
+            initial_message: None,
+            settings: crate::settings::Settings::default(),
+        }
+    }
+
+    #[test]
+    fn sessions_command_restores_only_the_current_folders_session() {
+        let home = temp_home("sessions-picker");
+        let here = PathBuf::from("/work/here");
+        let elsewhere = PathBuf::from("/work/elsewhere");
+        let mut mine = Session::new(&session_config(&home, &here)).unwrap();
+        mine.push("user", "hello from this folder").unwrap();
+        mine.push("assistant", "hi there").unwrap();
+        let mut theirs = Session::new(&session_config(&home, &elsewhere)).unwrap();
+        theirs.push("user", "not in this folder").unwrap();
+
+        assert_eq!(Session::list_for_workdir(&home, &here).unwrap().len(), 1);
+
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            here,
+            home,
+            None,
+        );
+        type_command(&mut app, "/sessions");
+        assert!(matches!(
+            app.dialog,
+            Some(settings_dialog::SettingsDialog::Sessions(_))
+        ));
+        match app.handle_key(key(KeyCode::Enter)) {
+            InputAction::RestoreSession(session) => {
+                assert_eq!(session.id(), mine.id());
+                assert_eq!(session.workdir(), Path::new("/work/here"));
+            }
+            _ => panic!("Enter must restore the highlighted session"),
+        }
+        assert!(app.dialog.is_none());
+        let joined = render_rows(&mut app).join("\n");
+        assert!(joined.contains("hello from this folder"));
+        assert!(joined.contains("hi there"));
+        assert!(!joined.contains("not in this folder"));
+        assert!(joined.contains("restored"));
+    }
+
+    #[test]
+    fn sessions_command_without_saved_sessions_explains_the_empty_state() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/work/empty"),
+            temp_home("sessions-empty"),
+            None,
+        );
+        type_command(&mut app, "/sessions");
+        assert!(app.dialog.is_none());
+        assert!(render_rows(&mut app)
+            .join("\n")
+            .contains("no saved sessions"));
+    }
+}

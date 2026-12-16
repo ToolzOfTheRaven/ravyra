@@ -1,0 +1,547 @@
+//! CommonMark → ratatui rendering: a pulldown-cmark event stream turned into
+//! styled `Line`s. Fenced code gets syntect highlighting; finished blocks are
+//! cached so that during streaming only the tail block re-lays out per frame.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{Style as SynStyle, Theme, ThemeSet};
+use syntect::parsing::SyntaxSet;
+use syntect::util::LinesWithEndings;
+use unicode_width::UnicodeWidthStr;
+
+use super::{glyphs, theme};
+
+/// Finished renders are memoized so unchanged transcript blocks cost nothing.
+const CACHE_LIMIT: usize = 256;
+
+static RENDER_CACHE: std::sync::LazyLock<Mutex<HashMap<String, Vec<Line<'static>>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Render a finished markdown block (cached).
+pub fn render(text: &str) -> Vec<Line<'static>> {
+    if let Some(hit) = cache_get(text) {
+        return hit;
+    }
+    let lines = render_inner(text);
+    cache_put(text.to_string(), lines.clone());
+    lines
+}
+
+/// Render during streaming — never cached, the tail re-lays out every frame.
+pub fn render_live(text: &str) -> Vec<Line<'static>> {
+    render_inner(text)
+}
+
+fn render_inner(text: &str) -> Vec<Line<'static>> {
+    let mut options = Options::empty();
+    options.insert(
+        Options::ENABLE_TABLES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_TASKLISTS,
+    );
+    let mut renderer = Renderer::new();
+    for event in Parser::new_ext(text, options) {
+        renderer.push(event);
+    }
+    renderer.finish()
+}
+
+fn cache_get(text: &str) -> Option<Vec<Line<'static>>> {
+    lock().get(text).cloned()
+}
+
+fn cache_put(key: String, value: Vec<Line<'static>>) {
+    let mut cache = lock();
+    if cache.len() >= CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
+
+fn lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<Line<'static>>>> {
+    RENDER_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// ---------------------------------------------------------------- renderer
+
+/// One nested list level: ordered-ness and the next number to print.
+#[derive(Clone)]
+struct ListState {
+    ordered: bool,
+    next: u64,
+}
+
+/// A fenced code block being accumulated.
+struct CodeBlock {
+    lang: String,
+    body: String,
+}
+
+/// A markdown table under construction: finished rows plus the open row/cell.
+#[derive(Default)]
+struct TableBuf {
+    rows: Vec<Vec<Vec<Span<'static>>>>,
+    row: Vec<Vec<Span<'static>>>,
+    cell: Vec<Span<'static>>,
+}
+
+/// Event-driven markdown renderer holding block/inline state.
+struct Renderer {
+    lines: Vec<Line<'static>>,
+    current: Vec<Span<'static>>,
+    inline: Vec<Style>,
+    heading: Option<HeadingLevel>,
+    lists: Vec<ListState>,
+    quote: usize,
+    code: Option<CodeBlock>,
+    table: Option<TableBuf>,
+    /// True right after pushing a list marker: the item's first paragraph
+    /// continues the marker's line instead of splitting marker from text.
+    pending_marker: bool,
+}
+
+impl Renderer {
+    fn new() -> Self {
+        Self {
+            lines: Vec::new(),
+            current: Vec::new(),
+            inline: Vec::new(),
+            heading: None,
+            lists: Vec::new(),
+            quote: 0,
+            code: None,
+            table: None,
+            pending_marker: false,
+        }
+    }
+
+    fn push(&mut self, event: Event<'_>) {
+        match event {
+            Event::Start(tag) => self.start(tag),
+            Event::End(tag) => self.end(tag),
+            Event::Text(text) => self.text(&text),
+            Event::Code(code) => self.inline_code(&code),
+            Event::SoftBreak | Event::HardBreak => self.flush_line(),
+            Event::Rule => {
+                self.block_break();
+                self.lines
+                    .push(Line::styled(glyphs::rule().repeat(24), theme::rule()));
+            }
+            Event::TaskListMarker(done) => {
+                let marker = if done {
+                    glyphs::task_done()
+                } else {
+                    glyphs::task_open()
+                };
+                self.push_span(Span::styled(marker.to_string(), theme::list_marker()));
+            }
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>) {
+        match tag {
+            Tag::Paragraph => {
+                // A paragraph opening directly after an item marker
+                // continues that line instead of splitting marker from text.
+                if !self.pending_marker {
+                    self.block_break();
+                }
+                self.pending_marker = false;
+            }
+            Tag::Heading { level, .. } => {
+                self.block_break();
+                self.heading = Some(level);
+            }
+            Tag::BlockQuote(_) => {
+                self.block_break();
+                self.quote += 1;
+            }
+            Tag::CodeBlock(kind) => {
+                self.block_break();
+                let lang = match kind {
+                    CodeBlockKind::Fenced(lang) => lang.to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                self.code = Some(CodeBlock {
+                    lang,
+                    body: String::new(),
+                });
+            }
+            Tag::HtmlBlock => self.block_break(),
+            Tag::List(start) => {
+                self.block_break();
+                self.lists.push(ListState {
+                    ordered: start.is_some(),
+                    next: start.unwrap_or(1),
+                });
+            }
+            Tag::Item => {
+                self.flush_line();
+                let indent = "  ".repeat(self.lists.len().saturating_sub(1));
+                let marker = match self.lists.last_mut() {
+                    Some(state) => {
+                        let marker = if state.ordered {
+                            format!("{}. ", state.next)
+                        } else {
+                            glyphs::bullet().to_string()
+                        };
+                        state.next += 1;
+                        marker
+                    }
+                    None => glyphs::bullet().to_string(),
+                };
+                self.current.push(Span::styled(
+                    format!("{indent}{marker}"),
+                    theme::list_marker(),
+                ));
+                self.pending_marker = true;
+            }
+            Tag::FootnoteDefinition(_)
+            | Tag::DefinitionList
+            | Tag::DefinitionListTitle
+            | Tag::DefinitionListDefinition => self.block_break(),
+            Tag::Table(_) => {
+                self.block_break();
+                self.table = Some(TableBuf::default());
+            }
+            Tag::TableHead | Tag::TableRow => {
+                if let Some(table) = &mut self.table {
+                    table.row = Vec::new();
+                }
+            }
+            Tag::TableCell => {
+                if let Some(table) = &mut self.table {
+                    table.cell = Vec::new();
+                }
+            }
+            Tag::Emphasis => self
+                .inline
+                .push(Style::new().add_modifier(Modifier::ITALIC)),
+            Tag::Strong => self.inline.push(Style::new().add_modifier(Modifier::BOLD)),
+            Tag::Strikethrough => self
+                .inline
+                .push(Style::new().add_modifier(Modifier::CROSSED_OUT)),
+            Tag::Link { .. } => self.inline.push(theme::link()),
+            Tag::Image { .. } | Tag::MetadataBlock(_) => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::Paragraph => self.block_break(),
+            TagEnd::Heading(_) => {
+                self.heading = None;
+                self.block_break();
+            }
+            TagEnd::BlockQuote(_) => {
+                self.quote = self.quote.saturating_sub(1);
+                self.block_break();
+            }
+            TagEnd::CodeBlock => {
+                if let Some(block) = self.code.take() {
+                    self.lines.extend(highlight_code(&block.lang, &block.body));
+                    self.lines.push(Line::default());
+                }
+            }
+            TagEnd::HtmlBlock => {}
+            TagEnd::List(_) => {
+                self.lists.pop();
+                self.block_break();
+            }
+            TagEnd::Item => {
+                self.flush_line();
+                self.pending_marker = false;
+            }
+            TagEnd::FootnoteDefinition
+            | TagEnd::DefinitionList
+            | TagEnd::DefinitionListTitle
+            | TagEnd::DefinitionListDefinition => {}
+            TagEnd::Table => {
+                if let Some(table) = self.table.take() {
+                    self.lines.extend(render_table(table));
+                }
+            }
+            TagEnd::TableHead | TagEnd::TableRow => {
+                if let Some(table) = &mut self.table {
+                    if !table.row.is_empty() {
+                        table.rows.push(std::mem::take(&mut table.row));
+                    }
+                }
+            }
+            TagEnd::TableCell => {
+                if let Some(table) = &mut self.table {
+                    table.row.push(std::mem::take(&mut table.cell));
+                }
+            }
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
+                self.inline.pop();
+            }
+            TagEnd::Image | TagEnd::MetadataBlock(_) => {}
+        }
+    }
+
+    fn text(&mut self, content: &str) {
+        if let Some(code) = &mut self.code {
+            code.body.push_str(content);
+            return;
+        }
+        let style = self.text_style();
+        self.push_span(Span::styled(content.to_string(), style));
+    }
+
+    fn inline_code(&mut self, content: &str) {
+        if let Some(code) = &mut self.code {
+            code.body.push_str(content);
+            return;
+        }
+        self.push_span(Span::styled(content.to_string(), theme::inline_code()));
+    }
+
+    /// Where a fresh inline span lands: table cell, code body, or line buffer.
+    fn push_span(&mut self, span: Span<'static>) {
+        self.pending_marker = false;
+        if let Some(table) = &mut self.table {
+            table.cell.push(span);
+        } else {
+            self.current.push(span);
+        }
+    }
+
+    /// Base style for plain text: heading color when inside a heading, plus
+    /// every active inline modifier (emphasis/strong/link stack).
+    fn text_style(&self) -> Style {
+        let base = match self.heading {
+            Some(level) => theme::heading(level as u8),
+            None => theme::body_text(),
+        };
+        self.inline
+            .iter()
+            .fold(base, |style, add| style.patch(*add))
+    }
+
+    /// End the current line (quote bars are attached here).
+    fn flush_line(&mut self) {
+        if self.current.is_empty() {
+            return;
+        }
+        let mut spans = Vec::with_capacity(self.current.len() + 1);
+        if self.quote > 0 {
+            spans.push(Span::styled(
+                glyphs::quote_bar().repeat(self.quote),
+                theme::quote_bar(),
+            ));
+        }
+        spans.append(&mut self.current);
+        self.lines.push(Line::from(spans));
+    }
+
+    /// Finish the current line and insert a blank separator line.
+    fn block_break(&mut self) {
+        if self.table.is_some() {
+            return; // table cells are inline-only
+        }
+        self.flush_line();
+        // Inside a list, block boundaries (e.g. the paragraphs of a loose
+        // list) must not insert blank separators — items stay tight.
+        if !self.lists.is_empty() {
+            return;
+        }
+        let needs_blank = self.lines.last().is_some_and(|line| !line.spans.is_empty());
+        if needs_blank {
+            self.lines.push(Line::default());
+        }
+    }
+
+    fn finish(mut self) -> Vec<Line<'static>> {
+        self.flush_line();
+        while self.lines.last().is_some_and(|line| line.spans.is_empty()) {
+            self.lines.pop();
+        }
+        self.lines
+    }
+}
+
+// ------------------------------------------------------------------ tables
+
+/// Render a table buffer as padded rows; the first row is treated as header.
+fn render_table(table: TableBuf) -> Vec<Line<'static>> {
+    let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut widths = vec![0usize; columns];
+    for row in &table.rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell_width(cell));
+        }
+    }
+
+    let mut lines = Vec::new();
+    for (index, row) in table.rows.into_iter().enumerate() {
+        let mut spans = Vec::new();
+        for (i, mut cell) in row.into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" │ ", theme::table_border()));
+            }
+            let pad = widths
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(cell_width(&cell));
+            if pad > 0 {
+                cell.push(Span::styled(" ".repeat(pad), Style::new()));
+            }
+            if index == 0 {
+                cell = cell
+                    .into_iter()
+                    .map(|span| Span::styled(span.content, span.style.patch(theme::table_header())))
+                    .collect();
+            }
+            spans.extend(cell);
+        }
+        lines.push(Line::from(spans));
+        if index == 0 && columns > 0 {
+            let total: usize = widths.iter().sum::<usize>() + 3 * columns.saturating_sub(1);
+            lines.push(Line::styled(
+                glyphs::rule().repeat(total.min(96)),
+                theme::rule(),
+            ));
+        }
+    }
+    lines
+}
+
+fn cell_width(cell: &[Span<'static>]) -> usize {
+    cell.iter()
+        .map(|span| UnicodeWidthStr::width(&*span.content))
+        .sum()
+}
+
+// ------------------------------------------------------------------- code
+
+/// Syntax-highlight a fenced code block; unknown languages fall back to plain.
+fn highlight_code(lang: &str, code: &str) -> Vec<Line<'static>> {
+    if !theme::colors_enabled() {
+        return code
+            .lines()
+            .map(|line| {
+                Line::from(Span::styled(
+                    line.trim_end().to_string(),
+                    theme::body_text(),
+                ))
+            })
+            .collect();
+    }
+    let syntaxes = syntax_set();
+    let syntax = if lang.is_empty() {
+        syntaxes.find_syntax_plain_text()
+    } else {
+        syntaxes
+            .find_syntax_by_token(lang)
+            .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
+    };
+    let theme = highlight_theme();
+    let mut highlighter = HighlightLines::new(syntax, theme);
+
+    LinesWithEndings::from(code)
+        .map(|line| match highlighter.highlight_line(line, syntaxes) {
+            Ok(ranges) => Line::from(
+                ranges
+                    .into_iter()
+                    .map(|(style, text)| {
+                        Span::styled(text.trim_end().to_string(), to_ratatui(style))
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Err(_) => Line::from(vec![Span::styled(
+                line.trim_end().to_string(),
+                theme::body_text(),
+            )]),
+        })
+        .collect()
+}
+
+/// Map a syntect style onto a ratatui style (foreground + font modifiers).
+fn to_ratatui(style: SynStyle) -> Style {
+    let color = style.foreground;
+    let mut out = Style::new().fg(Color::Rgb(color.r, color.g, color.b));
+    let bits = style.font_style.bits();
+    if bits & 1 != 0 {
+        out = out.add_modifier(Modifier::BOLD);
+    }
+    if bits & 2 != 0 {
+        out = out.add_modifier(Modifier::UNDERLINED);
+    }
+    if bits & 4 != 0 {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    out
+}
+
+fn syntax_set() -> &'static SyntaxSet {
+    static SET: OnceLock<SyntaxSet> = OnceLock::new();
+    SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+fn highlight_theme() -> &'static Theme {
+    static THEME: OnceLock<Theme> = OnceLock::new();
+    THEME.get_or_init(|| {
+        let set = ThemeSet::load_defaults();
+        set.themes
+            .get("base16-ocean.dark")
+            .cloned()
+            .unwrap_or_else(|| {
+                set.themes
+                    .values()
+                    .next()
+                    .cloned()
+                    .expect("syntect ships at least one theme")
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Concatenated span text of each rendered line.
+    fn line_texts(lines: &[Line<'static>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// A loose list (blank lines between items) must render tight:
+    /// no blank separator lines inside the list.
+    #[test]
+    fn loose_list_items_stay_tight() {
+        let lines = render("1. alpha\n\n2. beta\n");
+        let texts = line_texts(&lines);
+
+        assert_eq!(texts.len(), 2, "blank line inside list: {texts:?}");
+        assert!(texts[0].contains("1. alpha"));
+        assert!(texts[1].contains("2. beta"));
+    }
+
+    /// Paragraphs outside lists keep their blank separator line.
+    #[test]
+    fn paragraphs_outside_lists_keep_blank_separator() {
+        let lines = render("alpha\n\nbeta\n");
+        let texts = line_texts(&lines);
+
+        assert_eq!(texts.len(), 3, "missing separator: {texts:?}");
+        assert_eq!(texts[1], "");
+    }
+}

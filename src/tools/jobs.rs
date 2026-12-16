@@ -1,0 +1,150 @@
+//! The `jobs` tool: inspect and control bash background jobs.
+//!
+//! Design follows paper §4.4/§5.4: background jobs return handles, are
+//! pollable and killable, and a finished job reports its exit code instead
+//! of an empty observation; a dead job id fails with the live ids as remedy.
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+
+use super::{truncate_output, ToolContext};
+
+/// Lines of job output shown per poll/list entry.
+const OUTPUT_TAIL_LINES: usize = 100;
+
+/// Dispatch a `jobs` action: list, poll, or kill.
+pub fn run_jobs(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+    let action = call["action"].as_str().unwrap_or("list");
+    match action {
+        "list" => list_jobs(ctx),
+        "poll" => poll_job(ctx, call),
+        "kill" => kill_job(ctx, call),
+        other => anyhow::bail!(
+            "unknown jobs action '{other}'. Valid actions: list, poll (needs job_id), kill (needs job_id)."
+        ),
+    }
+}
+
+/// Snapshot every job: id, command, running state, exit code, output tail.
+fn list_jobs(ctx: &mut ToolContext) -> Result<Value> {
+    let mut entries = Vec::new();
+    for (id, job) in &mut ctx.jobs {
+        let (running, exit_code) = job_status(job);
+        let output = tail_output(&job.out_path);
+        entries.push(json!({
+            "job_id": id,
+            "command": job.command,
+            "running": running,
+            "exit_code": exit_code,
+            "output": output,
+        }));
+    }
+    Ok(json!({"ok": true, "jobs": entries}))
+}
+
+/// Report one job's state and output tail; dead ids fail with the live ones.
+fn poll_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+    let id = require_job_id(call)?;
+    let job = get_job_mut(ctx, &id)?;
+    let (running, exit_code) = job_status(job);
+    Ok(json!({
+        "ok": true,
+        "job_id": id,
+        "running": running,
+        "exit_code": exit_code,
+        "output": tail_output(&job.out_path),
+    }))
+}
+
+/// Kill a running job (SIGKILL via std::process::Child::kill) and reap it.
+fn kill_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+    let id = require_job_id(call)?;
+    let job = get_job_mut(ctx, &id)?;
+    let (running, _) = job_status(job);
+    if running {
+        let _ = job.child.kill();
+    }
+    Ok(json!({"ok": true, "job_id": id, "killed": running}))
+}
+
+/// True while the job's process has not been reaped yet.
+fn job_status(job: &mut super::JobRecord) -> (bool, Option<i32>) {
+    match job.child.try_wait() {
+        Ok(None) => (true, None),
+        Ok(Some(status)) => (false, status.code()),
+        Err(_) => (false, None), // already reaped or vanished
+    }
+}
+
+/// Last N lines of a job's output file, bounded like bash output.
+fn tail_output(path: &std::path::Path) -> String {
+    let content = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() <= OUTPUT_TAIL_LINES {
+        return truncate_output(&content);
+    }
+    let tail = lines[lines.len() - OUTPUT_TAIL_LINES..].join("\n");
+    let hidden = lines.len() - OUTPUT_TAIL_LINES;
+    format!("[... {hidden} earlier lines omitted ...]\n{tail}")
+}
+
+fn require_job_id(call: &Value) -> Result<String> {
+    call["job_id"]
+        .as_str()
+        .map(String::from)
+        .context("jobs poll/kill missing 'job_id'")
+}
+
+/// Fetch a job by id; unknown ids fail with the live job ids as remedy.
+/// `known_ids` is computed before the mutable borrow (borrowck, not cleverness).
+fn get_job_mut<'a>(ctx: &'a mut ToolContext, id: &'a str) -> Result<&'a mut super::JobRecord> {
+    let known = known_ids(ctx);
+    ctx.jobs
+        .get_mut(id)
+        .with_context(|| format!("no job '{id}' — known jobs: {known}"))
+}
+
+fn known_ids(ctx: &ToolContext) -> String {
+    if ctx.jobs.is_empty() {
+        return "(none)".to_string();
+    }
+    ctx.jobs.keys().cloned().collect::<Vec<_>>().join(", ")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_output_omits_earlier_lines() {
+        let path = std::env::temp_dir().join("pixy-jobs-test-output.txt");
+        let content: String = (1..=150)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, &content).unwrap();
+        let out = tail_output(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(out.starts_with("[... 50 earlier lines omitted ...]\n"));
+        assert!(out.ends_with("line 150"));
+        // Kept window is lines 51..=150 — earlier lines must be gone.
+        assert!(out.contains("line 51\nline 52"));
+        assert!(!out.contains("line 50\n"));
+    }
+
+    #[test]
+    fn tail_output_passes_short_content_through() {
+        let path = std::env::temp_dir().join("pixy-jobs-test-short.txt");
+        std::fs::write(&path, "a\nb").unwrap();
+        assert_eq!(tail_output(&path), "a\nb");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn missing_job_id_is_an_error() {
+        assert!(require_job_id(&json!({})).is_err());
+        assert_eq!(
+            require_job_id(&json!({"job_id": "job-1"})).unwrap(),
+            "job-1"
+        );
+    }
+}

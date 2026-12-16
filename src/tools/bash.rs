@@ -1,0 +1,163 @@
+//! The `bash` tool: the escape hatch — run arbitrary shell commands.
+//!
+//! Design follows paper §4.4: fresh shell per call but a persistent working
+//! directory, stdout+stderr combined into one bounded output with the exit
+//! code, head+tail truncation with a loud marker, a default/max timeout whose
+//! expiry returns partial output plus a remedy, background jobs with handles,
+//! and no TTY (interactive commands fail — the description says so).
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use std::process::Stdio;
+use std::time::Duration;
+
+use super::{truncate_output, JobRecord, ToolContext};
+
+/// Default command timeout and hard maximum, in milliseconds.
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// Run a bash command in the foreground, or start it as a background job.
+pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+    let command = call["command"].as_str().context("bash missing 'command'")?;
+    let timeout_ms = call["timeout"]
+        .as_u64()
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(1, MAX_TIMEOUT_MS);
+
+    // Per-call temp files: combined output, and (foreground only) the
+    // shell's final cwd so the working directory persists across calls.
+    let (out_file, pwd_file) = temp_paths();
+    let background = call["run_in_background"].as_bool().unwrap_or(false);
+    let script = job_script(ctx, command, background.then_some(pwd_file.as_path()));
+
+    if background {
+        return start_background(ctx, command, &script, out_file);
+    }
+    run_foreground(ctx, command, &script, out_file, pwd_file, timeout_ms).await
+}
+
+/// Spawn the command without waiting; return its job handle immediately
+/// (P1: turns are the loop's clock — long jobs must not block it).
+fn start_background(
+    ctx: &mut ToolContext,
+    command: &str,
+    script: &str,
+    out_file: std::path::PathBuf,
+) -> Result<Value> {
+    let handle = std::fs::File::create(&out_file).context("creating background job output file")?;
+    let child = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .stdout(Stdio::from(handle.try_clone()?))
+        .stderr(Stdio::from(handle))
+        .spawn()
+        .context("spawning background bash")?;
+    let job_id = ctx.next_job_id();
+    ctx.jobs.insert(
+        job_id.clone(),
+        JobRecord {
+            command: command.to_string(),
+            child,
+            out_path: out_file,
+        },
+    );
+    Ok(json!({
+        "ok": true,
+        "job_id": job_id,
+        "started": true,
+        "hint": format!("Poll with {{\"tool\": \"jobs\", \"action\": \"poll\", \"job_id\": \"{job_id}\"}}"),
+    }))
+}
+
+/// Wait for the command up to `timeout_ms`, reporting partial output on expiry.
+#[allow(clippy::too_many_arguments)]
+async fn run_foreground(
+    ctx: &mut ToolContext,
+    _command: &str,
+    script: &str,
+    out_file: std::path::PathBuf,
+    pwd_file: std::path::PathBuf,
+    timeout_ms: u64,
+) -> Result<Value> {
+    let out_handle = std::fs::File::create(&out_file).context("creating bash output file")?;
+    let mut child = tokio::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        // Both streams into one file: combined in order, never split (P2).
+        .stdout(Stdio::from(out_handle.try_clone()?))
+        .stderr(Stdio::from(out_handle))
+        .spawn()
+        .context("spawning bash")?;
+
+    let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    let timed_out = waited.is_err();
+    let exit_code = match waited {
+        Ok(Ok(status)) => status.code(),
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await; // reap
+            None
+        }
+    };
+
+    let output = std::fs::read_to_string(&out_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_file);
+
+    // Adopt the shell's final working directory when we could read it.
+    if let Ok(new_cwd) = std::fs::read_to_string(&pwd_file) {
+        let trimmed = new_cwd.trim();
+        if !trimmed.is_empty() {
+            ctx.cwd = std::path::PathBuf::from(trimmed);
+        }
+    }
+    let _ = std::fs::remove_file(&pwd_file);
+
+    let mut result = json!({
+        "ok": exit_code == Some(0),
+        "exit_code": exit_code,
+        "output": truncate_output(&output),
+    });
+    if timed_out {
+        result["timed_out"] = json!(true);
+        result["remedy"] = json!(format!(
+            "Command timed out after {}s and was killed; the output above is partial. Retry with a larger timeout (max {MAX_TIMEOUT_MS} ms) or run_in_background=true.",
+            timeout_ms / 1000
+        ));
+    }
+    Ok(result)
+}
+
+/// Build the per-call bash script: persistent-cwd preamble, the command, and
+/// (foreground only) a trailing `pwd` capture so the cwd can be adopted.
+fn job_script(ctx: &ToolContext, command: &str, pwd_file: Option<&std::path::Path>) -> String {
+    let preamble = format!(
+        "cd {} 2>/dev/null || cd {}",
+        shell_quote(&ctx.cwd.to_string_lossy()),
+        shell_quote(&ctx.config.workdir.to_string_lossy()),
+    );
+    match pwd_file {
+        Some(path) => format!(
+            "{preamble}\n{command}\n__rc=$?; pwd > {} 2>/dev/null; exit $__rc",
+            shell_quote(&path.to_string_lossy())
+        ),
+        None => format!("{preamble}\n{command}"),
+    }
+}
+
+/// Fresh temp-file paths for this invocation's output and final-cwd capture.
+fn temp_paths() -> (std::path::PathBuf, std::path::PathBuf) {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    (
+        std::env::temp_dir().join(format!("pixy-bash-{nonce}.out")),
+        std::env::temp_dir().join(format!("pixy-bash-{nonce}.pwd")),
+    )
+}
+
+/// Single-quote a string for safe embedding in a bash script.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}

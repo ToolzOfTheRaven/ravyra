@@ -1,0 +1,181 @@
+//! Local model configuration persisted as `models.yaml` in the pixy home dir.
+//!
+//! This stores the inference endpoint and model selection used by the harness.
+//! Only local/OpenAI-compatible endpoints are supported by the harness.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Name of the models config file inside the pixy home dir.
+pub const MODELS_FILE: &str = "models.yaml";
+
+/// Thinking/reasoning effort for models that support it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingMode {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+    ExtraHigh,
+}
+
+impl ThinkingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThinkingMode::Off => "off",
+            ThinkingMode::Low => "low",
+            ThinkingMode::Medium => "medium",
+            ThinkingMode::High => "high",
+            ThinkingMode::ExtraHigh => "extra high",
+        }
+    }
+
+    /// Parse a thinking mode from user input (case/separator insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let key = name.trim().to_lowercase().replace(['-', ' '], "_");
+        match key.as_str() {
+            "off" | "none" | "0" | "false" => Some(Self::Off),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" | "hight" => Some(Self::High),
+            "extra_high" | "extrahigh" | "extra_hight" | "xhigh" | "very_high" | "max" => {
+                Some(Self::ExtraHigh)
+            }
+            _ => None,
+        }
+    }
+
+    /// Value sent as OpenAI-compatible `reasoning_effort`, if any.
+    pub fn reasoning_effort(self) -> Option<&'static str> {
+        match self {
+            ThinkingMode::Off => None,
+            ThinkingMode::Low => Some("low"),
+            ThinkingMode::Medium => Some("medium"),
+            ThinkingMode::High => Some("high"),
+            // Common extension used by some local servers; harmless if ignored.
+            ThinkingMode::ExtraHigh => Some("max"),
+        }
+    }
+}
+
+/// Persisted local model configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelConfig {
+    /// OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1
+    pub base_url: String,
+    /// Model id served by the backend.
+    pub model: String,
+    /// Thinking/reasoning mode.
+    #[serde(default)]
+    pub thinking: ThinkingMode,
+}
+
+impl ModelConfig {
+    pub fn new(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        thinking: ThinkingMode,
+    ) -> Self {
+        Self {
+            base_url: normalize_base_url(&base_url.into()),
+            model: model.into().trim().to_string(),
+            thinking,
+        }
+    }
+
+    pub fn path(home: &Path) -> PathBuf {
+        home.join(MODELS_FILE)
+    }
+
+    /// Load from `~/.pixy/models.yaml`. Missing file returns `None`.
+    pub fn load(home: &Path) -> Result<Option<Self>> {
+        let path = Self::path(home);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let mut cfg: Self = serde_yaml::from_str(&text)
+            .with_context(|| format!("parsing {} as YAML", path.display()))?;
+        cfg.base_url = normalize_base_url(&cfg.base_url);
+        cfg.model = cfg.model.trim().to_string();
+        Ok(Some(cfg))
+    }
+
+    /// Save to `~/.pixy/models.yaml`.
+    pub fn save(&self, home: &Path) -> Result<()> {
+        let path = Self::path(home);
+        let text = serde_yaml::to_string(self).context("serializing model config as YAML")?;
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+
+    /// A short display string for the status/transcript.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} @ {} (thinking: {})",
+            self.model,
+            self.base_url,
+            self.thinking.label()
+        )
+    }
+}
+
+/// Normalize base URL by trimming whitespace and trailing slashes.
+pub fn normalize_base_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+/// True for loopback endpoints: the harness supports local models only.
+pub fn is_local_base_url(url: &str) -> bool {
+    let u = url.trim().to_lowercase();
+    u.starts_with("http://127.0.0.1")
+        || u.starts_with("http://localhost")
+        || u.starts_with("http://[::1]")
+        || u.starts_with("https://127.0.0.1")
+        || u.starts_with("https://localhost")
+        || u.starts_with("https://[::1]")
+        || u.starts_with("http://0.0.0.0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_returns_none() {
+        let dir = std::env::temp_dir().join(format!("pixy-models-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(ModelConfig::load(&dir).unwrap().is_none());
+    }
+
+    #[test]
+    fn roundtrip() {
+        let dir = std::env::temp_dir().join(format!("pixy-models-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ModelConfig::new(
+            "http://localhost:8080/v1/",
+            "qwen-local",
+            ThinkingMode::High,
+        );
+        cfg.save(&dir).unwrap();
+        let loaded = ModelConfig::load(&dir).unwrap().unwrap();
+        assert_eq!(loaded.base_url, "http://localhost:8080/v1");
+        assert_eq!(loaded.model, "qwen-local");
+        assert_eq!(loaded.thinking, ThinkingMode::High);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn thinking_effort_mapping() {
+        assert_eq!(ThinkingMode::Off.reasoning_effort(), None);
+        assert_eq!(ThinkingMode::Medium.reasoning_effort(), Some("medium"));
+        assert_eq!(ThinkingMode::ExtraHigh.reasoning_effort(), Some("max"));
+    }
+}

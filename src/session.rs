@@ -1,0 +1,349 @@
+//! JSONL session persistence, scoped to a working directory.
+//!
+//! Every session lives in `<pixy-home>/sessions/session-<unix-ts>.jsonl`.
+//! The first line is a metadata record carrying the canonical working
+//! directory, so the `/sessions` picker can show only the conversations that
+//! belong to the folder the harness was launched from. Every following line
+//! is an append-only message record (crash-safe by design).
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+
+/// Subdirectory of the pixy home that holds *all* sessions.
+pub const SESSIONS_DIR: &str = "sessions";
+
+/// Discriminator of the metadata record written as the first line.
+const META_TYPE: &str = "session";
+
+/// Append-only JSONL log of one conversation.
+pub struct Session {
+    path: PathBuf,
+    /// Canonical working directory this session belongs to.
+    workdir: PathBuf,
+    created_at: u64,
+    pub messages: Vec<Value>,
+}
+
+/// Lightweight summary of a stored session, for the `/sessions` picker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionInfo {
+    pub path: PathBuf,
+    /// File stem, e.g. `session-1765891200`.
+    pub id: String,
+    pub created_at: u64,
+    pub workdir: PathBuf,
+    pub message_count: usize,
+    /// First user message (one line, shortened) shown in the picker.
+    pub preview: String,
+}
+
+/// Directory holding the transcripts for `home`.
+fn sessions_dir(home: &Path) -> PathBuf {
+    home.join(SESSIONS_DIR)
+}
+
+/// Whole seconds since the unix epoch (0 if the clock is before it).
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl Session {
+    /// Create a new session under `<home>/sessions`, recording `workdir` in
+    /// the metadata header before any message is written.
+    pub fn new(config: &Config) -> Result<Self> {
+        let dir = sessions_dir(&config.home);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating sessions directory {}", dir.display()))?;
+        // Same-second launches (or a stuck clock) are possible; create_new
+        // plus a numeric suffix keeps ids unique without sleeping.
+        let created_at = now_secs();
+        let mut suffix = 0;
+        loop {
+            let name = if suffix == 0 {
+                format!("session-{created_at}.jsonl")
+            } else {
+                format!("session-{created_at}-{suffix}.jsonl")
+            };
+            let path = dir.join(name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let id = path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let meta = json!({
+                        "type": META_TYPE,
+                        "id": id,
+                        "created_at": created_at,
+                        "working_dir": config.workdir.to_string_lossy(),
+                    });
+                    writeln!(file, "{}", serde_json::to_string(&meta)?)
+                        .with_context(|| format!("writing session header {}", path.display()))?;
+                    return Ok(Self {
+                        path,
+                        workdir: config.workdir.clone(),
+                        created_at,
+                        messages: Vec::new(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("creating session {}", path.display()))
+                }
+            }
+        }
+    }
+
+    /// Load a stored transcript, skipping its metadata header. The working
+    /// directory comes from the header, never from the current process.
+    pub fn load(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("reading session {}", path.display()))?;
+        let mut lines = content.lines();
+        let header = lines.next().unwrap_or("");
+        let meta: Value = serde_json::from_str(header)
+            .with_context(|| format!("parsing session header in {}", path.display()))?;
+        if meta["type"].as_str() != Some(META_TYPE) {
+            bail!("{} has no session metadata header", path.display());
+        }
+        let raw_workdir = meta["working_dir"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+            .context("session metadata has no working_dir")?;
+        let mut messages = Vec::new();
+        for line in lines.filter(|line| !line.trim().is_empty()) {
+            messages.push(
+                serde_json::from_str(line)
+                    .with_context(|| format!("parsing message in {}", path.display()))?,
+            );
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            workdir: PathBuf::from(raw_workdir),
+            created_at: meta["created_at"].as_u64().unwrap_or(0),
+            messages,
+        })
+    }
+
+    /// List transcripts belonging to `workdir`, newest first. Files without
+    /// a metadata header (legacy sessions) are deliberately skipped: their
+    /// working directory is unknowable, so they must not be restorable.
+    pub fn list_for_workdir(home: &Path, workdir: &Path) -> Result<Vec<SessionInfo>> {
+        let dir = sessions_dir(home);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("listing sessions in {}", dir.display()))
+            }
+        };
+        let mut sessions = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(session) = Session::load(&path) else {
+                continue;
+            };
+            if session.workdir != workdir || session.messages.is_empty() {
+                // Startup always creates an empty transcript; it holds no
+                // conversation to restore, so keep it out of the picker.
+                continue;
+            }
+            sessions.push(SessionInfo {
+                path: session.path.clone(),
+                id: session.id(),
+                created_at: session.created_at,
+                workdir: session.workdir.clone(),
+                message_count: session.messages.len(),
+                preview: preview_messages(&session.messages),
+            });
+        }
+        sessions.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(sessions)
+    }
+
+    /// File stem, e.g. `session-1765891200`.
+    pub fn id(&self) -> String {
+        self.path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// Canonical working directory recorded in this session's header.
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    /// Record a message and persist it immediately (crash-safe).
+    pub fn push(&mut self, role: &str, content: &str) -> Result<()> {
+        let message = json!({"role": role, "content": content});
+        self.messages.push(message.clone());
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("opening {}", self.path.display()))?;
+        writeln!(file, "{}", serde_json::to_string(&message)?).context("writing session line")?;
+        Ok(())
+    }
+
+    /// Path of the append-only JSONL transcript this session logs to.
+    /// Compaction archives pre-compaction state next to it (doc R5).
+    pub fn transcript_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// First meaningful user line, shortened for the picker. Tool results and
+/// injected compaction summaries are not useful previews.
+fn preview_messages(messages: &[Value]) -> String {
+    messages
+        .iter()
+        .find(|message| {
+            message["role"] == json!("user")
+                && message["content"].as_str().is_some_and(|text| {
+                    !text.starts_with("TOOL_RESULT: ")
+                        && !text.starts_with(crate::compaction::SUMMARY_PREFIX)
+                })
+        })
+        .and_then(|message| message["content"].as_str())
+        .map(|text| {
+            let line = text.lines().next().unwrap_or("");
+            let mut chars = line.chars();
+            let head: String = chars.by_ref().take(48).collect();
+            if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        })
+        .unwrap_or_else(|| "(no messages)".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(home: &Path, workdir: &Path) -> Config {
+        Config {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            model: "test-model".to_string(),
+            thinking: crate::models::ThinkingMode::Off,
+            workdir: workdir.to_path_buf(),
+            home: home.to_path_buf(),
+            initial_message: None,
+            settings: crate::settings::Settings::default(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("pixy-session-{tag}-{nanos}"));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn session_header_records_working_dir_under_sessions_dir() {
+        let home = temp_dir("header");
+        let workdir = Path::new("/work/one");
+        let session = Session::new(&config(&home, workdir)).unwrap();
+
+        assert_eq!(session.workdir(), workdir);
+        assert_eq!(session.path.parent().unwrap(), sessions_dir(&home));
+        let raw = std::fs::read_to_string(session.transcript_path()).unwrap();
+        let header: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(header["type"], json!(META_TYPE));
+        assert_eq!(header["working_dir"], json!(workdir.to_string_lossy()));
+        assert_eq!(header["id"], json!(session.id()));
+    }
+
+    #[test]
+    fn load_round_trips_messages_and_workdir() {
+        let home = temp_dir("load");
+        let workdir = Path::new("/work/two");
+        let mut session = Session::new(&config(&home, workdir)).unwrap();
+        session.push("user", "hello").unwrap();
+        session.push("assistant", "hi").unwrap();
+
+        let loaded = Session::load(session.transcript_path()).unwrap();
+        assert_eq!(loaded.workdir(), workdir);
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[0]["content"], json!("hello"));
+        assert_eq!(loaded.messages[1]["role"], json!("assistant"));
+    }
+
+    #[test]
+    fn list_only_returns_sessions_for_the_current_workdir() {
+        let home = temp_dir("list");
+        let here = Path::new("/work/here");
+        let there = Path::new("/work/there");
+        let mut mine = Session::new(&config(&home, here)).unwrap();
+        mine.push("user", "mine").unwrap();
+        let mut theirs = Session::new(&config(&home, there)).unwrap();
+        theirs.push("user", "theirs").unwrap();
+
+        let sessions = Session::list_for_workdir(&home, here).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, mine.id());
+        assert_eq!(sessions[0].preview, "mine");
+        assert_eq!(sessions[0].message_count, 1);
+
+        assert!(Session::list_for_workdir(&home, Path::new("/work/nowhere"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn empty_startup_session_is_not_offered_for_resume() {
+        let home = temp_dir("empty");
+        let workdir = Path::new("/work/here");
+        Session::new(&config(&home, workdir)).unwrap();
+
+        assert!(Session::list_for_workdir(&home, workdir)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn legacy_sessions_without_header_are_not_restorable() {
+        let home = temp_dir("legacy");
+        let dir = sessions_dir(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session-1.jsonl");
+        std::fs::write(&path, "{\"role\":\"user\",\"content\":\"old\"}\n").unwrap();
+
+        assert!(Session::load(&path).is_err());
+        assert!(Session::list_for_workdir(&home, Path::new("/work/here"))
+            .unwrap()
+            .is_empty());
+    }
+}
