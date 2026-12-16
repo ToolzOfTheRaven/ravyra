@@ -16,14 +16,33 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{glyphs, theme};
 
+/// A rendered line plus the styled prefix (quote bar / list marker) that
+/// wrapped continuation lines must repeat, so text hangs under its paragraph
+/// instead of drifting to column 0. Empty `hanging` = plain line.
+#[derive(Clone)]
+pub struct RenderedLine {
+    pub line: Line<'static>,
+    pub hanging: Vec<Span<'static>>,
+}
+
+impl RenderedLine {
+    /// A line with no hanging prefix (paragraphs, code, rules, tables).
+    fn plain(line: Line<'static>) -> Self {
+        Self {
+            line,
+            hanging: Vec::new(),
+        }
+    }
+}
+
 /// Finished renders are memoized so unchanged transcript blocks cost nothing.
 const CACHE_LIMIT: usize = 256;
 
-static RENDER_CACHE: std::sync::LazyLock<Mutex<HashMap<String, Vec<Line<'static>>>>> =
+static RENDER_CACHE: std::sync::LazyLock<Mutex<HashMap<String, Vec<RenderedLine>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Render a finished markdown block (cached).
-pub fn render(text: &str) -> Vec<Line<'static>> {
+pub fn render(text: &str) -> Vec<RenderedLine> {
     if let Some(hit) = cache_get(text) {
         return hit;
     }
@@ -33,11 +52,11 @@ pub fn render(text: &str) -> Vec<Line<'static>> {
 }
 
 /// Render during streaming — never cached, the tail re-lays out every frame.
-pub fn render_live(text: &str) -> Vec<Line<'static>> {
+pub fn render_live(text: &str) -> Vec<RenderedLine> {
     render_inner(text)
 }
 
-fn render_inner(text: &str) -> Vec<Line<'static>> {
+fn render_inner(text: &str) -> Vec<RenderedLine> {
     let mut options = Options::empty();
     options.insert(
         Options::ENABLE_TABLES
@@ -52,11 +71,11 @@ fn render_inner(text: &str) -> Vec<Line<'static>> {
     renderer.finish()
 }
 
-fn cache_get(text: &str) -> Option<Vec<Line<'static>>> {
+fn cache_get(text: &str) -> Option<Vec<RenderedLine>> {
     lock().get(text).cloned()
 }
 
-fn cache_put(key: String, value: Vec<Line<'static>>) {
+fn cache_put(key: String, value: Vec<RenderedLine>) {
     let mut cache = lock();
     if cache.len() >= CACHE_LIMIT {
         cache.clear();
@@ -64,7 +83,7 @@ fn cache_put(key: String, value: Vec<Line<'static>>) {
     cache.insert(key, value);
 }
 
-fn lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<Line<'static>>>> {
+fn lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<RenderedLine>>> {
     RENDER_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -95,7 +114,7 @@ struct TableBuf {
 
 /// Event-driven markdown renderer holding block/inline state.
 struct Renderer {
-    lines: Vec<Line<'static>>,
+    lines: Vec<RenderedLine>,
     current: Vec<Span<'static>>,
     inline: Vec<Style>,
     heading: Option<HeadingLevel>,
@@ -106,6 +125,9 @@ struct Renderer {
     /// True right after pushing a list marker: the item's first paragraph
     /// continues the marker's line instead of splitting marker from text.
     pending_marker: bool,
+    /// The current line's list marker, kept so wrapped continuation lines
+    /// (soft breaks inside the item) repeat it as a hanging indent.
+    line_marker: Option<Span<'static>>,
 }
 
 impl Renderer {
@@ -120,6 +142,7 @@ impl Renderer {
             code: None,
             table: None,
             pending_marker: false,
+            line_marker: None,
         }
     }
 
@@ -132,8 +155,10 @@ impl Renderer {
             Event::SoftBreak | Event::HardBreak => self.flush_line(),
             Event::Rule => {
                 self.block_break();
-                self.lines
-                    .push(Line::styled(glyphs::rule().repeat(24), theme::rule()));
+                self.lines.push(RenderedLine::plain(Line::styled(
+                    glyphs::rule().repeat(24),
+                    theme::rule(),
+                )));
             }
             Event::TaskListMarker(done) => {
                 let marker = if done {
@@ -199,10 +224,9 @@ impl Renderer {
                     }
                     None => glyphs::bullet().to_string(),
                 };
-                self.current.push(Span::styled(
-                    format!("{indent}{marker}"),
-                    theme::list_marker(),
-                ));
+                let marker_span = Span::styled(format!("{indent}{marker}"), theme::list_marker());
+                self.line_marker = Some(marker_span.clone());
+                self.current.push(marker_span);
                 self.pending_marker = true;
             }
             Tag::FootnoteDefinition(_)
@@ -248,8 +272,12 @@ impl Renderer {
             }
             TagEnd::CodeBlock => {
                 if let Some(block) = self.code.take() {
-                    self.lines.extend(highlight_code(&block.lang, &block.body));
-                    self.lines.push(Line::default());
+                    self.lines.extend(
+                        highlight_code(&block.lang, &block.body)
+                            .into_iter()
+                            .map(RenderedLine::plain),
+                    );
+                    self.lines.push(RenderedLine::plain(Line::default()));
                 }
             }
             TagEnd::HtmlBlock => {}
@@ -267,7 +295,8 @@ impl Renderer {
             | TagEnd::DefinitionListDefinition => {}
             TagEnd::Table => {
                 if let Some(table) = self.table.take() {
-                    self.lines.extend(render_table(table));
+                    self.lines
+                        .extend(render_table(table).into_iter().map(RenderedLine::plain));
                 }
             }
             TagEnd::TableHead | TagEnd::TableRow => {
@@ -328,20 +357,28 @@ impl Renderer {
             .fold(base, |style, add| style.patch(*add))
     }
 
-    /// End the current line (quote bars are attached here).
+    /// End the current line (quote bars are attached here). The hanging
+    /// prefix repeats the quote bar and any list marker on wrapped
+    /// continuation lines.
     fn flush_line(&mut self) {
         if self.current.is_empty() {
             return;
         }
-        let mut spans = Vec::with_capacity(self.current.len() + 1);
+        let mut spans = Vec::with_capacity(self.current.len() + 2);
+        let mut hanging = Vec::new();
         if self.quote > 0 {
-            spans.push(Span::styled(
-                glyphs::quote_bar().repeat(self.quote),
-                theme::quote_bar(),
-            ));
+            let bar = Span::styled(glyphs::quote_bar().repeat(self.quote), theme::quote_bar());
+            spans.push(bar.clone());
+            hanging.push(bar);
+        }
+        if let Some(marker) = &self.line_marker {
+            hanging.push(marker.clone());
         }
         spans.append(&mut self.current);
-        self.lines.push(Line::from(spans));
+        self.lines.push(RenderedLine {
+            line: Line::from(spans),
+            hanging,
+        });
     }
 
     /// Finish the current line and insert a blank separator line.
@@ -350,20 +387,28 @@ impl Renderer {
             return; // table cells are inline-only
         }
         self.flush_line();
+        self.line_marker = None;
         // Inside a list, block boundaries (e.g. the paragraphs of a loose
         // list) must not insert blank separators — items stay tight.
         if !self.lists.is_empty() {
             return;
         }
-        let needs_blank = self.lines.last().is_some_and(|line| !line.spans.is_empty());
+        let needs_blank = self
+            .lines
+            .last()
+            .is_some_and(|rendered| !rendered.line.spans.is_empty());
         if needs_blank {
-            self.lines.push(Line::default());
+            self.lines.push(RenderedLine::plain(Line::default()));
         }
     }
 
-    fn finish(mut self) -> Vec<Line<'static>> {
+    fn finish(mut self) -> Vec<RenderedLine> {
         self.flush_line();
-        while self.lines.last().is_some_and(|line| line.spans.is_empty()) {
+        while self
+            .lines
+            .last()
+            .is_some_and(|rendered| rendered.line.spans.is_empty())
+        {
             self.lines.pop();
         }
         self.lines
@@ -511,11 +556,27 @@ mod tests {
     use super::*;
 
     /// Concatenated span text of each rendered line.
-    fn line_texts(lines: &[Line<'static>]) -> Vec<String> {
+    fn line_texts(lines: &[RenderedLine]) -> Vec<String> {
         lines
             .iter()
-            .map(|line| {
-                line.spans
+            .map(|rendered| {
+                rendered
+                    .line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// Concatenated span text of a hanging prefix.
+    fn hanging_texts(lines: &[RenderedLine]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|rendered| {
+                rendered
+                    .hanging
                     .iter()
                     .map(|span| span.content.as_ref())
                     .collect::<String>()
@@ -543,5 +604,24 @@ mod tests {
 
         assert_eq!(texts.len(), 3, "missing separator: {texts:?}");
         assert_eq!(texts[1], "");
+    }
+
+    /// List items carry their marker as hanging prefix; plain paragraphs
+    /// carry none.
+    #[test]
+    fn list_items_report_their_marker_as_hanging_prefix() {
+        let lines = render("- alpha\n\nplain paragraph\n");
+        let hanging = hanging_texts(&lines);
+
+        assert_eq!(hanging[0], "• ", "list marker must repeat on wrap");
+        assert!(hanging.iter().skip(1).all(String::is_empty));
+    }
+
+    /// Blockquote lines carry the quote bar as hanging prefix.
+    #[test]
+    fn blockquotes_report_their_bar_as_hanging_prefix() {
+        let lines = render("> quoted words\n");
+        assert_eq!(line_texts(&lines), vec!["▌ quoted words"]);
+        assert!(!hanging_texts(&lines)[0].is_empty());
     }
 }

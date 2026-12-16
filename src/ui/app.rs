@@ -180,6 +180,60 @@ struct VisualRow {
     end: usize,
 }
 
+/// One logical transcript row before wrapping: the line to draw, the styled
+/// prefix that wrapped continuation lines repeat (hanging indent — thinking
+/// gutter, quote bar, list marker), and the tool card that owns the row for
+/// click routing. Replaces parallel lines/owners vectors so the three never
+/// drift apart.
+struct TranscriptRow {
+    line: Line<'static>,
+    hanging: Vec<Span<'static>>,
+    owner: Option<u64>,
+}
+
+impl TranscriptRow {
+    /// A plain row: no hanging prefix, no card owner.
+    fn plain(line: Line<'static>) -> Self {
+        Self {
+            line,
+            hanging: Vec::new(),
+            owner: None,
+        }
+    }
+
+    /// A row owned by a tool card (click routing).
+    fn owned(line: Line<'static>, owner: u64) -> Self {
+        Self {
+            line,
+            hanging: Vec::new(),
+            owner: Some(owner),
+        }
+    }
+
+    /// One thinking line: gutter bar on the first row, repeated as the
+    /// hanging prefix so wrapped continuations stay attached to the block.
+    fn thinking(line: &str) -> Self {
+        let gutter = Span::styled("   │ ".to_string(), theme::reasoning_gutter());
+        Self {
+            line: Line::from(vec![
+                gutter.clone(),
+                Span::styled(line.to_string(), theme::reasoning_text()),
+            ]),
+            hanging: vec![gutter],
+            owner: None,
+        }
+    }
+
+    /// A markdown-rendered line with its reported hanging prefix.
+    fn from_rendered(rendered: markdown::RenderedLine) -> Self {
+        Self {
+            line: rendered.line,
+            hanging: rendered.hanging,
+            owner: None,
+        }
+    }
+}
+
 /// What a key press should cause in the outer loop.
 pub enum InputAction {
     None,
@@ -1534,21 +1588,22 @@ impl App {
         }
     }
 
-    /// Transcript lines plus a parallel map of "which tool card owns this
+    /// Transcript rows plus a parallel map of "which tool card owns this
     /// line" — used to route mouse clicks back to card toggles.
     fn chat_lines(&self, width: u16) -> (Vec<Line<'static>>, Vec<Option<u64>>) {
-        let mut lines: Vec<Line> = Vec::new();
-        let mut owners: Vec<Option<u64>> = Vec::new();
+        let mut rows: Vec<TranscriptRow> = Vec::new();
         for item in &self.transcript {
             match item {
                 TranscriptItem::User(text) => {
-                    lines.push(Self::message_line(DisplayRole::User, text.clone()));
-                    owners.push(None);
+                    rows.push(TranscriptRow::plain(Self::message_line(
+                        DisplayRole::User,
+                        text.clone(),
+                    )));
                 }
                 TranscriptItem::Assistant { content, cancelled } => {
                     let (visible, thinking) = split_thinking(content);
                     if let Some(think) = thinking.filter(|t| !t.trim().is_empty()) {
-                        lines.push(Line::from(vec![
+                        rows.push(TranscriptRow::plain(Line::from(vec![
                             Span::styled(
                                 format!(" {} ", glyphs::thinking()),
                                 theme::reasoning_label(),
@@ -1557,60 +1612,56 @@ impl App {
                                 "THINKING (hidden from answer)".to_string(),
                                 theme::reasoning_label(),
                             ),
-                        ]));
-                        owners.push(None);
+                        ])));
                         for line in think.lines().take(24) {
-                            lines.push(Line::from(vec![
-                                Span::styled("   │ ".to_string(), theme::reasoning_gutter()),
-                                Span::styled(line.to_string(), theme::reasoning_text()),
-                            ]));
-                            owners.push(None);
+                            rows.push(TranscriptRow::thinking(line));
                         }
                         let total = think.lines().count();
                         if total > 24 {
-                            lines.push(Line::from(Span::styled(
+                            rows.push(TranscriptRow::plain(Line::from(Span::styled(
                                 format!("   └ … {} more thinking lines", total - 24),
                                 theme::reasoning_gutter(),
-                            )));
-                            owners.push(None);
+                            ))));
                         }
                     }
                     if !visible.trim().is_empty() {
                         let mut rendered = markdown::render(&visible);
                         if let Some(first) = rendered.first_mut() {
-                            first.spans.splice(0..0, pixy_label_spans());
+                            first.line.spans.splice(0..0, pixy_label_spans());
                         }
                         if *cancelled {
                             if let Some(last) = rendered.last_mut() {
-                                last.spans.push(Span::styled(
+                                last.line.spans.push(Span::styled(
                                     format!("  {} cancelled", glyphs::cancelled()),
                                     theme::tool_text(),
                                 ));
                             }
                         }
-                        rendered.push(Line::from(""));
-                        owners.resize(owners.len() + rendered.len(), None);
-                        lines.extend(rendered);
+                        rows.extend(rendered.into_iter().map(TranscriptRow::from_rendered));
+                        rows.push(TranscriptRow::plain(Line::from("")));
                     } else if *cancelled {
-                        lines.push(Line::from(Span::styled(
+                        rows.push(TranscriptRow::plain(Line::from(Span::styled(
                             format!("  {} cancelled", glyphs::cancelled()),
                             theme::tool_text(),
-                        )));
-                        owners.push(None);
+                        ))));
                     }
                 }
                 TranscriptItem::Tool(card) => {
-                    let card_lines = self.card_lines(card, width);
-                    owners.resize(owners.len() + card_lines.len(), Some(card.id));
-                    lines.extend(card_lines);
+                    for line in self.card_lines(card, width) {
+                        rows.push(TranscriptRow::owned(line, card.id));
+                    }
                 }
                 TranscriptItem::Error(text) => {
-                    lines.push(Self::message_line(DisplayRole::Error, text.clone()));
-                    owners.push(None);
+                    rows.push(TranscriptRow::plain(Self::message_line(
+                        DisplayRole::Error,
+                        text.clone(),
+                    )));
                 }
                 TranscriptItem::Note(text) => {
-                    lines.push(Line::from(Span::styled(text.clone(), theme::tool_text())));
-                    owners.push(None);
+                    rows.push(TranscriptRow::plain(Line::from(Span::styled(
+                        text.clone(),
+                        theme::tool_text(),
+                    ))));
                 }
             }
         }
@@ -1618,29 +1669,23 @@ impl App {
             // Live tail: re-laid out every frame, never cached.
             let (visible, thinking) = split_thinking(&streaming.text);
             if let Some(think) = thinking.filter(|t| !t.trim().is_empty()) {
-                lines.push(Line::from(vec![
+                rows.push(TranscriptRow::plain(Line::from(vec![
                     Span::styled(
                         format!(" {} ", glyphs::thinking()),
                         theme::reasoning_label(),
                     ),
                     Span::styled("THINKING (live)".to_string(), theme::reasoning_label()),
-                ]));
-                owners.push(None);
+                ])));
                 let think_lines: Vec<&str> = think.lines().collect();
                 let start = think_lines.len().saturating_sub(8);
                 if start > 0 {
-                    lines.push(Line::from(Span::styled(
+                    rows.push(TranscriptRow::plain(Line::from(Span::styled(
                         format!("   ┆ … {} earlier thinking lines", start),
                         theme::reasoning_gutter(),
-                    )));
-                    owners.push(None);
+                    ))));
                 }
                 for line in &think_lines[start..] {
-                    lines.push(Line::from(vec![
-                        Span::styled("   │ ".to_string(), theme::reasoning_gutter()),
-                        Span::styled((*line).to_string(), theme::reasoning_text()),
-                    ]));
-                    owners.push(None);
+                    rows.push(TranscriptRow::thinking(line));
                 }
             }
             if !visible.trim().is_empty() {
@@ -1648,54 +1693,52 @@ impl App {
                 if !prose.trim().is_empty() {
                     let mut rendered = markdown::render_live(&prose);
                     if let Some(first) = rendered.first_mut() {
-                        first.spans.splice(0..0, pixy_label_spans());
+                        first.line.spans.splice(0..0, pixy_label_spans());
                     }
-                    owners.resize(owners.len() + rendered.len(), None);
-                    lines.extend(rendered);
+                    rows.extend(rendered.into_iter().map(TranscriptRow::from_rendered));
                 }
                 // A tool call streaming in: render the complete card template
                 // and fill it live instead of dumping raw JSON (design §4).
                 if let Some(body) = tool_body {
-                    let live = Self::live_tool_card_lines(&body, width);
-                    owners.resize(owners.len() + live.len(), None);
-                    lines.extend(live);
+                    for line in Self::live_tool_card_lines(&body, width) {
+                        rows.push(TranscriptRow::plain(line));
+                    }
                 }
             }
         }
         // Queued messages stay visible while the agent runs (§6 MUST).
         for text in &self.queue {
             let preview = first_line_preview(text, 48);
-            lines.push(Line::from(Span::styled(
+            rows.push(TranscriptRow::plain(Line::from(Span::styled(
                 format!(
                     " {} {} {preview}",
                     glyphs::queued_msg(),
                     glyphs::user_marker()
                 ),
                 theme::reasoning_text(),
-            )));
-            owners.push(None);
+            ))));
         }
-        lines.push(Line::from(""));
-        owners.push(None);
-        Self::wrap_transcript(lines, owners, width)
+        rows.push(TranscriptRow::plain(Line::from("")));
+        Self::wrap_transcript(rows, width)
     }
 
-    /// Wrap every transcript line to the pane width, expanding the owner map
+    /// Wrap every transcript row to the pane width, expanding the owner map
     /// in lock-step so click routing keeps pointing wrapped rows at their
-    /// tool card. The viewport must never truncate (design §3): wrapping
-    /// here keeps renderer, scroll math and selection mapping in agreement —
-    /// one wrapped line is exactly one visual row.
+    /// tool card. Rows carry a hanging prefix (thinking gutter, quote bar,
+    /// list marker) that wrapped continuation lines repeat, so paragraphs
+    /// stay visually attached to their first line. The viewport must never
+    /// truncate (design §3): wrapping here keeps renderer, scroll math and
+    /// selection mapping in agreement — one wrapped line is one visual row.
     fn wrap_transcript(
-        lines: Vec<Line<'static>>,
-        owners: Vec<Option<u64>>,
+        rows: Vec<TranscriptRow>,
         width: u16,
     ) -> (Vec<Line<'static>>, Vec<Option<u64>>) {
-        let mut wrapped_lines = Vec::with_capacity(lines.len());
-        let mut wrapped_owners = Vec::with_capacity(owners.len());
-        for (line, owner) in lines.into_iter().zip(owners) {
-            for wrapped in wrap::wrap_line(line, width) {
+        let mut wrapped_lines = Vec::with_capacity(rows.len());
+        let mut wrapped_owners = Vec::with_capacity(rows.len());
+        for row in rows {
+            for wrapped in wrap::wrap_line_hanging(row.line, width, &row.hanging) {
                 wrapped_lines.push(wrapped);
-                wrapped_owners.push(owner);
+                wrapped_owners.push(row.owner);
             }
         }
         (wrapped_lines, wrapped_owners)
@@ -2493,6 +2536,43 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    /// Thinking paragraphs keep their gutter on every wrapped row: wrapped
+    /// continuation lines align under the block text (hanging indent) instead
+    /// of drifting to column 0 — the ragged look from Mike's screenshot.
+    #[test]
+    fn thinking_paragraphs_keep_the_gutter_on_wrapped_rows() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        let think = "Now let me also do a headless logic test — simulate the game logic without THREE? That's harder. But I could at least test the pure logic by stubbing. Maybe a quick smoke test with a fake THREE stub in node to catch runtime errors in reset/step.";
+        app.transcript.push(TranscriptItem::Assistant {
+            content: format!("<thinking>{think}</thinking>"),
+            cancelled: false,
+        });
+        let (lines, owners) = app.chat_lines(60);
+        assert_eq!(lines.len(), owners.len());
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        // Row 0 is the THINKING header; every text row below it is guttered.
+        // (chat_lines always appends one blank spacer row at the very end.)
+        assert!(texts.len() > 2, "paragraph must wrap at width 60");
+        let body: Vec<&String> = texts
+            .iter()
+            .skip(1)
+            .filter(|row| !row.trim().is_empty())
+            .collect();
+        assert!(
+            body.iter().all(|row| row.starts_with("   │ ")),
+            "rows lost the gutter: {texts:?}"
+        );
     }
 
     /// A tool call that is still streaming renders as a complete card
