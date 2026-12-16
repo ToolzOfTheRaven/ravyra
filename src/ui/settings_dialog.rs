@@ -15,12 +15,15 @@ use ratatui::{
     Frame,
 };
 
-use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
+use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, VisionMode};
 use crate::session::SessionInfo;
 use crate::ui::{glyphs, theme};
 
 /// Thinking modes in the order offered by the dialog.
 const THINKING_OPTIONS: [&str; 5] = ["off", "low", "medium", "high", "extra high"];
+
+/// Vision/image-input modes in the order offered by the dialog.
+const VISION_OPTIONS: [&str; 3] = ["auto", "on", "off"];
 
 /// What the surrounding event loop should do after a key press.
 #[derive(Debug, PartialEq)]
@@ -72,7 +75,7 @@ fn text_field(value: &str, max_len: usize) -> FieldValue {
     }
 }
 
-/// Local-model settings: inference URL, model id and thinking mode.
+/// Local-model settings: inference URL, model id, thinking and vision mode.
 #[derive(Debug)]
 pub struct ModelDialog {
     fields: Vec<Field>,
@@ -86,6 +89,10 @@ impl ModelDialog {
         let selected = THINKING_OPTIONS
             .iter()
             .position(|label| ThinkingMode::from_name(label) == Some(cfg.thinking))
+            .unwrap_or(0);
+        let vision_selected = VISION_OPTIONS
+            .iter()
+            .position(|label| VisionMode::from_name(label) == Some(cfg.vision))
             .unwrap_or(0);
         let fields = vec![
             Field {
@@ -104,6 +111,14 @@ impl ModelDialog {
                 value: FieldValue::Choice {
                     options: THINKING_OPTIONS.iter().map(|s| s.to_string()).collect(),
                     selected,
+                },
+            },
+            Field {
+                label: "vision",
+                placeholder: "",
+                value: FieldValue::Choice {
+                    options: VISION_OPTIONS.iter().map(|s| s.to_string()).collect(),
+                    selected: vision_selected,
                 },
             },
         ];
@@ -226,10 +241,16 @@ impl ModelDialog {
             FieldValue::Text { .. } => 0,
         };
         let thinking = THINKING_OPTIONS[selected.min(THINKING_OPTIONS.len() - 1)];
-        Ok(ModelConfig::new(
+        let vision_selected = match &self.fields[3].value {
+            FieldValue::Choice { selected, .. } => *selected,
+            FieldValue::Text { .. } => 0,
+        };
+        let vision = VISION_OPTIONS[vision_selected.min(VISION_OPTIONS.len() - 1)];
+        Ok(ModelConfig::new_with_vision(
             base_url,
             model,
             ThinkingMode::from_name(thinking).unwrap_or(ThinkingMode::Off),
+            VisionMode::from_name(vision).unwrap_or(VisionMode::Auto),
         ))
     }
 }
@@ -559,6 +580,7 @@ mod tests {
         let mut dialog = ModelDialog::new(&cfg());
         assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
         assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
+        assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
         assert!(matches!(
             dialog.handle_key(KeyCode::Enter),
             DialogAction::Model(saved)
@@ -575,8 +597,9 @@ mod tests {
             "local-model",
             ThinkingMode::Off,
         ));
-        dialog.handle_key(KeyCode::Enter);
-        dialog.handle_key(KeyCode::Enter);
+        for _ in 0..4 {
+            dialog.handle_key(KeyCode::Enter);
+        }
         assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
         assert!(dialog.error.as_ref().unwrap().contains("local models only"));
     }
@@ -589,6 +612,7 @@ mod tests {
         dialog.handle_key(KeyCode::Tab); // model field
         dialog.handle_key(KeyCode::Tab); // thinking field
         assert_eq!(dialog.handle_key(KeyCode::Right), DialogAction::Continue);
+        dialog.handle_key(KeyCode::Tab); // vision field
         assert!(matches!(
             dialog.handle_key(KeyCode::Enter),
             DialogAction::Model(saved)

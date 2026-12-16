@@ -198,9 +198,14 @@ impl Session {
         &self.workdir
     }
 
-    /// Record a message and persist it immediately (crash-safe).
+    /// Record a text message and persist it immediately (crash-safe).
     pub fn push(&mut self, role: &str, content: &str) -> Result<()> {
-        let message = json!({"role": role, "content": content});
+        self.push_message(json!({"role": role, "content": content}))
+    }
+
+    /// Record an arbitrary message object and persist it immediately.
+    /// Used for multimodal user messages (e.g. text + image content parts).
+    pub fn push_message(&mut self, message: Value) -> Result<()> {
         self.messages.push(message.clone());
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
@@ -226,12 +231,12 @@ fn preview_messages(messages: &[Value]) -> String {
         .iter()
         .find(|message| {
             message["role"] == json!("user")
-                && message["content"].as_str().is_some_and(|text| {
+                && message_text(message.get("content")).is_some_and(|text| {
                     !text.starts_with("TOOL_RESULT: ")
                         && !text.starts_with(crate::compaction::SUMMARY_PREFIX)
                 })
         })
-        .and_then(|message| message["content"].as_str())
+        .and_then(|message| message_text(message.get("content")))
         .map(|text| {
             let line = text.lines().next().unwrap_or("");
             let mut chars = line.chars();
@@ -245,6 +250,27 @@ fn preview_messages(messages: &[Value]) -> String {
         .unwrap_or_else(|| "(no messages)".to_string())
 }
 
+/// Extract plain text from a message content value (string or multimodal parts).
+fn message_text(content: Option<&Value>) -> Option<String> {
+    let content = content?;
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    let parts = content.as_array()?;
+    let mut out = String::new();
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(text);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +280,8 @@ mod tests {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             model: "test-model".to_string(),
             thinking: crate::models::ThinkingMode::Off,
+            vision: crate::models::VisionMode::Auto,
+            model_supports_images: false,
             workdir: workdir.to_path_buf(),
             home: home.to_path_buf(),
             initial_message: None,

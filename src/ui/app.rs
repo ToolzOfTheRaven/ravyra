@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::Value;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Style,
@@ -19,7 +20,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::{glyphs, markdown, settings_dialog, theme, widgets};
 use crate::agent::ApprovalDecision;
 use crate::compaction;
-use crate::llm::text_without_tool_call;
+use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
 use crate::session::{Session, SessionInfo};
 
@@ -257,19 +258,25 @@ pub struct App {
     /// Left-button press awaiting either a click or a drag release.
     pending_drag: Option<PendingDrag>,
     /// App-born instant used to phase the status-bar spinner.
+    /// Vision mode (auto/on/off) for the active model.
+    vision: crate::models::VisionMode,
+    /// Whether the active model is known to accept image inputs.
+    model_supports_images: bool,
     born: Instant,
 }
 
 impl App {
     /// `server_context` is the context window reported by the inference
     /// server (see `LlmClient::fetch_context_window`), if available.
-    pub fn new(
+    pub fn new_with_vision(
         model: String,
         base_url: String,
         thinking: crate::models::ThinkingMode,
+        vision: crate::models::VisionMode,
         workdir: PathBuf,
         home: PathBuf,
         server_context: Option<usize>,
+        model_supports_images: bool,
     ) -> Self {
         let price_per_m = env_number("PIXY_PRICE_PER_M");
         let context_window = compaction::resolve_context_window(server_context);
@@ -306,6 +313,8 @@ impl App {
             new_output: false,
             selection: None,
             pending_drag: None,
+            vision,
+            model_supports_images,
             born: Instant::now(),
         }
     }
@@ -445,6 +454,8 @@ impl App {
                 self.model = cfg.model.clone();
                 self.base_url = Some(cfg.base_url.clone());
                 self.thinking = Some(cfg.thinking.label().to_string());
+                self.vision = cfg.vision;
+                self.model_supports_images = matches!(cfg.vision, crate::models::VisionMode::On);
             }
             UiEvent::Note(text) => {
                 self.transcript.push(TranscriptItem::Note(text));
@@ -825,7 +836,7 @@ impl App {
         let mut shown = 0;
         for message in &session.messages {
             let role = message["role"].as_str().unwrap_or("");
-            let Some(content) = message["content"].as_str() else {
+            let Some(content) = message_text(message.get("content")) else {
                 continue;
             };
             let item = match role {
@@ -835,7 +846,7 @@ impl App {
                 }
                 "user" => TranscriptItem::User(content.to_string()),
                 "assistant" => {
-                    let visible = text_without_tool_call(content);
+                    let visible = text_without_tool_call(&content);
                     if visible.trim().is_empty() {
                         continue;
                     }
@@ -1514,6 +1525,7 @@ impl App {
                 context_pct: self.context_percent(),
                 session_tokens: self.session_tokens,
                 context_window: self.context_window,
+                vision: self.vision.label(),
             },
         );
         self.chat_area = chunks[1];
@@ -1696,12 +1708,22 @@ impl App {
                 }
             }
             if !visible.trim().is_empty() {
-                let mut rendered = markdown::render_live(&visible);
-                if let Some(first) = rendered.first_mut() {
-                    first.spans.splice(0..0, pixy_label_spans());
+                let (prose, tool_body) = split_tool_block(&visible);
+                if !prose.trim().is_empty() {
+                    let mut rendered = markdown::render_live(&prose);
+                    if let Some(first) = rendered.first_mut() {
+                        first.spans.splice(0..0, pixy_label_spans());
+                    }
+                    owners.resize(owners.len() + rendered.len(), None);
+                    lines.extend(rendered);
                 }
-                owners.resize(owners.len() + rendered.len(), None);
-                lines.extend(rendered);
+                // A tool call streaming in: render the complete card template
+                // and fill it live instead of dumping raw JSON (design §4).
+                if let Some(body) = tool_body {
+                    let live = Self::live_tool_card_lines(&body, width);
+                    owners.resize(owners.len() + live.len(), None);
+                    lines.extend(live);
+                }
             }
         }
         // Queued messages stay visible while the agent runs (§6 MUST).
@@ -1730,15 +1752,7 @@ impl App {
         let width = width.max(16) as usize;
         let box_ = glyphs::tool_box();
         let top = self.card_top_border(card, width);
-        let bottom = Line::from(Span::styled(
-            format!(
-                "{}{}{}",
-                box_.bottom_left,
-                box_.horizontal.repeat(width.saturating_sub(2)),
-                box_.bottom_right
-            ),
-            theme::chat_border(),
-        ));
+        let bottom = Self::card_bottom_border(width);
 
         let mut lines = vec![
             top,
@@ -1802,20 +1816,71 @@ impl App {
     /// Top border of a card: `┌─ [TOOL: name] ─── <status> ┐`, filled with
     /// the horizontal border char up to exactly `width` columns.
     fn card_top_border(&self, card: &ToolCard, width: usize) -> Line<'static> {
-        let box_ = glyphs::tool_box();
         let title = format!("[TOOL: {}] ", card.tool);
         let status = self.card_status(card);
-        let fill = width.saturating_sub(title.chars().count() + status.chars().count() + 4);
+        Self::boxed_top_border(&title, &status, width)
+    }
+
+    /// Bottom border of a card, padded to exactly `width` columns.
+    fn card_bottom_border(width: usize) -> Line<'static> {
+        let box_ = glyphs::tool_box();
+        Line::from(Span::styled(
+            format!(
+                "{}{}{}",
+                box_.bottom_left,
+                box_.horizontal.repeat(width.saturating_sub(2)),
+                box_.bottom_right
+            ),
+            theme::chat_border(),
+        ))
+    }
+
+    /// Shared top-border builder: `┌─ <title> ─── <status> ┐`.
+    fn boxed_top_border(title: &str, status: &str, width: usize) -> Line<'static> {
+        let box_ = glyphs::tool_box();
+        let fill =
+            width.saturating_sub(title.chars().count() + status.chars().count() + 4);
         Line::from(vec![
             Span::styled(
                 format!("{}{} ", box_.top_left, box_.horizontal),
                 theme::chat_border(),
             ),
-            Span::styled(title, theme::pixy_label()),
+            Span::styled(title.to_string(), theme::pixy_label()),
             Span::styled(box_.horizontal.repeat(fill), theme::chat_border()),
-            Span::styled(status, theme::tool_text()),
+            Span::styled(status.to_string(), theme::tool_text()),
             Span::styled(box_.top_right.to_string(), theme::chat_border()),
         ])
+    }
+
+    /// Complete card template for a tool call that is still streaming: both
+    /// borders are in place from the first token, and the arg row fills with
+    /// whatever the partial JSON has revealed so far. Replaces the raw
+    /// ```tool block that used to stream into the transcript as plain text.
+    fn live_tool_card_lines(body: &str, width: u16) -> Vec<Line<'static>> {
+        let width = width.max(16) as usize;
+        let live = salvage_live_tool_call(body);
+        let box_ = glyphs::tool_box();
+        let top = Self::boxed_top_border(
+            &format!("[TOOL: {}] ", live.tool),
+            &format!("streaming {}", glyphs::running()),
+            width,
+        );
+        let args = Self::card_row(
+            &box_,
+            width,
+            vec![
+                Span::styled(
+                    format!("{} ", glyphs::user_marker()),
+                    theme::pixy_label(),
+                ),
+                Span::styled(
+                    truncate_chars(&live.args_preview, width.saturating_sub(6)),
+                    theme::body_text(),
+                ),
+            ],
+        );
+        let bottom = Self::card_bottom_border(width);
+        vec![top, args, bottom]
     }
 
     /// Status segment of the top border: an animated spinner while running,
@@ -2211,6 +2276,36 @@ fn cwd_label(workdir: &Path) -> String {
     parts[parts.len().saturating_sub(2)..].join("/")
 }
 
+/// Extract plain text from a message content value (string or multimodal parts).
+fn message_text(content: Option<&Value>) -> Option<String> {
+    let content = content?;
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    let parts = content.as_array()?;
+    let mut out = String::new();
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !out.is_empty() && !text.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(text);
+                }
+            }
+            Some("image_url") => {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str("[image]");
+            }
+            _ => {}
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
 /// Current git branch of a directory, if it is a repo with a checkout.
 fn detect_git_branch(workdir: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
@@ -2381,6 +2476,29 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 
+    /// Convenience constructor for tests: vision defaults, no server report.
+    impl App {
+        fn new(
+            model: String,
+            base_url: String,
+            thinking: crate::models::ThinkingMode,
+            workdir: PathBuf,
+            home: PathBuf,
+            server_context: Option<usize>,
+        ) -> Self {
+            Self::new_with_vision(
+                model,
+                base_url,
+                thinking,
+                crate::models::VisionMode::Auto,
+                workdir,
+                home,
+                server_context,
+                false,
+            )
+        }
+    }
+
     /// An app seeded with a small transcript so the chrome has something to draw.
     fn seeded_app() -> App {
         let mut app = App::new(
@@ -2428,6 +2546,47 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    /// A tool call that is still streaming renders as a complete card
+    /// template — borders + tool name + live arg fill — never raw JSON.
+    #[test]
+    fn streaming_tool_block_renders_live_card_not_raw_json() {
+        let mut app = seeded_app();
+        app.streaming = Some(StreamingBuf {
+            text: "let me write it ```tool {\"tool\": \"bash\", \"command\": \"ls".to_string(),
+            started: Instant::now(),
+        });
+        let (lines, _) = app.chat_lines(80);
+        let text: String = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let box_ = glyphs::tool_box();
+        assert!(
+            text.contains("[TOOL: bash]"),
+            "live card title missing: {text}"
+        );
+        assert!(text.contains("streaming"), "streaming status missing");
+        assert!(
+            text.contains(box_.top_left) && text.contains(box_.bottom_right),
+            "card borders missing"
+        );
+        assert!(
+            !text.contains("```tool"),
+            "raw tool fence leaked into the transcript"
+        );
+        assert!(
+            text.contains("let me write it"),
+            "prose before the tool block lost"
+        );
     }
 
     #[test]
@@ -2634,6 +2793,10 @@ mod tests {
             Some(settings_dialog::SettingsDialog::Model(_))
         ));
 
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::None
+        ));
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)),
             InputAction::None
@@ -2973,6 +3136,8 @@ mod tests {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             model: "test-model".to_string(),
             thinking: ThinkingMode::Off,
+            vision: crate::models::VisionMode::Auto,
+            model_supports_images: false,
             workdir: workdir.to_path_buf(),
             home: home.to_path_buf(),
             initial_message: None,

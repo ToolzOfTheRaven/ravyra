@@ -8,8 +8,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use base64::Engine as _;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 use crate::compaction::{
@@ -77,11 +79,20 @@ fn system_message(config: &Config) -> Value {
     json!({
         "role": "system",
         "content": format!(
-            "{}\n\nAvailable tools:\n{}",
+            "{}\n\nAvailable tools:\n{}{}",
             system_prompt(&config.settings),
-            tools::tool_schemas()
+            tools::tool_schemas(),
+            image_capability_note(config)
         ),
     })
+}
+
+/// Note about multimodal image input so the model knows how to use it.
+fn image_capability_note(config: &Config) -> String {
+    if !config.model_supports_images {
+        return String::new();
+    }
+    "\n\nImage input: enabled for this model. The user can attach local images by including image paths (e.g. @/path/to/image.png or a plain path). Attached images are sent to the model as vision inputs; analyze them directly when present.".to_string()
 }
 
 /// Create a session seeded with the system prompt + tool schemas.
@@ -253,7 +264,33 @@ impl Worker {
             let _ = self.events.send(UiEvent::Cancelled);
             return Ok(());
         }
-        self.session.push("user", text)?;
+        let (user_text, image_paths) = parse_user_attachments(text);
+        let image_paths = match resolve_image_paths(&self.tools.config, &image_paths) {
+            Ok(paths) => paths,
+            Err(error) => {
+                let _ = self.events.send(UiEvent::Error(error.to_string()));
+                return Ok(());
+            }
+        };
+        if !image_paths.is_empty() {
+            let names = image_paths
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = self.events.send(UiEvent::Note(format!(
+                "attached {} image(s): {names}",
+                image_paths.len()
+            )));
+        }
+        let message = match build_user_message(&user_text, &image_paths) {
+            Ok(message) => message,
+            Err(error) => {
+                let _ = self.events.send(UiEvent::Error(error.to_string()));
+                return Ok(());
+            }
+        };
+        self.session.push_message(message)?;
         self.streaming_conversation(commands).await
     }
 
@@ -521,6 +558,91 @@ fn pre_edit_content(config: &Config, call: &Value) -> Option<String> {
         config.workdir.join(raw_path)
     };
     std::fs::read_to_string(path).ok()
+}
+
+/// Parse image attachments from user text.
+/// Supports `@/path/to/img.png` tokens and bare existing image paths.
+fn parse_user_attachments(text: &str) -> (String, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut kept = Vec::new();
+    for token in text.split_whitespace() {
+        let raw = token.strip_prefix('@').unwrap_or(token);
+        let cleaned = raw.trim_matches(|c: char| "\"'()[]{}<>,".contains(c));
+        if looks_like_image_path(cleaned) {
+            paths.push(cleaned.to_string());
+        } else {
+            kept.push(token.to_string());
+        }
+    }
+    // Preserve original text except when it was only image refs.
+    let cleaned = if kept.is_empty() {
+        String::new()
+    } else {
+        text.to_string()
+    };
+    // Dedup while preserving order.
+    let mut uniq = Vec::new();
+    for p in paths {
+        if !uniq.iter().any(|x: &String| x == &p) {
+            uniq.push(p);
+        }
+    }
+    (cleaned, uniq)
+}
+
+fn looks_like_image_path(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn resolve_image_paths(config: &Config, paths: &[String]) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for raw in paths {
+        let p = Path::new(raw);
+        let full = if p.is_absolute() { p.to_path_buf() } else { config.workdir.join(p) };
+        let meta = std::fs::metadata(&full)
+            .with_context(|| format!("image not found: {}", full.display()))?;
+        if !meta.is_file() {
+            anyhow::bail!("image path is not a file: {}", full.display());
+        }
+        out.push(full);
+    }
+    Ok(out)
+}
+
+fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
+    if image_paths.is_empty() {
+        return Ok(json!({"role":"user","content": text}));
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    let prompt = if text.trim().is_empty() {
+        "Please analyze the attached image(s).".to_string()
+    } else {
+        text.to_string()
+    };
+    parts.push(json!({"type":"text","text": prompt}));
+    for path in image_paths {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading image {}", path.display()))?;
+        let mime = image_mime_type(path);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let url = format!("data:{mime};base64,{b64}");
+        parts.push(json!({"type":"image_url","image_url":{"url": url}}));
+    }
+    Ok(json!({"role":"user","content": parts}))
+}
+
+fn image_mime_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Compact one-screen summary of a tool result for the card body.

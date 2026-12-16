@@ -11,6 +11,38 @@ use serde::{Deserialize, Serialize};
 /// Name of the models config file inside the pixy home dir.
 pub const MODELS_FILE: &str = "models.yaml";
 
+/// Vision/image-input mode for multimodal models.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionMode {
+    /// Probe model metadata from /models; fall back to unknown (allow with warning).
+    #[default]
+    Auto,
+    /// Treat model as image-capable.
+    On,
+    /// Treat model as text-only.
+    Off,
+}
+
+impl VisionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            VisionMode::Auto => "auto",
+            VisionMode::On => "on",
+            VisionMode::Off => "off",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "auto" | "detect" => Some(Self::Auto),
+            "on" | "true" | "yes" | "1" => Some(Self::On),
+            "off" | "false" | "no" | "0" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// Thinking/reasoning effort for models that support it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +104,9 @@ pub struct ModelConfig {
     /// Thinking/reasoning mode.
     #[serde(default)]
     pub thinking: ThinkingMode,
+    /// Vision/image-input mode.
+    #[serde(default)]
+    pub vision: VisionMode,
 }
 
 impl ModelConfig {
@@ -80,10 +115,20 @@ impl ModelConfig {
         model: impl Into<String>,
         thinking: ThinkingMode,
     ) -> Self {
+        Self::new_with_vision(base_url, model, thinking, VisionMode::Auto)
+    }
+
+    pub fn new_with_vision(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        thinking: ThinkingMode,
+        vision: VisionMode,
+    ) -> Self {
         Self {
             base_url: normalize_base_url(&base_url.into()),
             model: model.into().trim().to_string(),
             thinking,
+            vision,
         }
     }
 
@@ -117,10 +162,11 @@ impl ModelConfig {
     /// A short display string for the status/transcript.
     pub fn summary(&self) -> String {
         format!(
-            "{} @ {} (thinking: {})",
+            "{} @ {} (thinking: {}, vision: {})",
             self.model,
             self.base_url,
-            self.thinking.label()
+            self.thinking.label(),
+            self.vision.label()
         )
     }
 }
@@ -159,16 +205,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pixy-models-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = ModelConfig::new(
+        let cfg = ModelConfig::new_with_vision(
             "http://localhost:8080/v1/",
             "qwen-local",
             ThinkingMode::High,
+            VisionMode::On,
         );
         cfg.save(&dir).unwrap();
         let loaded = ModelConfig::load(&dir).unwrap().unwrap();
         assert_eq!(loaded.base_url, "http://localhost:8080/v1");
         assert_eq!(loaded.model, "qwen-local");
         assert_eq!(loaded.thinking, ThinkingMode::High);
+        assert_eq!(loaded.vision, VisionMode::On);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

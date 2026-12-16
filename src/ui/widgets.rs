@@ -21,6 +21,8 @@ pub struct HeaderInfo<'a> {
     pub session_tokens: usize,
     /// Model context window in tokens.
     pub context_window: usize,
+    /// Vision mode label (auto/on/off).
+    pub vision: &'a str,
 }
 
 /// Draw the top header bar (design example): a 3-row rounded frame with the
@@ -42,11 +44,13 @@ pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
         format!(" {} PIXY v{} ", glyphs::heart(), env!("CARGO_PKG_VERSION")),
         theme::pixy_label(),
     ));
+    let vision = format!("img {}", info.vision);
     let right = Line::from(Span::styled(
         format!(
-            " {} · think {} · ctx {}% · {} / {}k {} ",
+            " {} · think {} · {} · ctx {}% · {} / {}k {} ",
             info.model,
             info.thinking,
+            vision,
             info.context_pct,
             info.session_tokens,
             info.context_window / 1000,

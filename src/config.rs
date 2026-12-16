@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-use crate::models::{self, ModelConfig, ThinkingMode};
+use crate::models::{self, ModelConfig, ThinkingMode, VisionMode};
 use crate::settings::Settings;
 
 /// Runtime configuration for the harness, resolved from CLI/env.
@@ -10,6 +10,9 @@ pub struct Config {
     pub base_url: String,
     pub model: String,
     pub thinking: ThinkingMode,
+    pub vision: VisionMode,
+    /// Resolved capability for the current model (after startup probe/mode).
+    pub model_supports_images: bool,
     pub workdir: PathBuf,
     pub home: PathBuf,
     pub initial_message: Option<String>,
@@ -29,6 +32,7 @@ impl Config {
         let mut base_url = cli.base_url.clone();
         let mut model = cli.model.clone();
         let mut thinking = ThinkingMode::Off;
+        let mut vision = VisionMode::Auto;
 
         if let Some(saved) = ModelConfig::load(&home).context("loading model config")? {
             if cli.base_url == default_base && std::env::var("PIXY_BASE_URL").is_err() {
@@ -38,12 +42,16 @@ impl Config {
                 model = saved.model;
             }
             thinking = saved.thinking;
+            vision = saved.vision;
         }
 
         Ok(Config {
             base_url: models::normalize_base_url(&base_url),
             model,
             thinking,
+            vision,
+            // Conservative default until startup probe runs (TUI probes /models).
+            model_supports_images: matches!(vision, VisionMode::On),
             workdir,
             home,
             initial_message: cli.message,
@@ -57,12 +65,19 @@ impl Config {
         self.base_url = models::normalize_base_url(&cfg.base_url);
         self.model = cfg.model.trim().to_string();
         self.thinking = cfg.thinking;
+        self.vision = cfg.vision;
+        self.model_supports_images = matches!(self.vision, models::VisionMode::On);
         Ok(())
     }
 
     /// Snapshot the current model configuration.
     pub fn model_config(&self) -> ModelConfig {
-        ModelConfig::new(self.base_url.clone(), self.model.clone(), self.thinking)
+        ModelConfig::new_with_vision(
+            self.base_url.clone(),
+            self.model.clone(),
+            self.thinking,
+            self.vision,
+        )
     }
 }
 

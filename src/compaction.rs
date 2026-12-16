@@ -69,8 +69,42 @@ pub fn count_tokens(messages: &[Value]) -> usize {
 
 /// Tokens of a single message: content estimate + fixed overhead.
 fn message_tokens(message: &Value) -> usize {
-    let content = message["content"].as_str().unwrap_or_default();
-    estimate_tokens(content) + MESSAGE_OVERHEAD_TOKENS
+    let content = message_content_text(message.get("content"));
+    estimate_tokens(&content) + MESSAGE_OVERHEAD_TOKENS
+}
+
+/// Extract text from a message content value (string or multimodal parts).
+fn message_content_text(content: Option<&Value>) -> String {
+    let Some(content) = content else {
+        return String::new();
+    };
+    if let Some(text) = content.as_str() {
+        return text.to_string();
+    }
+    let Some(parts) = content.as_array() else {
+        return content.to_string();
+    };
+    let mut out = String::new();
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(text);
+                }
+            }
+            Some("image_url") => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str("[image]");
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Derived compaction budgets for one context window (doc §5.4, §5.8).
@@ -526,11 +560,11 @@ fn last_summary_text(messages: &[Value]) -> String {
         .iter()
         .rev()
         .find(|m| {
-            m["content"]
-                .as_str()
+            m.get("content")
+                .and_then(Value::as_str)
                 .is_some_and(|c| c.starts_with(SUMMARY_PREFIX))
         })
-        .and_then(|m| m["content"].as_str().map(str::to_string))
+        .and_then(|m| m.get("content").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default()
 }
 
@@ -540,7 +574,7 @@ fn fallback_summary_text(history: &[Value], tail: &[Value]) -> String {
     let first_user = history
         .iter()
         .find(|m| m["role"] == json!("user"))
-        .and_then(|m| m["content"].as_str())
+        .and_then(|m| m.get("content").and_then(Value::as_str))
         .unwrap_or("(unknown)");
     let mut first_line = first_user.lines().next().unwrap_or("(unknown)").to_string();
     if first_line.chars().count() > 120 {

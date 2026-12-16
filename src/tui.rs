@@ -133,6 +133,15 @@ async fn event_loop(
     let server_context = client.fetch_context_window().await;
     let context_window = compaction::resolve_context_window(server_context);
 
+    // Resolve image/vision capability: explicit setting wins, else probe /models.
+    let model_supports_images = match config.vision {
+        crate::models::VisionMode::On => true,
+        crate::models::VisionMode::Off => false,
+        crate::models::VisionMode::Auto => client.fetch_model_supports_images().await.unwrap_or(false),
+    };
+    let mut config = config;
+    config.model_supports_images = model_supports_images;
+
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let worker = tokio::spawn(agent::worker(
@@ -144,13 +153,15 @@ async fn event_loop(
         ev_tx,
     ));
 
-    let mut app = App::new(
+    let mut app = App::new_with_vision(
         config.model.clone(),
         config.base_url.clone(),
         config.thinking,
+        config.vision,
         config.workdir.clone(),
         config.home.clone(),
         server_context,
+        config.model_supports_images,
     );
     let mut dirty = true;
     let mut last_frame = Instant::now();
