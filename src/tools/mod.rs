@@ -124,6 +124,7 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "bash" => bash::run_bash(ctx, call).await,
         "jobs" => jobs::run_jobs(ctx, call),
         "remember" => remember(ctx, call),
+        "internet" => internet::run_internet(ctx, call).await,
         // P3/P8: a typo'd or hallucinated tool name must carry the full valid
         // list plus the closest match, so recovery is one step, not a guess.
         other => anyhow::bail!(
