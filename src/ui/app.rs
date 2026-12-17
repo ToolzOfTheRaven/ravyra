@@ -50,6 +50,10 @@ pub enum UiEvent {
     Cancelled,
     /// Context was compacted mid-conversation (L2 summary or L1 prune).
     Compacted { tokens_freed: usize, note: String },
+    /// Authoritative context size, measured worker-side over the full
+    /// message list. The UI cannot derive this: tool results, the system
+    /// prompt and tool schemas never stream through it as deltas.
+    ContextUsage { tokens: usize },
     /// Active model configuration changed; the bool is the freshly resolved
     /// image-support flag (probe-aware, resolved worker-side).
     ModelChanged(ModelConfig, bool),
@@ -407,8 +411,11 @@ impl App {
             UiEvent::Delta(delta) => {
                 self.state = AgentState::Thinking;
                 let est = delta.chars().count() / 4;
+                // Per-turn output estimate for the spinner only. The context
+                // meter is driven by ContextUsage, not by this accumulator —
+                // adding deltas here left the meter blind to every tool
+                // result, system prompt and tool schema.
                 self.tokens += est;
-                self.session_tokens += est;
                 self.streaming
                     .get_or_insert_with(|| StreamingBuf {
                         text: String::new(),
@@ -472,6 +479,9 @@ impl App {
                         cancelled: false,
                     });
                 }
+            }
+            UiEvent::ContextUsage { tokens } => {
+                self.session_tokens = tokens;
             }
             UiEvent::TurnDone => {
                 self.flush_streaming(false);
@@ -3633,5 +3643,33 @@ mod tests {
         assert!(render_rows(&mut app)
             .join("\n")
             .contains("no saved sessions"));
+    }
+
+    /// The context meter must track the worker's measurement, not the stream.
+    ///
+    /// Regression guard for the overflow Mike hit: tool results, the system
+    /// prompt and the tool schemas never arrive as deltas, so accumulating
+    /// streamed text left the meter reading a small fraction of the real
+    /// prompt. The header said ~14k while the server saw 142k.
+    #[test]
+    fn context_meter_follows_worker_usage_not_streamed_deltas() {
+        let mut app = seeded_app();
+        app.session_tokens = 0;
+        app.tokens = 0;
+
+        // A long streamed reply is per-turn output, not prompt growth.
+        app.apply_event(UiEvent::Delta("x".repeat(4_000)));
+        assert_eq!(app.tokens, 1_000, "spinner estimate still advances");
+        assert_eq!(app.session_tokens, 0, "deltas must not drive the meter");
+
+        // The authoritative measurement does.
+        app.apply_event(UiEvent::ContextUsage { tokens: 16_384 });
+        assert_eq!(app.session_tokens, 16_384);
+        assert_eq!(app.context_percent(), 50);
+
+        // Later rounds overwrite rather than accumulate, so a compaction that
+        // shrinks the context is reflected instead of being masked.
+        app.apply_event(UiEvent::ContextUsage { tokens: 4_096 });
+        assert_eq!(app.context_percent(), 12);
     }
 }

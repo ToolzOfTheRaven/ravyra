@@ -126,27 +126,42 @@ fn render_window(content: &str, start: usize, limit: usize) -> String {
     out
 }
 
-/// Byte length of `line` as it would be rendered (capped lines carry a marker).
+/// Rendered length of `line`, counted in **characters** (capped lines carry a
+/// marker whose own length counts too).
+///
+/// Characters, not bytes: the cap and the marker are both stated in characters,
+/// so measuring bytes inflated the 50KB budget on non-ASCII files and stopped
+/// the window early (Review, Low: bytes-vs-chars drift).
 fn rendered_line_len(line: &str) -> usize {
-    if line.len() <= MAX_LINE_CHARS {
-        line.len()
-    } else {
-        cap_line(line).len()
+    let total = line.chars().count();
+    if total <= MAX_LINE_CHARS {
+        return total;
     }
+    // An already-capped line must not be capped again, or the marker would be
+    // counted twice and the length would drift from what is rendered.
+    if line.ends_with(CAP_MARKER) {
+        return total;
+    }
+    cap_line(line).chars().count()
 }
 
-/// Cap a single over-long line, marking how many characters were dropped.
-/// Cuts at a character boundary so multibyte UTF-8 never panics.
+/// Suffix `cap_line` appends; a line ending with it is already capped.
+const CAP_MARKER: &str = "chars truncated]";
+
+/// Cap a single over-long line at [`MAX_LINE_CHARS`] characters, marking how
+/// many were dropped.
+///
+/// The budget is a character count, so the cut walks characters rather than
+/// slicing at a byte offset — which is also what keeps multibyte UTF-8 from
+/// panicking.
 fn cap_line(line: &str) -> String {
-    if line.len() <= MAX_LINE_CHARS {
+    let total = line.chars().count();
+    if total <= MAX_LINE_CHARS {
         return line.to_string();
     }
-    let mut end = MAX_LINE_CHARS;
-    while !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    let dropped = line.len() - end;
-    format!("{} [... +{dropped} chars truncated]", &line[..end])
+    let kept: String = line.chars().take(MAX_LINE_CHARS).collect();
+    let dropped = total - MAX_LINE_CHARS;
+    format!("{kept} [... +{dropped} {CAP_MARKER}")
 }
 #[cfg(test)]
 mod tests {
@@ -217,6 +232,34 @@ mod tests {
         assert!(out.contains("Re-read with offset="));
         let kept = out.lines().filter(|l| l.starts_with(' ')).count();
         assert!(kept < 100 && kept > 0);
+    }
+
+    /// Review (Low): the cap and the marker are character budgets, so a
+    /// multibyte line must not be cut short by its byte length.
+    #[test]
+    fn line_cap_counts_characters_not_bytes() {
+        // 2500 two-byte characters = 5000 bytes, but only 2500 chars.
+        let long = "\u{e4}".repeat(2500);
+        let capped = cap_line(&long);
+        assert!(capped.ends_with("[... +500 chars truncated]"), "{capped}");
+        // The marker counts toward the rendered length, so the budget
+        // accounts for it instead of letting a capped line overflow the 50KB
+        // window — and measuring an already-capped line reports its own length
+        // rather than capping it a second time.
+        assert_eq!(rendered_line_len(&capped), capped.chars().count());
+        // A line under the character cap is untouched even when it is long in
+        // bytes.
+        let under = "\u{e4}".repeat(MAX_LINE_CHARS);
+        assert_eq!(cap_line(&under).chars().count(), MAX_LINE_CHARS);
+    }
+
+    /// Measuring an already-capped line reports its length unchanged, so a
+    /// window of capped lines is budgeted by what is actually rendered.
+    #[test]
+    fn rendered_length_of_a_capped_line_is_stable() {
+        let capped = cap_line(&"x".repeat(MAX_LINE_CHARS + 500));
+        assert_eq!(rendered_line_len(&capped), capped.chars().count());
+        assert!(capped.contains("chars truncated]"));
     }
 
     #[test]

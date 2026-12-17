@@ -166,6 +166,12 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 /// Resolve the output path: explicit `filename` arg wins, else derive from URL.
+///
+/// Downloads always land inside the workdir. The `filename` argument must be a
+/// plain name — separators and `..` are refused rather than silently
+/// sanitized, because a name like `../../.bashrc` looks harmless until it is
+/// written. The previous version checked the traversal guard *after*
+/// sanitizing and let absolute paths through, so the guard never fired.
 pub fn resolve_out_path(
     ctx: &ToolContext,
     url: &Url,
@@ -173,26 +179,22 @@ pub fn resolve_out_path(
     content_type: &str,
 ) -> Result<PathBuf> {
     let name = match filename {
-        Some(f) if !f.trim().is_empty() => sanitize_filename(f.trim()),
+        Some(f) if !f.trim().is_empty() => {
+            let raw = f.trim();
+            // `\u{5C}` is the backslash: Windows-style separators are refused too,
+            // not just the unix one.
+            if raw.contains('/') || raw.contains('\u{5C}') || raw.contains("..") {
+                bail!(
+                    "filename {raw:?} must be a plain name — no path separators or '..'. \
+                     Downloads are saved inside the working directory; pass just the file name."
+                );
+            }
+            sanitize_filename(raw)
+        }
         _ => filename_from_url(url, content_type),
     };
-    // Keep downloads inside the workdir unless the user gave an absolute path.
-    let p = PathBuf::from(&name);
-    let out = if p.is_absolute() {
-        p
-    } else {
-        ctx.config.workdir.join(p)
-    };
-    // Refuse to escape workdir via `..` in a relative name.
-    if filename.is_some() {
-        if let Some(f) = filename {
-            if !PathBuf::from(f).is_absolute()
-                && (f.contains("..") || f.contains('/') || f.contains('\\'))
-            {
-                bail!("filename must be a plain name (no path separators or '..'); it is saved inside the working directory");
-            }
-        }
-    }
+    let out = ctx.config.workdir.join(&name);
+    crate::tools::confine_to_workdir(&out, &ctx.config.workdir, "filename")?;
     Ok(out)
 }
 
@@ -233,5 +235,29 @@ mod tests {
     fn sanitize_filename_strips_weird_chars() {
         assert_eq!(sanitize_filename("a b/c:d?.png"), "a_b_c_d_.png");
         assert_eq!(sanitize_filename("../.."), "download");
+    }
+
+    /// Review 3.5: every download lands in the workdir, whatever the caller
+    /// asked for. Absolute paths no longer escape, and a traversal-looking
+    /// name is refused instead of sanitized into something misleading.
+    #[test]
+    fn downloads_are_confined_to_the_workdir() {
+        let (ctx, dir) = crate::tools::test_tool_context();
+        let url = Url::parse("https://example.com/files/cat.png").unwrap();
+
+        let derived = resolve_out_path(&ctx, &url, None, "image/png").unwrap();
+        assert_eq!(derived, dir.join("cat.png"));
+
+        let named = resolve_out_path(&ctx, &url, Some("kitten.png"), "image/png").unwrap();
+        assert_eq!(named, dir.join("kitten.png"));
+
+        let absolute = resolve_out_path(&ctx, &url, Some("/tmp/evil.png"), "image/png");
+        assert!(absolute.is_err(), "absolute filenames must be refused");
+        assert!(absolute.unwrap_err().to_string().contains("plain name"));
+
+        let escaping = resolve_out_path(&ctx, &url, Some("../../.bashrc"), "text/plain");
+        assert!(escaping.is_err(), "traversal must be refused");
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

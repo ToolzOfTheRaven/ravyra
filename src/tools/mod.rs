@@ -15,7 +15,7 @@ pub mod write;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
 
@@ -25,6 +25,41 @@ pub struct JobRecord {
     pub child: std::process::Child,
     pub out_path: PathBuf,
 }
+
+/// Kill a spawned shell *and its whole process group* (Review 2.1).
+///
+/// `Child::kill` only signals the direct `bash` child, so a `bash -c 'npm start'`
+/// kill leaves npm and its children running forever. Commands are spawned with
+/// `process_group(0)`, which makes the shell its own group leader — so the
+/// group id equals the child pid and `kill -TERM -<pgid>` reaches the tree.
+#[cfg(unix)]
+pub(crate) fn kill_process_group(child: &mut std::process::Child) {
+    let pgid = child.id() as i32;
+    // TERM first so children can clean up, then the group is gone either way.
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &format!("-{pgid}")])
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Non-unix fallback: signal the direct child only.
+#[cfg(not(unix))]
+pub(crate) fn kill_process_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Put a spawned shell in its own process group, so `kill_process_group` can
+/// reach the whole tree. No-op on non-unix platforms.
+#[cfg(unix)]
+pub(crate) fn own_process_group(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+pub(crate) fn own_process_group(_command: &mut std::process::Command) {}
 
 /// State shared across tool calls within one agent run: the config plus the
 /// in-session read-state that read-before-write/edit guards rely on
@@ -60,27 +95,51 @@ impl ToolContext {
         id
     }
 
-    /// Resolve a tool call's `file_path` argument against the working directory.
+    /// Resolve a tool call's `file_path` argument against the working
+    /// directory, confining the result to the workdir (Review 3.4).
     pub fn resolve_path(&self, call: &Value) -> Result<PathBuf> {
         let raw = call["file_path"]
             .as_str()
             .context("tool call missing 'file_path'")?;
+        self.resolve_file_path(raw)
+    }
+
+    /// Join `raw` onto the working directory and refuse anything that escapes
+    /// it. Absolute paths are allowed only when they live inside the workdir,
+    /// so a hallucinated `/etc/shadow` fails here instead of silently reading
+    /// (or, worse, overwriting) a system file. `bash` remains the deliberate
+    /// escape hatch; the file tools are not.
+    pub fn resolve_file_path(&self, raw: &str) -> Result<PathBuf> {
         // An empty path would silently resolve to the workdir itself, turning
         // into a bizarre "is a directory" error three layers down (P3).
         if raw.trim().is_empty() {
             anyhow::bail!("'file_path' is empty — pass the path of the file to operate on");
         }
-        let path = Path::new(raw);
-        Ok(if path.is_absolute() {
-            path.to_path_buf()
+        let joined = if Path::new(raw).is_absolute() {
+            PathBuf::from(raw)
         } else {
-            self.config.workdir.join(path)
-        })
+            self.config.workdir.join(raw)
+        };
+        confine_to_workdir(&joined, &self.config.workdir, "file_path")?;
+        Ok(joined)
     }
 
     /// Record a file as read this session (guard bookkeeping).
     pub fn mark_read(&mut self, path: &Path) {
         self.reads.insert(canonical_or_self(path));
+    }
+
+    /// Terminate every background job this session started (Review 2.1).
+    ///
+    /// Without this the children outlive the harness: `WorkerCommand::Shutdown`
+    /// just breaks the loop, and a `run_in_background` job — or a foreground
+    /// command that spawned a dev server — keeps running reparented to init.
+    pub fn shutdown_jobs(&mut self) {
+        for job in self.jobs.values_mut() {
+            kill_process_group(&mut job.child);
+            let _ = std::fs::remove_file(&job.out_path);
+        }
+        self.jobs.clear();
     }
 
     /// True when a `read` call succeeded on this path during this session.
@@ -93,6 +152,120 @@ impl ToolContext {
 /// the file does not exist yet (canonicalize fails on missing paths).
 fn canonical_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Resolve `.`/`..` components textually, without touching the filesystem.
+///
+/// Used when a path cannot be canonicalized (it does not exist yet). Leading
+/// `..` past the filesystem root is kept, so `/../../x` stays outside any
+/// workdir rather than silently becoming `/x`.
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop the last real component, unless there is none left
+                // (relative path) or we are already at the root.
+                match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    _ => out.push(component.as_os_str()),
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Refuse a path that resolves outside `workdir`.
+///
+/// Both sides are canonicalized when they exist (so symlinks cannot smuggle a
+/// path out of the workdir) and normalized component-wise otherwise, which is
+/// all a not-yet-created target has. A symlink *inside* the workdir pointing
+/// out is caught by the canonicalized comparison; a directory symlink that
+/// does not exist yet cannot be resolved, and creating through it is the
+/// caller's `bash` problem.
+pub(crate) fn confine_to_workdir(path: &Path, workdir: &Path, arg: &str) -> Result<()> {
+    let root = canonical_or_self(workdir);
+    // Canonicalize both sides; a path that does not exist yet cannot be
+    // canonicalized, so fall back to a lexical normalization. Comparing the
+    // raw string is not enough: `<workdir>/../etc/passwd` string-prefixes the
+    // workdir while resolving to `/etc/passwd`.
+    let candidate = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(_) => lexically_normalize(path),
+    };
+    let root = lexically_normalize(&root);
+    if candidate.starts_with(&root) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "'{arg}' resolves to {} which is outside the working directory {}. \
+         The file tools are confined to the workdir — pass a relative path or a path inside it. \
+         Use `bash` if you really need to work outside it.",
+        path.display(),
+        workdir.display()
+    );
+}
+
+/// Hard ceiling on the raw bytes the harness will read out of a bash output
+/// file (Review 2.2).
+///
+/// The line truncation protects the model's context, not the harness's RAM:
+/// `yes` or `find /` writes gigabytes to the temp file and the old
+/// `read_to_string` then materialized all of it as a `String` before any
+/// truncation ran. Above this ceiling the reader keeps head+tail and skips
+/// the middle instead of loading it.
+const MAX_RAW_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Read a bash output file under a byte ceiling (Review 2.2).
+///
+/// Returns `(text, capped, total_bytes)`. Small files are read whole; larger
+/// ones keep the first and last `MAX_RAW_OUTPUT_BYTES / 2` bytes with a marker
+/// in between, so memory stays bounded no matter how much the command wrote.
+/// Invalid UTF-8 is replaced rather than failing the whole call.
+pub(crate) fn read_bounded_output(path: &std::path::Path) -> (String, bool, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return (String::new(), false, 0),
+    };
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if total <= MAX_RAW_OUTPUT_BYTES {
+        let mut buf = Vec::new();
+        match file.read_to_end(&mut buf) {
+            Ok(_) => {}
+            Err(_) => return (String::new(), false, 0),
+        }
+        return (String::from_utf8_lossy(&buf).into_owned(), false, total);
+    }
+
+    let half = (MAX_RAW_OUTPUT_BYTES / 2) as usize;
+    let mut head = vec![0u8; half];
+    let mut tail = vec![0u8; half];
+    let read_ok = file.read_exact(&mut head).is_ok()
+        && file
+            .seek(SeekFrom::End(-(half as i64)))
+            .and_then(|_| file.read_exact(&mut tail))
+            .is_ok();
+    if !read_ok {
+        // File shrank under us (or a short read): fall back to what we have.
+        let mut buf = head;
+        buf.extend_from_slice(&tail);
+        return (String::from_utf8_lossy(&buf).into_owned(), true, total);
+    }
+    let skipped = total.saturating_sub(MAX_RAW_OUTPUT_BYTES);
+    let text = format!(
+        "{}\n[... output capped at {} MiB: {} bytes skipped from the middle ...]\n{}",
+        String::from_utf8_lossy(&head),
+        MAX_RAW_OUTPUT_BYTES / (1024 * 1024),
+        skipped,
+        String::from_utf8_lossy(&tail)
+    );
+    (text, true, total)
 }
 
 /// Render text lines with 1-based `cat -n` gutters, numbering the first line
@@ -227,9 +400,21 @@ pub fn tool_schemas() -> Value {
 /// Write bytes via a sibling temp file + atomic rename, so a failure mid-write
 /// never leaves the target half-written. The temp file is removed on error.
 /// Shared by `write` and `edit` so both mutation paths are crash-safe (P8).
+///
+/// When the target already exists, its permission bits are copied onto the
+/// temp file before the rename: `rename` replaces the inode, so a fresh 0644
+/// temp would silently strip the executable bit from scripts (Review 1.2).
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mode = std::fs::metadata(path).ok().map(|m| m.permissions());
     let tmp = sibling_tmp_path(path);
-    if let Err(err) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+    let write = std::fs::write(&tmp, bytes);
+    let result = write
+        .and_then(|()| match &mode {
+            Some(perms) => std::fs::set_permissions(&tmp, perms.clone()),
+            None => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(err) = result {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).context("writing via temp file");
     }
@@ -348,6 +533,43 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
 mod tests {
     use super::*;
 
+    /// Review 1.2: rewriting an existing executable must not strip its
+    /// executable bit — `rename` replaces the inode, so the temp file has to
+    /// carry the original mode.
+    #[test]
+    fn atomic_write_preserves_the_executable_bit() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("pixy-aw-mode-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("script.sh");
+            std::fs::write(&script, "#!/bin/sh\necho old\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            atomic_write(&script, b"#!/bin/sh\necho new\n").unwrap();
+
+            let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "executable bit was stripped");
+            assert_eq!(
+                std::fs::read_to_string(&script).unwrap(),
+                "#!/bin/sh\necho new\n"
+            );
+
+            // A genuinely new file still gets the default (non-executable) mode.
+            let fresh = dir.join("fresh.sh");
+            atomic_write(&fresh, b"new\n").unwrap();
+            assert_eq!(
+                std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o111,
+                0,
+                "new files must not be executable by default"
+            );
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     /// Collect non-target file names in `dir` (for temp-leftover checks).
     fn dir_entries(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir)
@@ -453,6 +675,45 @@ mod tests {
         assert_eq!(hidden, Some(500));
         let (_, hidden) = truncate_output_report("short\noutput");
         assert_eq!(hidden, None);
+    }
+
+    /// Review 3.4: relative escapes and absolute paths outside the workdir
+    /// are refused, while anything inside (including a nested subdir) passes.
+    #[test]
+    fn file_paths_are_confined_to_the_workdir() {
+        let (ctx, dir) = test_tool_context();
+        for raw in ["../etc/passwd", "../../etc/shadow", "/etc/shadow", "/tmp"] {
+            let err = ctx.resolve_file_path(raw).unwrap_err().to_string();
+            assert!(
+                err.contains("outside the working directory"),
+                "{raw}: {err}"
+            );
+            assert!(err.contains("bash"), "{raw} names the escape hatch");
+        }
+        assert!(ctx.resolve_file_path("src/main.rs").is_ok());
+        assert!(ctx.resolve_file_path("a/b/c.txt").is_ok());
+        assert!(ctx
+            .resolve_file_path(dir.join("x.txt").to_str().unwrap())
+            .is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A symlink out of the workdir is caught even when the target exists.
+    #[test]
+    #[cfg(unix)]
+    fn symlinks_cannot_escape_the_workdir() {
+        let (ctx, dir) = test_tool_context();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write("/tmp/pixy-outside-target.txt", "x").unwrap();
+        std::os::unix::fs::symlink("/tmp/pixy-outside-target.txt", dir.join("sub/link.txt"))
+            .unwrap();
+        let err = ctx
+            .resolve_file_path("sub/link.txt")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("outside the working directory"), "{err}");
+        std::fs::remove_file("/tmp/pixy-outside-target.txt").ok();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

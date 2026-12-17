@@ -11,11 +11,16 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Duration;
 
-use super::{truncate_output_report, JobRecord, ToolContext};
+use super::{
+    own_process_group, read_bounded_output, truncate_output_report, JobRecord, ToolContext,
+};
 
 /// Default command timeout and hard maximum, in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// Age after which an abandoned full-output temp file is deleted.
+const FULL_OUTPUT_TTL_SECS: u64 = 3600;
 
 /// Run a bash command in the foreground, or start it as a background job.
 pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
@@ -27,6 +32,8 @@ pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
             "'command' is empty — pass the shell command to run, e.g. {{\"tool\": \"bash\", \"command\": \"ls -la\"}}"
         );
     }
+    // Reap abandoned full-output temp files before starting another command.
+    prune_full_output_files();
     let timeout_ms = call["timeout"]
         .as_u64()
         .unwrap_or(DEFAULT_TIMEOUT_MS)
@@ -55,7 +62,11 @@ fn start_background(
     out_file: std::path::PathBuf,
 ) -> Result<Value> {
     let handle = std::fs::File::create(&out_file).context("creating background job output file")?;
-    let child = std::process::Command::new("bash")
+    let mut cmd = std::process::Command::new("bash");
+    // Own process group, so `jobs kill` and shutdown can reach the whole tree
+    // (Review 2.1) — not just the `bash` wrapper.
+    own_process_group(&mut cmd);
+    let child = cmd
         .arg("-c")
         .arg(script)
         .stdout(Stdio::from(handle.try_clone()?))
@@ -90,7 +101,10 @@ async fn run_foreground(
     timeout_ms: u64,
 ) -> Result<Value> {
     let out_handle = std::fs::File::create(&out_file).context("creating bash output file")?;
-    let mut child = tokio::process::Command::new("bash")
+    let mut cmd = tokio::process::Command::new("bash");
+    // Own process group: on timeout the whole tree dies, not just `bash`.
+    own_process_group_tokio(&mut cmd);
+    let mut child = cmd
         .arg("-c")
         .arg(script)
         // Both streams into one file: combined in order, never split (P2).
@@ -104,13 +118,18 @@ async fn run_foreground(
     let exit_code = match waited {
         Ok(Ok(status)) => status.code(),
         _ => {
+            // Signal the group as a std child (the pid is the group leader),
+            // then reap the tokio handle.
+            kill_process_group_std(child.id());
             let _ = child.kill().await;
             let _ = child.wait().await; // reap
             None
         }
     };
 
-    let raw_output = std::fs::read_to_string(&out_file).unwrap_or_default();
+    // Bounded read (Review 2.2): a `yes` or `find /` must not materialize
+    // gigabytes in the harness before truncation runs.
+    let (raw_output, capped, total_bytes) = read_bounded_output(&out_file);
     let _ = std::fs::remove_file(&out_file);
 
     // Adopt the shell's final working directory when we could read it.
@@ -128,6 +147,16 @@ async fn run_foreground(
         "exit_code": exit_code,
         "output": output,
     });
+    // Output ceiling hit: say so loudly, because the retained head+tail is
+    // not the whole story and the middle was never read into memory.
+    if capped {
+        result["output_capped"] = json!(true);
+        result["output"] = json!(format!(
+            "{output}\n[Output exceeded {} MiB ({} bytes written); only the head and tail were kept. Narrow the command or redirect to a file.]",
+            super::MAX_RAW_OUTPUT_BYTES / (1024 * 1024),
+            total_bytes
+        ));
+    }
     // Truncated output: persist the full text so the dropped middle stays
     // retrievable (P3 — the marker alone would strand the model).
     if let Some(hidden) = hidden {
@@ -173,6 +202,56 @@ fn job_script(ctx: &ToolContext, command: &str, pwd_file: Option<&std::path::Pat
             shell_quote(&path.to_string_lossy())
         ),
         None => format!("{preamble}\n{command}"),
+    }
+}
+
+/// Signal a spawned shell's whole process group (used for tokio children,
+/// whose `Child` is not `std::process::Child`).
+fn kill_process_group_std(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .status();
+    }
+}
+
+/// `process_group(0)` for a tokio child command (tokio's `Command` exposes it
+/// as an inherent method, unlike `std::process::Command`).
+#[cfg(unix)]
+fn own_process_group_tokio(command: &mut tokio::process::Command) {
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn own_process_group_tokio(_command: &mut tokio::process::Command) {}
+
+/// Delete `pixy-full-*.out` files left by earlier truncated commands.
+///
+/// `jobs prune` only removes *job* output files; the full-output files written
+/// for truncated foreground commands accumulated in `/tmp` forever (Review,
+/// Low). Called once per bash invocation, so the directory stays bounded
+/// without a background sweeper.
+fn prune_full_output_files() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let cutoff = std::time::Duration::from_secs(FULL_OUTPUT_TTL_SECS);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("pixy-full-") || !name.ends_with(".out") {
+            continue;
+        }
+        // Only touch files this user owns and that are old enough to be
+        // abandoned, so a concurrent invocation is never interrupted.
+        let age = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+        if age.is_some_and(|age| age > cutoff) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
