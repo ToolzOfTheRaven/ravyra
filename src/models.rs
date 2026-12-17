@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 /// Name of the models config file inside the pixy home dir.
 pub const MODELS_FILE: &str = "models.yaml";
@@ -206,16 +207,42 @@ pub fn normalize_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
+/// Hosts that count as "local". Matched exactly against the parsed URL host,
+/// never as a string prefix — see `is_local_base_url`.
+const LOCAL_HOSTS: [&str; 4] = ["127.0.0.1", "localhost", "::1", "0.0.0.0"];
+
 /// True for loopback endpoints: the harness supports local models only.
+///
+/// This parses the URL and compares the *host* against an exact allow-list.
+/// A `starts_with` check is not sufficient: `http://127.0.0.1.evil.com/v1`
+/// and the userinfo trick `http://127.0.0.1@evil.com/v1` both begin with an
+/// allowed prefix but connect to a remote host (Review 1.1). URLs carrying
+/// userinfo, a non-loopback host, or an unparseable form are rejected.
 pub fn is_local_base_url(url: &str) -> bool {
-    let u = url.trim().to_lowercase();
-    u.starts_with("http://127.0.0.1")
-        || u.starts_with("http://localhost")
-        || u.starts_with("http://[::1]")
-        || u.starts_with("https://127.0.0.1")
-        || u.starts_with("https://localhost")
-        || u.starts_with("https://[::1]")
-        || u.starts_with("http://0.0.0.0")
+    let parsed = match Url::parse(url.trim()) {
+        Ok(parsed) => parsed,
+        Err(_) => return false,
+    };
+    // Only HTTP(S) can reach an OpenAI-compatible server; anything else is a
+    // misconfiguration (or a smuggling attempt), even if the host is loopback.
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    // Userinfo (`user@host`) means the authority is whatever follows the `@`,
+    // so credentials in a base URL are never acceptable here.
+    if parsed.username() != "" || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host_str() {
+        // `host_str` keeps the brackets for IPv6 literals (`[::1]`), so strip
+        // them before comparing against the bare allow-list form.
+        Some(host) => {
+            let host = host.strip_prefix('[').unwrap_or(host);
+            let host = host.strip_suffix(']').unwrap_or(host);
+            LOCAL_HOSTS.contains(&host)
+        }
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -227,6 +254,48 @@ mod tests {
         let cfg = ModelConfig::new("https://example.com/v1", "m", ThinkingMode::Off);
         let err = cfg.validated_local().unwrap_err().to_string();
         assert!(err.contains("refusing non-local"));
+    }
+
+    #[test]
+    fn local_host_allow_list_is_exact_not_a_prefix() {
+        // Legitimate local endpoints.
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+            "http://0.0.0.0:8080/v1",
+            "https://127.0.0.1:8443/v1",
+            "https://localhost/v1",
+        ] {
+            assert!(is_local_base_url(url), "should be local: {url}");
+        }
+        // Hosts that merely *begin* with an allowed prefix are remote (Review 1.1).
+        for url in [
+            "http://127.0.0.1.evil.com/v1",
+            "http://localhost.evil.com/v1",
+            "http://[::1].evil.com/v1",
+            "http://127.0.0.1x:8080/v1",
+        ] {
+            assert!(!is_local_base_url(url), "must not be local: {url}");
+        }
+        // The userinfo trick: the authority is the host after the `@`.
+        for url in [
+            "http://127.0.0.1@evil.com/v1",
+            "http://localhost@evil.com/v1",
+            "http://user:pass@127.0.0.1:8080/v1",
+        ] {
+            assert!(!is_local_base_url(url), "userinfo must be rejected: {url}");
+        }
+        // Garbage and unsupported schemes are not local.
+        for url in ["", "not a url", "ftp://127.0.0.1/v1", "/v1"] {
+            assert!(!is_local_base_url(url), "must not be local: {url}");
+        }
+    }
+
+    #[test]
+    fn validated_local_rejects_the_userinfo_bypass() {
+        let cfg = ModelConfig::new("http://127.0.0.1@evil.com/v1", "m", ThinkingMode::Off);
+        assert!(cfg.validated_local().is_err());
     }
 
     #[test]

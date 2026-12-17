@@ -17,6 +17,10 @@ use super::{atomic_write, render_guttered, ToolContext};
 const CONTEXT_LINES: usize = 3;
 /// Max line numbers listed by the whitespace-insensitive miss hint.
 const MAX_HINT_LINES: usize = 5;
+/// Max fragments listed by the inside-a-longer-word error.
+const MAX_FRAGMENT_REPORT: usize = 3;
+/// Line separator, as a char so `matches` needs no escaped literal.
+const LINE_FEED: char = '\u{a}';
 
 /// One replacement request inside a (possibly batched) edit call.
 struct EditOp {
@@ -83,6 +87,20 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
                 path.display()
             );
         }
+        // A short anchor that is a fragment of a longer identifier corrupts
+        // unrelated text: replacing `cat` in `concat` yields `conCATt`, while
+        // the receipt still says "ok". The uniqueness count cannot catch this
+        // — there is exactly one match — so check the neighbours and fail
+        // closed with the whole tokens involved (Review 3.3).
+        let fragments = substrings_of_longer_tokens(&content, op.old.as_str());
+        if !fragments.is_empty() {
+            anyhow::bail!(
+                "{label} appears inside longer words: {}. Replacing it would corrupt {} into {} — `edit` matches raw substrings, not words. Extend old_string to cover the whole token, or anchor on text that starts and ends at a word boundary.",
+                format_fragment_list(&fragments),
+                op.old,
+                fragments[0].whole
+            );
+        }
         content = if op.replace_all {
             content.replace(op.old.as_str(), op.new.as_str())
         } else {
@@ -99,6 +117,80 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "edits_applied": applied,
         "region": verify_region(&content, ops.first().expect("parse_ops guarantees >= 1")),
     }))
+}
+
+/// One occurrence of `needle` taken out of a longer word.
+#[derive(Debug, PartialEq)]
+struct Fragment {
+    /// The whole token the fragment sits inside.
+    whole: String,
+    /// 1-based line number where the fragment starts.
+    line: usize,
+}
+
+/// True for characters that can appear inside an identifier-like token.
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Every occurrence of `needle` in `content` that is glued to a token
+/// character on at least one side, i.e. a fragment of a longer word.
+///
+/// Those are precisely the replacements that silently corrupt an identifier.
+/// Anchors spanning a newline, or starting/ending with whitespace or
+/// punctuation, are boundary-delimited by construction and never reported.
+fn substrings_of_longer_tokens(content: &str, needle: &str) -> Vec<Fragment> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut from = 0;
+    // `find` on a `&str` only ever returns character boundaries, so the
+    // offsets below are always safe to slice on.
+    while let Some(offset) = content[from..].find(needle) {
+        let start = from + offset;
+        let end = start + needle.len();
+        let glued = is_token_char(content[..start].chars().next_back().unwrap_or('\0'))
+            || is_token_char(content[end..].chars().next().unwrap_or('\0'));
+        if glued {
+            let whole_start = content[..start]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !is_token_char(*c))
+                .map(|(i, _)| i + 1)
+                .unwrap_or(0);
+            let whole_end = content[end..]
+                .char_indices()
+                .find(|(_, c)| !is_token_char(*c))
+                .map(|(i, _)| end + i)
+                .unwrap_or(content.len());
+            found.push(Fragment {
+                whole: content[whole_start..whole_end].to_string(),
+                // Count newlines rather than `lines().count()`: the prefix
+                // ends mid-line here, and `lines()` counts that partial line
+                // as a full one, reporting the next line number.
+                line: content[..start].matches(LINE_FEED).count() + 1,
+            });
+        }
+        from = end;
+        if found.len() >= MAX_FRAGMENT_REPORT {
+            break;
+        }
+    }
+    found
+}
+
+/// Render "`concat` (line 3), `CATegory` (line 9)" for the error message.
+fn format_fragment_list(fragments: &[Fragment]) -> String {
+    let shown: Vec<String> = fragments
+        .iter()
+        .map(|f| format!("`{}` (line {})", f.whole, f.line))
+        .collect();
+    let mut out = shown.join(", ");
+    if fragments.len() >= MAX_FRAGMENT_REPORT {
+        out.push_str(" …");
+    }
+    out
 }
 
 /// Parse the single pair or the `edits` array form into [`EditOp`]s.
@@ -349,6 +441,76 @@ mod tests {
         );
         assert!(err.contains("line(s) 1"));
         assert!(err.contains("copy verbatim"));
+    }
+
+    /// Review 3.3: a needle glued to a token character on either side is a
+    /// fragment of a longer word, and replacing it would corrupt that word.
+    #[test]
+    fn fragments_of_longer_words_are_detected() {
+        let content = "cats: 1, dogs: 2\nlet concat = 4\n";
+        let found = substrings_of_longer_tokens(content, "cat");
+        assert_eq!(found.len(), 2, "one per line");
+        assert_eq!(found[0].whole, "cats");
+        assert_eq!(found[0].line, 1);
+        assert_eq!(found[1].whole, "concat");
+        assert_eq!(found[1].line, 2);
+        // Matching is case-sensitive, exactly like the replacement itself.
+        assert!(substrings_of_longer_tokens("CATegory", "cat").is_empty());
+    }
+
+    /// Standalone words and punctuation-delimited anchors are fine.
+    #[test]
+    fn boundary_delimited_anchors_are_not_fragments() {
+        let content = "a cat sits. (cat) \"cat\"\ncat\n";
+        for needle in ["cat", "(cat)", "\ncat"] {
+            assert!(
+                substrings_of_longer_tokens(content, needle).is_empty(),
+                "{needle:?} must be allowed"
+            );
+        }
+    }
+
+    /// The guard fails the call closed and names the tokens it protected.
+    #[test]
+    fn edit_inside_a_longer_word_fails_with_the_token_names() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "ids.rs", "let concat = 1;\nlet dogs = 2;\n");
+        let err = edit_file(
+            &mut ctx,
+            &json!({"file_path": "ids.rs", "old_string": "cat", "new_string": "CAT"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("inside longer words"),
+            "names the problem: {err}"
+        );
+        assert!(err.contains("concat"), "names the token: {err}");
+        assert!(
+            err.contains("raw substrings, not words"),
+            "explains why: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "let concat = 1;\nlet dogs = 2;\n",
+            "content untouched"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A whole-word anchor still replaces normally — the guard is not a
+    /// blanket ban on short strings.
+    #[test]
+    fn whole_word_anchor_still_edits() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "w.txt", "a cat sits\n");
+        edit_file(
+            &mut ctx,
+            &json!({"file_path": "w.txt", "old_string": "cat", "new_string": "dog"}),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a dog sits\n");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

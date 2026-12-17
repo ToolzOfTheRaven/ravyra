@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-use super::{truncate_output, ToolContext};
+use super::{kill_process_group, truncate_output, ToolContext};
 
 /// Lines of job output shown per poll/list entry.
 const OUTPUT_TAIL_LINES: usize = 100;
@@ -57,14 +57,13 @@ fn poll_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     }))
 }
 
-/// Kill a running job (SIGKILL via std::process::Child::kill) and reap it.
+/// Kill a running job: its whole process group, then reap it (Review 2.1).
 fn kill_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let id = require_job_id(ctx, call)?;
     let job = get_job_mut(ctx, &id)?;
     let (running, _) = job_status(job);
     if running {
-        let _ = job.child.kill();
-        let _ = job.child.wait();
+        kill_process_group(&mut job.child);
     }
     let (running_after, exit_code) = job_status(job);
     Ok(json!({

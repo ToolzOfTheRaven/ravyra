@@ -11,10 +11,27 @@ use anyhow::Context;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Rough tokens-per-character divisor. No tokenizer dependency: the harness
+/// Rough characters-per-token divisor. No tokenizer dependency: the harness
 /// only needs a stable, monotone estimate to drive the trigger, and chars/4
 /// is the standard cheap approximation for English-heavy text.
+///
+/// Counted in **characters**, not bytes (Review 3.2): UTF-8 is 1.5–3x more
+/// bytes than characters, so a byte-based divisor inflated the estimate and
+/// fired compaction early on non-English sessions.
 const CHARS_PER_TOKEN: usize = 4;
+
+/// Tokens charged for one substantial image attachment (Review 3.1).
+///
+/// A base64 image is up to 8 MB, but vision models tile the pixels rather than
+/// tokenizing the payload — a few hundred to a few thousand tokens. The old
+/// estimate rendered `[image]` (~2 tokens), so any session with attachments
+/// was massively under-counted and the request overflowed the real window.
+/// Deliberately an over-estimate: overflowing is the expensive failure.
+const IMAGE_TOKENS: usize = 1_536;
+
+/// Data-URL payloads at or below this many characters are charged as text
+/// instead (a tiny placeholder image really is cheap).
+const IMAGE_BASE64_TEXT_CHARS: usize = 4_096;
 
 /// Per-message serialization overhead (role, separators) charged on top of
 /// content tokens when counting an assembled context.
@@ -58,7 +75,47 @@ pub fn resolve_context_window(server_reported: Option<usize>) -> usize {
 
 /// Estimate tokens in a text span (chars/4, rounded up).
 pub fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(CHARS_PER_TOKEN)
+    text.chars().count().div_ceil(CHARS_PER_TOKEN)
+}
+
+/// Estimated tokens of a message content value: text estimate plus a fixed
+/// charge per image attachment (Review 3.1).
+fn message_content_tokens(content: Option<&Value>) -> usize {
+    let Some(content) = content else {
+        return 0;
+    };
+    if let Some(text) = content.as_str() {
+        return estimate_tokens(text);
+    }
+    let Some(parts) = content.as_array() else {
+        return estimate_tokens(&content.to_string());
+    };
+    let mut text_tokens = 0;
+    let mut images: usize = 0;
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    text_tokens += estimate_tokens(text);
+                }
+            }
+            Some("image_url") => {
+                let payload_len = part
+                    .get("image_url")
+                    .and_then(|url| url.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::len)
+                    .unwrap_or(0);
+                if payload_len <= IMAGE_BASE64_TEXT_CHARS {
+                    text_tokens += estimate_tokens("[image]");
+                } else {
+                    images += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    text_tokens.saturating_add(images.saturating_mul(IMAGE_TOKENS))
 }
 
 /// Estimate tokens of an assembled OpenAI-style message list: content
@@ -69,42 +126,7 @@ pub fn count_tokens(messages: &[Value]) -> usize {
 
 /// Tokens of a single message: content estimate + fixed overhead.
 fn message_tokens(message: &Value) -> usize {
-    let content = message_content_text(message.get("content"));
-    estimate_tokens(&content) + MESSAGE_OVERHEAD_TOKENS
-}
-
-/// Extract text from a message content value (string or multimodal parts).
-fn message_content_text(content: Option<&Value>) -> String {
-    let Some(content) = content else {
-        return String::new();
-    };
-    if let Some(text) = content.as_str() {
-        return text.to_string();
-    }
-    let Some(parts) = content.as_array() else {
-        return content.to_string();
-    };
-    let mut out = String::new();
-    for part in parts {
-        match part.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str(text);
-                }
-            }
-            Some("image_url") => {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str("[image]");
-            }
-            _ => {}
-        }
-    }
-    out
+    message_content_tokens(message.get("content")) + MESSAGE_OVERHEAD_TOKENS
 }
 
 /// Derived compaction budgets for one context window (doc §5.4, §5.8).
@@ -450,8 +472,7 @@ where
     }
 
     // 1. Archive first: the full pre-compaction state, before any mutation.
-    let archive_path = archive_path(transcript)?;
-    write_archive(&archive_path, messages)?;
+    let archive_path = archive_messages(transcript, messages)?;
 
     // 2. L1: tombstone stale tool results in place (deterministic, no LLM).
     let tombstoned = tombstone_stale_tool_results(messages, KEEP_RECENT_RESULTS);
@@ -576,9 +597,12 @@ fn fallback_summary_text(history: &[Value], tail: &[Value]) -> String {
         .find(|m| m["role"] == json!("user"))
         .and_then(|m| m.get("content").and_then(Value::as_str))
         .unwrap_or("(unknown)");
-    let mut first_line = first_user.lines().next().unwrap_or("(unknown)").to_string();
-    if first_line.chars().count() > 120 {
-        first_line.truncate(117);
+    // Cut on a character count, never a byte offset: `String::truncate` panics
+    // when the offset lands mid-character, which a long German or CJK first
+    // line would do (Review 2.3).
+    let full_first_line = first_user.lines().next().unwrap_or("(unknown)");
+    let mut first_line: String = full_first_line.chars().take(117).collect();
+    if full_first_line.chars().count() > 120 {
         first_line.push_str("...");
     }
     format!(
@@ -594,24 +618,56 @@ fn fallback_summary_text(history: &[Value], tail: &[Value]) -> String {
     )
 }
 
-fn archive_path(transcript_path: &Path) -> anyhow::Result<PathBuf> {
+/// Claim a unique archive path next to `transcript_path` and write the
+/// pre-compaction messages into it.
+///
+/// The name is `compaction-<unix-secs>.jsonl`, resolved with `create_new`
+/// plus a numeric suffix: two compactions inside the same second (the retry
+/// path calls the summarizer twice; a fallback loop can re-trigger) would
+/// otherwise truncate the first archive with `File::create` and destroy the
+/// pre-compaction state R5 exists to preserve (Review 2.4). Same approach as
+/// `session.rs`.
+fn archive_messages(transcript_path: &Path, messages: &[Value]) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let dir = transcript_path.parent().unwrap_or(Path::new("."));
-    Ok(dir.join(format!("compaction-{stamp}.jsonl")))
-}
-
-fn write_archive(path: &Path, messages: &[Value]) -> anyhow::Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::File::create(path)
-        .with_context(|| format!("creating compaction archive {}", path.display()))?;
-    for message in messages {
-        serde_json::to_writer(&mut file, message).context("serializing archive message")?;
-        file.write_all(b"\n").context("writing archive newline")?;
+    let mut suffix = 0;
+    loop {
+        let name = if suffix == 0 {
+            format!("compaction-{stamp}.jsonl")
+        } else {
+            format!("compaction-{stamp}-{suffix}.jsonl")
+        };
+        let candidate = dir.join(name);
+        // Claim the name by opening exclusively, so nothing else can take it.
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("creating compaction archive {}", candidate.display())
+                })
+            }
+        };
+        for message in messages {
+            serde_json::to_writer(&mut file, message).with_context(|| {
+                format!("serializing archive message in {}", candidate.display())
+            })?;
+            file.write_all(b"\n")
+                .with_context(|| format!("writing archive newline in {}", candidate.display()))?;
+        }
+        return Ok(candidate);
     }
-    Ok(())
 }
 
 /// Journal one compaction event (doc R6) to `<home>/compactions.jsonl`.
@@ -676,6 +732,96 @@ mod tests {
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
         assert_eq!(estimate_tokens(&"x".repeat(1_000)), 250);
+    }
+
+    /// Review 3.2: the estimate is per character, so multibyte text is not
+    /// inflated by its UTF-8 encoding.
+    #[test]
+    fn estimate_tokens_counts_characters_not_bytes() {
+        assert_eq!(estimate_tokens("ä"), 1); // 1 char, 2 bytes
+        let german = "äöü".repeat(400); // 1200 chars, 2400 bytes
+        assert_eq!(estimate_tokens(&german), 300);
+        assert_ne!(estimate_tokens(&german), 2400 / CHARS_PER_TOKEN);
+    }
+
+    /// Review 3.1: a real attachment is charged the vision constant, not the
+    /// length of the `[image]` placeholder.
+    #[test]
+    fn image_attachments_are_charged_the_vision_constant() {
+        let big_image = format!("data:image/png;base64,{}", "A".repeat(50_000));
+        let with_image = json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": big_image}},
+            ]
+        });
+        let text_only = json!({"role": "user", "content": "what is this?"});
+
+        let counted = message_content_tokens(with_image.get("content"));
+        let plain = message_content_tokens(text_only.get("content"));
+        assert_eq!(counted, plain + IMAGE_TOKENS);
+        assert!(counted > 1_000, "an image must not cost ~2 tokens");
+    }
+
+    /// Two images in one message are charged twice.
+    #[test]
+    fn each_image_attachment_is_charged_separately() {
+        let url = format!("data:image/png;base64,{}", "B".repeat(50_000));
+        let content = json!([
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "image_url", "image_url": {"url": url}},
+        ]);
+        assert_eq!(message_content_tokens(Some(&content)), 2 * IMAGE_TOKENS);
+    }
+
+    /// A tiny placeholder data URL stays cheap — not every `image_url` is a
+    /// full-resolution screenshot.
+    #[test]
+    fn tiny_image_placeholders_are_not_charged_the_vision_constant() {
+        let content = json!([
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]);
+        assert_eq!(
+            message_content_tokens(Some(&content)),
+            estimate_tokens("[image]")
+        );
+    }
+
+    /// Review 2.3: the fallback summary must not panic on a long multibyte
+    /// first line — byte offset 117 lands mid-character in both cases here.
+    #[test]
+    fn fallback_summary_survives_long_multibyte_first_lines() {
+        for line in [
+            "ä".repeat(200),
+            "漢".repeat(200),
+            "a".repeat(200),
+            "x".repeat(117),
+            "x".repeat(118),
+            "kurz".to_string(),
+        ] {
+            let history = vec![json!({"role": "user", "content": line})];
+            let summary = fallback_summary_text(&history, &[]);
+            assert!(check_summary_contract(&summary).is_ok(), "line of {line:?}");
+        }
+    }
+
+    /// Review 2.4: two archives claimed in the same second get distinct names
+    /// and each keeps its own content.
+    #[test]
+    fn archive_names_do_not_collide_within_one_second() {
+        let dir = scratch_dir("archive-collision");
+        let transcript = dir.join("session-x.jsonl");
+        let first = vec![json!({"role": "user", "content": "first"})];
+        let second = vec![json!({"role": "user", "content": "second"})];
+
+        let path_a = archive_messages(&transcript, &first).unwrap();
+        let path_b = archive_messages(&transcript, &second).unwrap();
+
+        assert_ne!(path_a, path_b, "same-second archives must not share a name");
+        assert_eq!(read_jsonl(&path_a)[0]["content"], json!("first"));
+        assert_eq!(read_jsonl(&path_b)[0]["content"], json!("second"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

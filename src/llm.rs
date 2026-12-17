@@ -23,10 +23,14 @@ pub struct AssistantTurn {
 
 impl LlmClient {
     pub fn new(config: Config) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            config,
-        }
+        // Review (Low): bound the connect phase so an unreachable server
+        // fails fast instead of hanging the turn. Streaming stays unbounded
+        // on purpose — a quiet model must not be killed mid-generation.
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http, config }
     }
 
     /// Update the active model configuration.
