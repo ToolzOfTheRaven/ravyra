@@ -181,10 +181,30 @@ impl CompactionPolicy {
         used_tokens >= self.trigger_hi
     }
 
-    /// Structural-overload diagnostic: usage still at/above T_lo after a
-    /// compaction means the static prefix alone eats the window.
-    pub fn is_overloaded(&self, used_after_compaction: usize) -> bool {
-        used_after_compaction >= self.release_lo
+    /// Structural-overload diagnostic: usage still at/above **T_hi** after a
+    /// compaction means the trigger would simply fire again, so no summary can
+    /// fix it. Returns the journal/TUI note, or `None` when the compaction
+    /// actually helped.
+    ///
+    /// Review Bug 2: this used to compare against T_lo while claiming the
+    /// session was "over T_hi". T_lo is half the budget, so a perfectly normal
+    /// compaction (system prompt + tail + summary) landed above it and the
+    /// warning fired on nearly every run. The check now uses the line the
+    /// message names, and `fixed_tokens` (system prompt + injected summary —
+    /// the costs no compaction can remove) is reported so the note says what is
+    /// eating the window instead of just crying wolf.
+    pub fn overload_note(
+        &self,
+        used_after_compaction: usize,
+        fixed_tokens: usize,
+    ) -> Option<String> {
+        (used_after_compaction >= self.trigger_hi).then(|| {
+            format!(
+                "still over T_hi after compaction (structural overload): {} of {} usable tokens, \
+                 {} of that is fixed cost (system prompt + summary)",
+                used_after_compaction, self.usable_budget, fixed_tokens
+            )
+        })
     }
 }
 
@@ -194,6 +214,13 @@ impl CompactionPolicy {
 
 /// Marker prefix every tool-result message carries (see `agent.rs`).
 pub const TOOL_RESULT_PREFIX: &str = "TOOL_RESULT: ";
+
+/// Marker prefix of a Layer-1 tombstone. It is appended *after*
+/// `TOOL_RESULT: ` so a masked message still parses as a tool result —
+/// otherwise `truncate_to_tail` stops recognising tombstoned results as
+/// orphans and the "tail never starts with one" invariant silently breaks
+/// (Review Bug 4).
+pub const TOMBSTONE_PREFIX: &str = "[pruned ";
 
 /// Tool results below this estimated size are not worth tombstoning — the
 /// mask would cost more attention than the raw output saves.
@@ -213,6 +240,17 @@ pub fn is_tool_result(message: &Value) -> bool {
             .as_str()
             .unwrap_or_default()
             .starts_with(TOOL_RESULT_PREFIX)
+}
+
+/// True for a Layer-1 tombstone (a tool result that has been masked). The
+/// mask text follows the `TOOL_RESULT: ` marker, so both are checked.
+fn is_tombstone(message: &Value) -> bool {
+    message["content"].as_str().is_some_and(|content| {
+        content
+            .strip_prefix(TOOL_RESULT_PREFIX)
+            .unwrap_or(content)
+            .starts_with(TOMBSTONE_PREFIX)
+    })
 }
 
 /// Replace stale tool results with honest tombstones (doc §3.2, §5.3).
@@ -243,9 +281,14 @@ pub fn tombstone_stale_tool_results(messages: &mut [Value], keep_recent: usize) 
 
 /// Build one tombstone: an honest mask naming the pruned size, a preview of
 /// the original, and where the full text still lives.
+///
+/// The `TOOL_RESULT: ` marker is kept in front of the mask text so the
+/// message stays recognisable as a tool result (Review Bug 4).
 fn tombstone_text(content: &str, tokens: usize) -> String {
     let preview = tool_result_preview(content);
-    format!("[pruned {tokens} tokens: {preview} — full text preserved in the session transcript]")
+    format!(
+        "{TOOL_RESULT_PREFIX}[pruned {tokens} tokens: {preview} — full text preserved in the session transcript]"
+    )
 }
 
 /// First line of the most informative field of a tool result, for previews.
@@ -537,17 +580,31 @@ where
     if let Some(text) = &summary_text {
         new_messages.push(json!({ "role": "user", "content": format!("{SUMMARY_PREFIX}{text}") }));
     }
-    new_messages.extend(tail);
+    // Review Bug 6: the tail may still contain the *previous* summary message.
+    // Keeping it would put two overlapping `[CONTEXT SUMMARY]` blocks in the
+    // session, so drop any summary message from the tail — the new one
+    // supersedes it and the sticky sections were carried forward verbatim.
+    new_messages.extend(
+        tail.into_iter()
+            .filter(|message| !is_summary_message(message)),
+    );
+    let fixed_tokens = new_messages
+        .iter()
+        .filter(|message| message["role"] == json!("system") || is_summary_message(message))
+        .map(message_tokens)
+        .sum::<usize>();
     *messages = new_messages;
     let tokens_freed = freed_before.saturating_sub(count_tokens(messages));
     // Structural overload (doc §5.8): if usage is still above T_hi after
-    // compaction, no summary can fix it — carry the warning in the note so
-    // the journal and the TUI line both surface it.
-    let note = if policy.is_overloaded(count_tokens(messages)) {
-        format!("{note} — still over T_hi after compaction (structural overload)")
-    } else {
-        note
-    };
+    // compaction the trigger fires again and no summary can fix it — carry
+    // the warning in the note so the journal and the TUI line both surface it.
+    // Measured against T_hi (the line that is actually tested) and reported
+    // with the fixed-cost breakdown, so the diagnostic says what is eating the
+    // window instead of crying wolf (Review Bug 2).
+    let note = policy
+        .overload_note(count_tokens(messages), fixed_tokens)
+        .map(|diagnostic| format!("{note} — {diagnostic}"))
+        .unwrap_or(note);
 
     journal_event(transcript, &archive_path, tokens_freed, llm_summary, &note)?;
     Ok(CompactionOutcome { tokens_freed, note })
@@ -556,6 +613,13 @@ where
 /// Prefix marking the injected summary message (parsed by later compactions
 /// to find sticky sections; never shown raw to the user in the TUI).
 pub const SUMMARY_PREFIX: &str = "[CONTEXT SUMMARY] ";
+
+/// True for an injected summary message.
+fn is_summary_message(message: &Value) -> bool {
+    message["content"]
+        .as_str()
+        .is_some_and(|content| content.starts_with(SUMMARY_PREFIX))
+}
 
 /// Try one summarizer call + mechanical contract check (doc §5.6).
 async fn attempt_summary<F, Fut>(
@@ -592,10 +656,22 @@ fn last_summary_text(messages: &[Value]) -> String {
 /// Deterministic fallback summary (R8): the summarizer is down, but the task
 /// must continue. State the situation honestly instead of faking an LLM text.
 fn fallback_summary_text(history: &[Value], tail: &[Value]) -> String {
+    // Review Bug 3: tool results are also `role: "user"` in this harness, so
+    // the first user message may be a tool result or a tombstone. Using it as
+    // the objective would make the fallback summary's most important section
+    // garbage exactly when the summarizer is down. Skip those and take the
+    // next real user turn.
     let first_user = history
         .iter()
-        .find(|m| m["role"] == json!("user"))
-        .and_then(|m| m.get("content").and_then(Value::as_str))
+        .filter(|m| m["role"] == json!("user"))
+        .filter(|m| {
+            !is_tool_result(m)
+                && !is_tombstone(m)
+                && !m["content"]
+                    .as_str()
+                    .is_some_and(|content| content.starts_with(SUMMARY_PREFIX))
+        })
+        .find_map(|m| m.get("content").and_then(Value::as_str))
         .unwrap_or("(unknown)");
     // Cut on a character count, never a byte offset: `String::truncate` panics
     // when the offset lands mid-character, which a long German or CJK first
@@ -873,11 +949,45 @@ mod tests {
         assert!(policy.should_compact(policy.trigger_hi + 50_000));
     }
 
+    /// Review Bug 2: the overload verdict is measured against T_hi — the line
+    /// the message actually names — not T_lo. A normal compaction lands between
+    /// the two, and must not be reported as structural overload.
     #[test]
-    fn overload_detects_usage_above_release_line() {
-        let policy = CompactionPolicy::for_window(131_072).unwrap();
-        assert!(!policy.is_overloaded(policy.release_lo - 1));
-        assert!(policy.is_overloaded(policy.release_lo));
+    fn overload_is_measured_against_the_trigger_line_not_the_release_line() {
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        // Between T_lo and T_hi: usage grew, but the trigger is not re-armed.
+        assert!(policy.release_lo < policy.trigger_hi);
+        assert!(policy.overload_note(policy.trigger_hi - 1, 0).is_none());
+        // At or above T_hi: the trigger would fire again, so warn.
+        let note = policy
+            .overload_note(policy.trigger_hi, 9_000)
+            .expect("overloaded at T_hi");
+        assert!(note.contains("T_hi"), "names the tested line: {note}");
+        assert!(note.contains("fixed cost"), "reports fixed costs: {note}");
+        assert!(note.contains("9000"), "names the fixed cost: {note}");
+    }
+
+    /// Review Bug 2, numeric: with a realistic system prompt (6–10k tokens)
+    /// plus a full summary, a *normal* compaction of a 32k window lands above
+    /// the old T_lo check — which is why the warning used to fire every time.
+    #[test]
+    fn realistic_system_prompt_does_not_trigger_a_false_overload_warning() {
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        let system_prompt = 8_000;
+        let summary = SUMMARY_BUDGET;
+        // A tail that fills its own budget, plus the fixed costs.
+        let used_after = policy.tail_budget + system_prompt + summary + 500;
+        assert!(
+            used_after > policy.release_lo,
+            "the old T_lo check would have warned here"
+        );
+        assert!(
+            used_after < policy.trigger_hi,
+            "...but the session is still under the trigger line"
+        );
+        assert!(policy
+            .overload_note(used_after, system_prompt + summary)
+            .is_none());
     }
 
     #[test]
@@ -892,14 +1002,14 @@ mod tests {
         let saved = tombstone_stale_tool_results(&mut messages, 1);
 
         assert!(saved > 800, "both stale big results masked, saved={saved}");
-        assert!(messages[1]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("[pruned"));
-        assert!(messages[2]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("[pruned"));
+        // Review Bug 4: the tombstone keeps the tool-result marker, so masked
+        // messages are still recognised as tool results.
+        for index in [1, 2] {
+            let content = messages[index]["content"].as_str().unwrap();
+            assert!(content.starts_with(TOOL_RESULT_PREFIX));
+            assert!(is_tombstone(&messages[index]));
+            assert!(is_tool_result(&messages[index]));
+        }
         // Most recent result stays verbatim; system prompt untouched.
         assert!(messages[3]["content"]
             .as_str()
@@ -917,6 +1027,33 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with(TOOL_RESULT_PREFIX));
+    }
+
+    /// Review Bug 4: a tombstoned result must still be dropped from the front
+    /// of the tail. Before, the mask replaced the `TOOL_RESULT: ` marker, so
+    /// `is_tool_result` no longer saw it and the orphan survived the cut.
+    #[test]
+    fn tombstoned_tool_result_is_still_dropped_from_the_tail_front() {
+        let big = "x".repeat(2_000);
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "assistant", "content": "call tool"}),
+            tool_result_message(&big),
+            json!({"role": "user", "content": "next question"}),
+            json!({"role": "assistant", "content": "final"}),
+        ];
+        tombstone_stale_tool_results(&mut messages, 0);
+        assert!(is_tombstone(&messages[2]));
+
+        let budget = message_tokens(&messages[2])
+            + message_tokens(&messages[3])
+            + message_tokens(&messages[4]);
+        let kept = truncate_to_tail(&messages, budget);
+        assert!(
+            !kept.iter().any(is_tool_result),
+            "no orphaned (even tombstoned) tool result in the tail"
+        );
+        assert_eq!(kept.last().unwrap()["content"], "final");
     }
 
     #[test]
@@ -1203,6 +1340,93 @@ mod tests {
         );
         let journal = read_jsonl(&dir.join("compactions.jsonl"));
         assert_eq!(journal[0]["llm_summary"], json!(true));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Review Bug 3: tool results are also `role: "user"`, so the fallback
+    /// summary must skip them (and tombstones) when it looks for the objective.
+    /// Otherwise the most important section becomes a tool dump exactly when
+    /// the summarizer is down.
+    #[test]
+    fn fallback_objective_skips_tool_results_and_tombstones() {
+        let mut history = vec![
+            tool_result_message(&"x".repeat(2_000)),
+            json!({"role": "assistant", "content": "running the tool"}),
+            json!({"role": "user", "content": "TOOL_RESULT: [pruned 900 tokens: ok:true]"}),
+            json!({"role": "user", "content": format!("{SUMMARY_PREFIX}1. OBJECTIVE: old")}),
+            json!({"role": "assistant", "content": "noted"}),
+            json!({"role": "user", "content": "the real task: fix the build"}),
+        ];
+        tombstone_stale_tool_results(&mut history, 0);
+        let summary = fallback_summary_text(&history, &[]);
+        assert!(
+            summary.contains("1. OBJECTIVE: the real task: fix the build"),
+            "objective is the first real user turn: {summary}"
+        );
+        assert!(!summary.contains("[pruned"), "no tombstone text: {summary}");
+        assert!(!summary.contains("TOOL_RESULT"), "no tool dump: {summary}");
+        assert!(check_summary_contract(&summary).is_ok());
+    }
+
+    /// With nothing but tool results in range, the objective stays `(unknown)`
+    /// rather than inventing one from a tool dump.
+    #[test]
+    fn fallback_objective_is_unknown_when_only_tool_results_exist() {
+        let history = vec![tool_result_message(&"x".repeat(2_000))];
+        let summary = fallback_summary_text(&history, &[]);
+        assert!(summary.contains("1. OBJECTIVE: (unknown)"), "{summary}");
+    }
+
+    /// Review Bug 6: a previous summary inside the tail must not survive next
+    /// to the new one — two overlapping `[CONTEXT SUMMARY]` blocks make the
+    /// model work out which is current.
+    #[tokio::test]
+    async fn pipeline_drops_the_previous_summary_from_the_tail() {
+        let dir = scratch_dir("dup-summary");
+        let transcript = dir.join("session-x.jsonl");
+        let mut messages = padded_conversation(30);
+        // An old summary sitting inside the tail budget (i.e. near the end).
+        let old = format!("{SUMMARY_PREFIX}1. OBJECTIVE: stale old summary\n");
+        messages.insert(
+            messages.len() - 2,
+            json!({ "role": "user", "content": old }),
+        );
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        let summary = valid_summary();
+        compact_session(
+            &mut SessionView {
+                transcript_path: &transcript,
+                messages: &mut messages,
+            },
+            &policy,
+            move |_prompt: String| {
+                let body = summary.clone();
+                async move { Ok(body) }
+            },
+        )
+        .await
+        .unwrap();
+
+        let summaries: Vec<&Value> = messages
+            .iter()
+            .filter(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.starts_with(SUMMARY_PREFIX))
+            })
+            .collect();
+        assert_eq!(
+            summaries.len(),
+            1,
+            "exactly one summary message survives: {:?}",
+            summaries.len()
+        );
+        assert!(
+            !messages.iter().any(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("stale old summary"))),
+            "the stale summary is gone"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
