@@ -144,6 +144,8 @@ impl Session {
     /// List transcripts belonging to `workdir`, newest first. Files without
     /// a metadata header (legacy sessions) are deliberately skipped: their
     /// working directory is unknowable, so they must not be restorable.
+    /// This reads only metadata and scans lines for a preview/count (no full
+    /// message materialization) so large transcripts stay cheap to list.
     pub fn list_for_workdir(home: &Path, workdir: &Path) -> Result<Vec<SessionInfo>> {
         let dir = sessions_dir(home);
         let entries = match std::fs::read_dir(&dir) {
@@ -159,22 +161,10 @@ impl Session {
             if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Ok(session) = Session::load(&path) else {
+            let Some(info) = read_session_info(&path, workdir).ok().flatten() else {
                 continue;
             };
-            if session.workdir != workdir || session.messages.is_empty() {
-                // Startup always creates an empty transcript; it holds no
-                // conversation to restore, so keep it out of the picker.
-                continue;
-            }
-            sessions.push(SessionInfo {
-                path: session.path.clone(),
-                id: session.id(),
-                created_at: session.created_at,
-                workdir: session.workdir.clone(),
-                message_count: session.messages.len(),
-                preview: preview_messages(&session.messages),
-            });
+            sessions.push(info);
         }
         sessions.sort_by(|a, b| {
             b.created_at
@@ -269,6 +259,71 @@ fn message_text(content: Option<&Value>) -> Option<String> {
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Read only session metadata/preview/count for the picker.
+fn read_session_info(path: &Path, wanted_workdir: &Path) -> Result<Option<SessionInfo>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("reading session {}", path.display()))?;
+    let mut lines = content.lines();
+    let Some(header) = lines.next() else {
+        return Ok(None);
+    };
+    let meta: Value = match serde_json::from_str(header) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if meta["type"].as_str() != Some(META_TYPE) {
+        return Ok(None);
+    }
+    let Some(raw_workdir) = meta["working_dir"].as_str().filter(|d| !d.is_empty()) else {
+        return Ok(None);
+    };
+    let workdir = PathBuf::from(raw_workdir);
+    if workdir != wanted_workdir {
+        return Ok(None);
+    }
+    let mut message_count = 0usize;
+    let mut preview: Option<String> = None;
+    for line in lines.filter(|line| !line.trim().is_empty()) {
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        message_count += 1;
+        if preview.is_none()
+            && message["role"] == json!("user")
+            && message_text(message.get("content")).is_some_and(|text| {
+                !text.starts_with("TOOL_RESULT: ")
+                    && !text.starts_with(crate::compaction::SUMMARY_PREFIX)
+            })
+        {
+            preview = message_text(message.get("content")).map(|text| {
+                let line = text.lines().next().unwrap_or("");
+                let mut chars = line.chars();
+                let head: String = chars.by_ref().take(48).collect();
+                if chars.next().is_some() {
+                    format!("{head}…")
+                } else {
+                    head
+                }
+            });
+        }
+    }
+    if message_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(SessionInfo {
+        path: path.to_path_buf(),
+        id: path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+        created_at: meta["created_at"].as_u64().unwrap_or(0),
+        workdir,
+        message_count,
+        preview: preview.unwrap_or_else(|| "(no messages)".to_string()),
+    }))
 }
 
 #[cfg(test)]

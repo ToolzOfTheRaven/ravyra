@@ -39,6 +39,8 @@ pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let script = job_script(ctx, command, background.then_some(pwd_file.as_path()));
 
     if background {
+        // Background jobs don't need the pwd capture file.
+        let _ = std::fs::remove_file(&pwd_file);
         return start_background(ctx, command, &script, out_file);
     }
     run_foreground(ctx, command, &script, out_file, pwd_file, timeout_ms).await

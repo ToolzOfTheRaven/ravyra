@@ -149,6 +149,7 @@ impl ModelConfig {
     }
 
     /// Load from `~/.pixy/models.yaml`. Missing file returns `None`.
+    /// Loaded configs are normalized and validated against the local-only policy.
     pub fn load(home: &Path) -> Result<Option<Self>> {
         let path = Self::path(home);
         if !path.exists() {
@@ -156,19 +157,36 @@ impl ModelConfig {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let mut cfg: Self = serde_yaml::from_str(&text)
+        let cfg: Self = serde_yaml::from_str(&text)
             .with_context(|| format!("parsing {} as YAML", path.display()))?;
-        cfg.base_url = normalize_base_url(&cfg.base_url);
-        cfg.model = cfg.model.trim().to_string();
-        Ok(Some(cfg))
+        Ok(Some(cfg.validated_local()?))
     }
 
     /// Save to `~/.pixy/models.yaml`.
     pub fn save(&self, home: &Path) -> Result<()> {
+        let cfg = self.validated_local()?;
         let path = Self::path(home);
-        let text = serde_yaml::to_string(self).context("serializing model config as YAML")?;
+        let text = serde_yaml::to_string(&cfg).context("serializing model config as YAML")?;
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
+    }
+
+    /// Validate and normalize a config for the local-only harness policy.
+    pub fn validated_local(&self) -> Result<Self> {
+        let base_url = normalize_base_url(&self.base_url);
+        anyhow::ensure!(
+            is_local_base_url(&base_url),
+            "refusing non-local model base URL '{}'. pixy supports local OpenAI-compatible endpoints only (http://127.0.0.1/..., http://localhost/..., http://[::1]/...).",
+            base_url
+        );
+        let model = self.model.trim().to_string();
+        anyhow::ensure!(!model.is_empty(), "model name must not be empty");
+        Ok(Self {
+            base_url,
+            model,
+            thinking: self.thinking,
+            vision: self.vision,
+        })
     }
 
     /// A short display string for the status/transcript.
@@ -203,6 +221,13 @@ pub fn is_local_base_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validated_local_rejects_remote_endpoints() {
+        let cfg = ModelConfig::new("https://example.com/v1", "m", ThinkingMode::Off);
+        let err = cfg.validated_local().unwrap_err().to_string();
+        assert!(err.contains("refusing non-local"));
+    }
 
     #[test]
     fn explicit_vision_modes_win_regardless_of_probe() {

@@ -17,7 +17,7 @@ use crate::compaction::{
     self, compact_session, count_tokens, CompactionOutcome, CompactionPolicy, SessionView,
 };
 use crate::config::Config;
-use crate::llm::{text_without_tool_call, tool_args_summary_of, LlmClient};
+use crate::llm::{text_without_tool_call, tool_args_summary_of, visible_reply, LlmClient};
 use crate::memory;
 use crate::models::{ModelConfig, VisionMode};
 use crate::prompt::system_prompt;
@@ -25,8 +25,6 @@ use crate::session::Session;
 use crate::tools;
 use crate::tools::ToolContext;
 use crate::ui::app::{ToolDiff, UiEvent};
-
-const MAX_TOOL_ROUNDS: usize = 25;
 
 /// Commands the TUI sends to the background agent worker.
 pub enum WorkerCommand {
@@ -59,10 +57,17 @@ async fn one_shot(config: Config, message: String) -> Result<()> {
     let client = LlmClient::new(config.clone());
     let mut session = init_session(&config)?;
     session.push("user", &message)?;
-    let mut ctx = tools::ToolContext::new(config);
-    // One-shot never probes the server, so the window comes from the env
-    // override or the conservative fallback.
-    let policy = CompactionPolicy::for_window(compaction::resolve_context_window(None));
+    let mut ctx = tools::ToolContext::new(config.clone());
+    // Best-effort probe so one-shot and TUI share the same capability/context behavior.
+    let vision_probe = match config.vision {
+        VisionMode::Auto => client.fetch_model_supports_images().await,
+        _ => None,
+    };
+    ctx.config.vision_probe = vision_probe;
+    ctx.config.model_supports_images =
+        crate::models::resolve_image_support(config.vision, vision_probe);
+    let context_window = compaction::resolve_context_window(client.fetch_context_window().await);
+    let policy = CompactionPolicy::for_window(context_window);
     conversation_loop(&client, &mut ctx, &mut session, policy).await
 }
 
@@ -266,7 +271,8 @@ impl Worker {
 
     /// Swap in a saved transcript and re-seed the system message with the
     /// current persona/tool schemas (a restored file contains only the
-    /// conversation messages). Tool ids start fresh.
+    /// conversation messages). Tool/runtime state starts fresh so read guards,
+    /// cwd, and background jobs cannot leak across sessions.
     fn restore_session(&mut self, mut session: Session) {
         session
             .messages
@@ -276,6 +282,7 @@ impl Worker {
             .insert(0, system_message(&self.tools.config));
         let note = format!("session restored: {}", session.id());
         self.session = session;
+        self.tools = ToolContext::new(self.tools.config.clone());
         self.next_tool_id = 1;
         let _ = self.events.send(UiEvent::Note(note));
     }
@@ -299,6 +306,12 @@ impl Worker {
             )));
         }
         let user_text = effective_user_text(text, &user_text, &candidates, &image_paths);
+        if !image_paths.is_empty() && !self.tools.config.model_supports_images {
+            let _ = self.events.send(UiEvent::Error(
+                "image(s) were attached, but the current model is not configured as image-capable. Enable vision or use a vision model.".to_string(),
+            ));
+            return Ok(());
+        }
         if !image_paths.is_empty() {
             let names = image_paths
                 .iter()
@@ -338,8 +351,10 @@ impl Worker {
     }
 
     /// Tool loop with streaming: deltas go to the UI as they arrive.
+    /// No artificial round limit: the loop runs until the model answers,
+    /// the user cancels, or an error occurs.
     async fn streaming_conversation(&mut self) -> Result<()> {
-        for _ in 0..MAX_TOOL_ROUNDS {
+        loop {
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
                 return Ok(());
@@ -368,15 +383,22 @@ impl Worker {
             }
 
             let Some(call) = turn.tool_call else {
-                self.session.push("assistant", &turn.content)?;
-                let visible = text_without_tool_call(&turn.content);
+                let visible = visible_reply(&turn.content);
+                self.session.push("assistant", &visible)?;
                 if !visible.trim().is_empty() {
                     let _ = self.events.send(UiEvent::Message { content: visible });
                 }
                 return Ok(());
             };
 
-            self.session.push("assistant", &turn.content)?;
+            // Persist only user-visible assistant text; the tool block stays out of history.
+            let visible_turn = visible_reply(&turn.content);
+            if visible_turn.trim().is_empty() {
+                // Keep turn structure without leaking tool/thinking markup.
+                self.session.push("assistant", "")?;
+            } else {
+                self.session.push("assistant", &visible_turn)?;
+            }
             let id = self.next_tool_id;
             self.next_tool_id += 1;
             let tool = call["tool"].as_str().unwrap_or("?").to_string();
@@ -423,11 +445,11 @@ impl Worker {
                 return Ok(());
             }
         }
-        anyhow::bail!("agent exceeded {MAX_TOOL_ROUNDS} tool rounds")
     }
 }
 
 /// Buffered tool loop for one-shot mode: prints the final answer.
+/// No artificial round limit: runs until the model produces a visible answer.
 async fn conversation_loop(
     client: &LlmClient,
     ctx: &mut ToolContext,
@@ -435,17 +457,25 @@ async fn conversation_loop(
     policy: Option<CompactionPolicy>,
 ) -> Result<()> {
     let never = AtomicBool::new(false);
-    for _ in 0..MAX_TOOL_ROUNDS {
+    loop {
         compact_if_needed(client, &never, policy, session).await;
         let turn = client.chat(&session.messages, &never).await?;
 
         let Some(call) = turn.tool_call else {
-            session.push("assistant", &turn.content)?;
-            println!("{}", turn.content);
+            let visible = visible_reply(&turn.content);
+            session.push("assistant", &visible)?;
+            if !visible.trim().is_empty() {
+                println!("{visible}");
+            }
             return Ok(());
         };
 
-        session.push("assistant", &turn.content)?;
+        let visible_turn = visible_reply(&turn.content);
+        if visible_turn.trim().is_empty() {
+            session.push("assistant", "")?;
+        } else {
+            session.push("assistant", &visible_turn)?;
+        }
         let result = match tools::dispatch(ctx, &call).await {
             Ok(value) => value,
             Err(error) => json!({"ok": false, "error": error.to_string()}),
@@ -455,7 +485,6 @@ async fn conversation_loop(
             "content": format!("TOOL_RESULT: {result}"),
         }));
     }
-    anyhow::bail!("agent exceeded {MAX_TOOL_ROUNDS} tool rounds")
 }
 
 /// One compaction check at the top of a tool round: when the policy's
@@ -607,10 +636,18 @@ fn effective_user_text(
     }
 }
 
+const MAX_IMAGE_ATTACHMENTS: usize = 4;
+const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
 fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
     if image_paths.is_empty() {
         return Ok(json!({"role":"user","content": text}));
     }
+    anyhow::ensure!(
+        image_paths.len() <= MAX_IMAGE_ATTACHMENTS,
+        "too many images attached ({}). Maximum is {MAX_IMAGE_ATTACHMENTS}.",
+        image_paths.len()
+    );
     let mut parts: Vec<Value> = Vec::new();
     let prompt = if text.trim().is_empty() {
         "Please analyze the attached image(s).".to_string()
@@ -619,6 +656,14 @@ fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
     };
     parts.push(json!({"type":"text","text": prompt}));
     for path in image_paths {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("reading image metadata {}", path.display()))?;
+        anyhow::ensure!(
+            meta.len() <= MAX_IMAGE_BYTES,
+            "image {} is too large ({} bytes, max {MAX_IMAGE_BYTES} bytes)",
+            path.display(),
+            meta.len()
+        );
         let bytes =
             std::fs::read(path).with_context(|| format!("reading image {}", path.display()))?;
         let mime = image_mime_type(path);
@@ -758,12 +803,20 @@ mod tests {
         assert!(text.is_empty(), "an all-refs message strips to empty");
         let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
         assert!(resolved.is_empty());
-        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved, vec!["missing.png".to_string()]);
         assert_eq!(
             effective_user_text(original, &text, &candidates, &resolved),
-            original,
-            "a dead all-refs message keeps its original text instead of vanishing"
+            original
         );
+    }
+
+    #[test]
+    fn build_user_message_rejects_oversized_images() {
+        let (_config, dir) = temp_config();
+        let path = dir.join("big.png");
+        std::fs::write(&path, vec![0u8; (MAX_IMAGE_BYTES as usize) + 1]).unwrap();
+        let err = build_user_message("x", &[path]).unwrap_err().to_string();
+        assert!(err.contains("too large"));
     }
 
     #[test]

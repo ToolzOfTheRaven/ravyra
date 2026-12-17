@@ -38,6 +38,9 @@ impl Config {
         let mut vision = VisionMode::Auto;
 
         if let Some(saved) = ModelConfig::load(&home).context("loading model config")? {
+            let saved = saved
+                .validated_local()
+                .context("invalid saved models.yaml; refusing non-local endpoint")?;
             if cli.base_url == default_base && std::env::var("PIXY_BASE_URL").is_err() {
                 base_url = saved.base_url;
             }
@@ -48,14 +51,18 @@ impl Config {
             vision = saved.vision;
         }
 
+        let model_config = ModelConfig::new_with_vision(base_url, model, thinking, vision)
+            .validated_local()
+            .context("invalid model configuration")?;
+
         Ok(Config {
-            base_url: models::normalize_base_url(&base_url),
-            model,
-            thinking,
-            vision,
+            base_url: model_config.base_url,
+            model: model_config.model,
+            thinking: model_config.thinking,
+            vision: model_config.vision,
             // Conservative default until startup probe runs (TUI probes /models);
             // Auto with no probe yet resolves through the shared vision rule.
-            model_supports_images: models::resolve_image_support(vision, None),
+            model_supports_images: models::resolve_image_support(model_config.vision, None),
             vision_probe: None,
             workdir,
             home,
@@ -66,9 +73,10 @@ impl Config {
 
     /// Apply a new model configuration at runtime and persist it.
     pub fn apply_model_config(&mut self, cfg: &ModelConfig) -> Result<()> {
+        let cfg = cfg.validated_local()?;
         cfg.save(&self.home)?;
-        self.base_url = models::normalize_base_url(&cfg.base_url);
-        self.model = cfg.model.trim().to_string();
+        self.base_url = cfg.base_url;
+        self.model = cfg.model;
         self.thinking = cfg.thinking;
         self.vision = cfg.vision;
         // A new model invalidates any earlier probe; the worker re-probes and

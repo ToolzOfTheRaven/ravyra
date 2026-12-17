@@ -430,6 +430,32 @@ pub fn text_without_tool_call(content: &str) -> String {
     result.trim().to_string()
 }
 
+/// Strip `<thinking>...</thinking>` blocks from model output.
+pub fn text_without_thinking(content: &str) -> String {
+    let mut result = String::new();
+    let mut rest = content;
+    const OPEN: &str = "<thinking>";
+    const CLOSE: &str = "</thinking>";
+    while let Some(start) = rest.to_ascii_lowercase().find(OPEN) {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len()..];
+        if let Some(end) = after.to_ascii_lowercase().find(CLOSE) {
+            rest = &after[end + CLOSE.len()..];
+        } else {
+            // Unclosed thinking block at the tail: drop it.
+            rest = "";
+            break;
+        }
+    }
+    result.push_str(rest);
+    result.trim().to_string()
+}
+
+/// Final user-visible answer text: no tool-call blocks, no thinking blocks.
+pub fn visible_reply(content: &str) -> String {
+    text_without_thinking(&text_without_tool_call(content))
+}
+
 /// A tool call as far as the live stream has revealed it.
 pub struct LiveToolCall {
     /// Tool name, or `"?"` while not yet parseable.

@@ -190,17 +190,17 @@ pub fn tool_schemas() -> Value {
         },
         {
             "tool": "jobs",
-            "description": "List, poll or kill bash background jobs from this session. `list` shows every job with its running state, exit code and output tail; `poll` does the same for one job; `kill` terminates a running job. Missing or unknown job_ids fail with the known ids as remedy.",
+            "description": "List, poll, kill or prune bash background jobs from this session. `list` shows every job with its running state, exit code and output tail; `poll` does the same for one job; `kill` terminates a running job; `prune` removes finished jobs and deletes their temp output files. Missing or unknown job_ids fail with the known ids as remedy.",
             "parameters": {
-                "action": "string, default 'list' — one of: list, poll, kill",
+                "action": "string, default 'list' — one of: list, poll, kill, prune",
                 "job_id": "string, required for poll/kill — id returned by bash run_in_background"
             }
         },
         {
             "tool": "remember",
-            "description": "Persist a durable fact (decision, preference, fix) for future sessions. The most recent stored facts are injected into the system prompt at every future session start. Use sparingly — only facts worth keeping, not transient state.",
+            "description": "Persist a durable fact (decision, preference, fix) for future sessions. The most recent stored facts are injected into the system prompt at every future session start. Use sparingly — only facts worth keeping, not transient state. Empty or overlong facts are rejected.",
             "parameters": {
-                "fact": "string, required — the durable fact to store"
+                "fact": "string, required — concise durable fact to store (max 500 chars)"
             }
         }
     ])
@@ -268,7 +268,19 @@ pub(crate) fn truncate_output_report(text: &str) -> (String, Option<usize>) {
 }
 
 fn remember(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
-    let fact = call["fact"].as_str().context("remember missing 'fact'")?;
+    let fact = call["fact"]
+        .as_str()
+        .context("remember missing 'fact'")?
+        .trim();
+    if fact.is_empty() {
+        anyhow::bail!("remember missing non-empty 'fact' — pass a short durable fact to store");
+    }
+    if fact.chars().count() > 500 {
+        anyhow::bail!(
+            "remember fact is too long ({} chars, max 500). Store a concise fact instead.",
+            fact.chars().count()
+        );
+    }
     let memory_file = ctx.config.home.join("memory.jsonl");
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
@@ -276,8 +288,14 @@ fn remember(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         .append(true)
         .open(&memory_file)
         .context("opening memory file")?;
-    writeln!(file, "{}", serde_json::to_string(&json!({"fact": fact}))?)
-        .context("writing memory")?;
+    let entry = json!({
+        "ts": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        "fact": fact
+    });
+    writeln!(file, "{}", serde_json::to_string(&entry)?).context("writing memory")?;
     Ok(json!({"ok": true, "stored": fact}))
 }
 /// Build a throwaway ToolContext over a unique temp workdir for unit tests
@@ -417,5 +435,15 @@ mod tests {
         assert_eq!(hidden, Some(500));
         let (_, hidden) = truncate_output_report("short\noutput");
         assert_eq!(hidden, None);
+    }
+
+    #[test]
+    fn remember_rejects_empty_and_overlong_facts() {
+        let (mut ctx, dir) = test_tool_context();
+        let err = remember(&mut ctx, &json!({"fact":"   "})).unwrap_err();
+        assert!(err.to_string().contains("non-empty"));
+        let err = remember(&mut ctx, &json!({"fact":"x".repeat(501)})).unwrap_err();
+        assert!(err.to_string().contains("too long"));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

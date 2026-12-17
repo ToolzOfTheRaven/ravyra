@@ -9,7 +9,7 @@ single binary with no runtime dependencies outside crates.io: it talks to any
 OpenAI-compatible LLM server (`/chat/completions` with SSE streaming), runs an
 agent loop with file/bash/memory tools, and offers two modes:
 
-- **One-shot** — `pixy "some message"` prints the final answer and exits.
+- **One-shot** — `pixy "some message"` prints the final visible answer (thinking/tool markup stripped) and exits.
 - **Interactive TUI** — launched without a message; a ratatui chat interface
   with markdown-rendered streaming replies, collapsible tool cards, a message
   queue and full mouse support ("candlelit edition": warm
@@ -132,10 +132,10 @@ src/
               verify-by-return region
     bash.rs   bash tool: persistent cwd, combined bounded output, timeout,
               run_in_background handles
-    jobs.rs   jobs tool: list/poll/kill background jobs
+    jobs.rs   jobs tool: list/poll/kill/prune background jobs
   agent.rs      agent loop (one-shot buffered + streaming worker for TUI),
                 session init, tool result feedback, compaction trigger,
-                25-round cap
+                no artificial tool-round cap
   session.rs    Session: append-only JSONL in ~/.pixy/sessions/ with a
                 metadata header recording working_dir; load/list scoped to it
   compaction.rs layered context compaction: chars/4 token estimate,
@@ -176,12 +176,13 @@ is ~1050, the tool layer is ~780 across `src/tools/`.
    `tools::dispatch(&mut ToolContext, ...)`, which carries the in-session
    read-state, the persistent bash cwd and the background jobs; feed the JSON
    result back as a user message `TOOL_RESULT: {json}`; repeat up to
-   `MAX_TOOL_ROUNDS` (25). Otherwise the turn is done.
+   no artificial round limit. Otherwise the turn is done.
 4. Every session is `~/.pixy/sessions/session-<unix-ts>.jsonl`: the first line
    is a metadata record with the canonical `working_dir`, every later line is
    a message appended immediately (crash-safe by design — keep it that way).
    `/sessions` lists only files whose stored `working_dir` matches the current
-   `--workdir`; restoring swaps the worker's session and rebuilds the view.
+   `--workdir`; restoring swaps the worker's session, resets tool runtime state
+   (read-state/cwd/jobs), and rebuilds the view.
 5. In the TUI the worker streams deltas as `UiEvent`s and runs side-effectful
    tools (`bash`/`write`/`edit`) immediately — no approval prompts — while
    the main loop flushes `App.queue` to the worker whenever the agent goes
@@ -287,7 +288,7 @@ no more, and (iii) failures carry the remedy, so recovery takes one step.
   (`vim`, `git rebase -i`, plain `ssh`) hang until timeout — prefer
   non-interactive flags. `run_in_background` returns a job handle immediately
   so long jobs don't block the loop (turns are the loop's clock).
-- **jobs** — list/poll/kill background jobs; a finished job reports its exit
+- **jobs** — list/poll/kill/prune background jobs; a finished job reports its exit
   code instead of an empty observation; missing *or* unknown ids fail with the
   live ids as remedy; output tails bounded like bash output.
 
@@ -542,12 +543,14 @@ aspirational.
   the user. The working directory persists across calls (a trailing `pwd`
   capture adopts the shell's final cwd); env vars and exit codes do not.
 - Read-state for the write/edit guards lives in `ToolContext`, in memory only:
-  it resets every agent run and keys on canonicalized paths. A file changed by
-  another process between read and edit is not detected.
+  it resets every agent run and on session restore, and keys on canonicalized
+  paths. A file changed by another process between read and edit is not
+  detected.
 - Memory (`remember` tool) is append-only JSONL at `~/.pixy/memory.jsonl`;
-  the most recent 20 facts (each capped at 500 chars) are injected into the
-  system prompt at session start (`src/memory.rs`), but there is no
-  recall/search tool over older entries yet.
+  `remember` rejects empty/overlong facts (max 500 chars) and stores a
+  timestamped entry. The most recent 20 facts (each capped at 500 chars on
+  load) are injected into the system prompt at session start (`src/memory.rs`),
+  but there is no recall/search tool over older entries yet.
 - Persona lives in `prompt.rs`. It is intentionally flirty/uncensored; keep the
   agent-engineering rules below the persona text intact when editing.
 

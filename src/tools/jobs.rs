@@ -12,15 +12,16 @@ use super::{truncate_output, ToolContext};
 /// Lines of job output shown per poll/list entry.
 const OUTPUT_TAIL_LINES: usize = 100;
 
-/// Dispatch a `jobs` action: list, poll, or kill.
+/// Dispatch a `jobs` action: list, poll, kill, or prune.
 pub fn run_jobs(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let action = call["action"].as_str().unwrap_or("list");
     match action {
         "list" => list_jobs(ctx),
         "poll" => poll_job(ctx, call),
         "kill" => kill_job(ctx, call),
+        "prune" => prune_jobs(ctx),
         other => anyhow::bail!(
-            "unknown jobs action '{other}'. Valid actions: list, poll (needs job_id), kill (needs job_id)."
+            "unknown jobs action '{other}'. Valid actions: list, poll (needs job_id), kill (needs job_id), prune (remove finished jobs)."
         ),
     }
 }
@@ -63,8 +64,35 @@ fn kill_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let (running, _) = job_status(job);
     if running {
         let _ = job.child.kill();
+        let _ = job.child.wait();
     }
-    Ok(json!({"ok": true, "job_id": id, "killed": running}))
+    let (running_after, exit_code) = job_status(job);
+    Ok(json!({
+        "ok": true,
+        "job_id": id,
+        "killed": running,
+        "running": running_after,
+        "exit_code": exit_code
+    }))
+}
+
+/// Remove finished jobs and their output files.
+fn prune_jobs(ctx: &mut ToolContext) -> Result<Value> {
+    let mut removed = Vec::new();
+    let ids: Vec<String> = ctx.jobs.keys().cloned().collect();
+    for id in ids {
+        let running = match ctx.jobs.get_mut(&id) {
+            Some(job) => job_status(job).0,
+            None => false,
+        };
+        if !running {
+            if let Some(job) = ctx.jobs.remove(&id) {
+                let _ = std::fs::remove_file(&job.out_path);
+                removed.push(id);
+            }
+        }
+    }
+    Ok(json!({"ok": true, "removed": removed, "remaining": ctx.jobs.len()}))
 }
 
 /// True while the job's process has not been reaped yet.
