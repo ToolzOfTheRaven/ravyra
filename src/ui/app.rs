@@ -18,6 +18,7 @@ use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{glyphs, markdown, preview, settings_dialog, theme, widgets, wrap};
+use widgets::truncate_chars;
 use crate::compaction;
 use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
@@ -1648,7 +1649,19 @@ impl App {
         let lines = apply_selection(lines, chat_width, self.selection);
         let scroll = self.chat_scroll(&lines, chunks[1]);
         self.view_scroll = scroll;
-        widgets::draw_chat(frame, chunks[1], lines, scroll);
+        let inner_height = chunks[1].height.saturating_sub(2);
+        let total_visual = visual_line_count(&lines, chat_width);
+        if chunks[1].width < 20 || chunks[1].height < 3 {
+            let msg = ratatui::widgets::Paragraph::new("terminal too small")
+                .style(theme::error_text())
+                .block(ratatui::widgets::Block::default()
+                    .borders(ratatui::widgets::Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(theme::chat_border()));
+            frame.render_widget(msg, chunks[1]);
+        } else {
+            widgets::draw_chat(frame, chunks[1], lines, scroll, total_visual, inner_height);
+        }
         if !self.auto_scroll && self.new_output {
             widgets::draw_follow_pill(frame, chunks[1]);
         }
@@ -1668,7 +1681,7 @@ impl App {
             },
         );
         widgets::draw_status(frame, chunks[3], self.status_line(chunks[3].width));
-        if let Some(dialog) = &self.dialog {
+        if let Some(dialog) = &mut self.dialog {
             dialog.draw(frame, chunks[1]);
         }
         if let Some(overlay) = &self.preview {
@@ -2139,12 +2152,16 @@ impl App {
 
     /// Bottom status bar (§8): model, state, cost, git branch and cwd —
     /// left activity, right chrome, padded to fit.
+    ///
+    /// When space is tight, drop right-side chrome by priority (M3): cwd goes
+    /// first, then branch, then cost — the left activity is never truncated.
     fn status_line(&self, width: u16) -> Line<'static> {
         let mut spans = self.status_activity();
-        let right = self.status_chrome();
         let left_len: usize = spans.iter().map(Span::width).sum();
+        let budget = (width as usize).saturating_sub(left_len);
+        let right = self.status_chrome_fitting(budget);
         let right_len: usize = right.iter().map(Span::width).sum();
-        let pad = (width as usize).saturating_sub(left_len + right_len);
+        let pad = budget.saturating_sub(right_len);
         spans.push(Span::styled(" ".repeat(pad), theme::status_bar()));
         spans.extend(right);
         Line::from(spans)
@@ -2205,25 +2222,34 @@ impl App {
         .min(100) as u8
     }
 
-    /// Right side of the status bar: cost, git branch, cwd — the context
-    /// meter lives in the header bar now.
-    fn status_chrome(&self) -> Vec<Span<'static>> {
-        let mut spans = Vec::new();
-        if let Some(price) = self.price_per_m {
+
+    /// Right-side chrome, dropping lowest-priority fields until it fits.
+    /// Priority (kept longest first): cost, branch, cwd.
+    fn status_chrome_fitting(&self, budget: usize) -> Vec<Span<'static>> {
+        let cost = self.price_per_m.map(|price| {
             let cost = self.session_tokens as f64 / 1_000_000.0 * price;
-            spans.push(Span::styled(format!(" ${cost:.3} "), theme::status_bar()));
+            Span::styled(format!(" ${cost:.3} "), theme::status_bar())
+        });
+        let branch = self.git_branch.as_ref().map(|branch| {
+            Span::styled(format!(" {}{branch} ", glyphs::branch()), theme::status_bar())
+        });
+        let cwd = Span::styled(format!(" {} ", cwd_label(&self.workdir)), theme::status_bar());
+
+        // Try richest to poorest: all, drop cwd, drop cwd+branch, drop all.
+        let candidates: [Vec<Option<Span<'static>>>; 4] = [
+            vec![cost.clone(), branch.clone(), Some(cwd.clone())],
+            vec![cost.clone(), branch.clone(), None],
+            vec![cost.clone(), None, None],
+            vec![None, None, None],
+        ];
+        for cand in candidates {
+            let spans: Vec<Span<'static>> = cand.into_iter().flatten().collect();
+            let width: usize = spans.iter().map(Span::width).sum();
+            if width <= budget {
+                return spans;
+            }
         }
-        if let Some(branch) = &self.git_branch {
-            spans.push(Span::styled(
-                format!(" {}{branch} ", glyphs::branch()),
-                theme::status_bar(),
-            ));
-        }
-        spans.push(Span::styled(
-            format!(" {} ", cwd_label(&self.workdir)),
-            theme::status_bar(),
-        ));
-        spans
+        Vec::new()
     }
 }
 
@@ -2425,15 +2451,6 @@ fn style_line_range(line: &Line<'static>, from: usize, to: usize) -> Line<'stati
     }
     out.spans = spans;
     out
-}
-
-/// Truncate `text` to at most `width` chars, marking the cut with `…`.
-fn truncate_chars(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    let cut: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{cut}…")
 }
 
 /// "[Pixy] ♥ > " transcript label spans — rose identity for my messages.
@@ -2849,13 +2866,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn truncate_chars_keeps_short_text_and_marks_cuts() {
-        assert_eq!(truncate_chars("hello", 10), "hello");
-        assert_eq!(truncate_chars("hello", 5), "hello");
-        assert_eq!(truncate_chars("hello", 3), "he\u{2026}");
-    }
-
     /// `/themes` opens the picker; `/themes <name>` stays as a direct shortcut.
     #[test]
     fn themes_command_shortcut_selects_and_persists_theme() {
@@ -3177,8 +3187,9 @@ mod tests {
         assert!(app.input.is_empty(), "dialog keys must not leak into input");
     }
 
-    // Theme is process-global, so serialize the tests that preview it.
-    static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Theme is process-global; the lock shared with ui::theme's tests lives
+    // there (see `theme::THEME_TEST_LOCK`).
+    use crate::ui::theme::THEME_TEST_LOCK;
 
     #[test]
     fn themes_command_opens_dialog_previews_and_saves() {

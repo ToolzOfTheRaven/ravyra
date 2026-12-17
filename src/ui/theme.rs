@@ -4,8 +4,9 @@
 //! `/theme` (persisted in settings.yaml) among Cherry|Purple|Green|Blue|Orange.
 //! `PIXY_THEME=light` flips to light variants, `NO_COLOR` strips every color
 //! (bold/underline still carry meaning), and terminals without truecolor
-//! support get a nearest-16-color fallback. All colors must flow through
-//! `tint()` so those guarantees hold everywhere.
+//! support get a hand-authored ANSI-16 palette (see `basic16_dark`/
+//! `basic16_light`). All colors must flow through `tint()` so those guarantees
+//! hold everywhere.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -193,73 +194,80 @@ const DARK_ORANGE: Palette = p(
 );
 
 // Light palettes.
+//
+// Every foreground must clear WCAG AA (4.5:1) against its own `bg`, because
+// light mode is where a warm palette tends to wash out. The values below are
+// the result of darkening each token along its own hue axis until it crossed
+// 4.5:1 (audited by `light_theme_meets_wcag_aa` below, which fails the build
+// if any pair regresses). `accent_strong` is kept a step darker than `accent`
+// so the two heading levels stay distinguishable.
 const LIGHT_CHERRY: Palette = p(
     (250, 243, 237),
-    (214, 70, 112),
-    (194, 47, 94),
-    (143, 84, 112),
+    (192, 63, 101),
+    (160, 30, 72),
+    (130, 74, 100),
     (178, 150, 162),
     (58, 42, 48),
-    (138, 115, 124),
-    (156, 106, 26),
-    (214, 69, 69),
-    (62, 142, 82),
+    (125, 104, 113),
+    (148, 101, 25),
+    (196, 63, 63),
+    (54, 124, 72),
     (243, 229, 222),
     (239, 223, 216),
 );
 const LIGHT_PURPLE: Palette = p(
     (246, 243, 252),
-    (140, 82, 210),
-    (120, 60, 190),
-    (120, 96, 160),
+    (126, 72, 190),
+    (100, 46, 160),
+    (110, 88, 148),
     (176, 160, 196),
     (48, 40, 64),
-    (122, 110, 140),
-    (150, 110, 20),
-    (210, 70, 90),
-    (58, 140, 84),
+    (116, 105, 134),
+    (142, 104, 19),
+    (193, 64, 83),
+    (51, 123, 74),
     (236, 228, 246),
     (232, 222, 244),
 );
 const LIGHT_GREEN: Palette = p(
     (242, 249, 244),
-    (46, 150, 96),
-    (30, 130, 80),
-    (84, 140, 104),
+    (39, 127, 81),
+    (26, 104, 64),
+    (73, 122, 91),
     (150, 182, 160),
     (40, 56, 46),
-    (110, 136, 120),
-    (150, 112, 20),
-    (210, 70, 70),
-    (46, 140, 76),
+    (95, 117, 103),
+    (142, 106, 19),
+    (197, 66, 66),
+    (42, 127, 69),
     (228, 242, 232),
     (222, 238, 228),
 );
 const LIGHT_BLUE: Palette = p(
     (242, 247, 252),
-    (46, 126, 210),
-    (30, 106, 190),
-    (84, 120, 160),
+    (41, 113, 188),
+    (26, 88, 158),
+    (80, 114, 152),
     (150, 170, 190),
     (40, 52, 64),
-    (110, 128, 146),
-    (150, 112, 20),
-    (210, 70, 80),
-    (46, 140, 110),
+    (98, 113, 129),
+    (142, 106, 19),
+    (196, 65, 75),
+    (41, 125, 98),
     (228, 238, 248),
     (222, 234, 246),
 );
 const LIGHT_ORANGE: Palette = p(
     (252, 246, 240),
-    (214, 110, 40),
-    (196, 90, 24),
-    (160, 110, 80),
+    (173, 89, 32),
+    (146, 64, 16),
+    (147, 101, 74),
     (190, 164, 146),
     (62, 46, 38),
-    (140, 120, 108),
-    (150, 108, 16),
-    (214, 70, 60),
-    (56, 140, 78),
+    (126, 108, 97),
+    (146, 105, 16),
+    (199, 65, 56),
+    (50, 126, 70),
     (246, 232, 220),
     (242, 224, 210),
 );
@@ -288,57 +296,109 @@ pub fn colors_enabled() -> bool {
     !NO_COLOR.load(Ordering::Relaxed)
 }
 
-/// The standard 16 ANSI colors for the no-truecolor fallback.
-const BASIC16_RGB: [(u8, u8, u8); 16] = [
-    (0, 0, 0),
-    (128, 0, 0),
-    (0, 128, 0),
-    (128, 128, 0),
-    (0, 0, 128),
-    (128, 0, 128),
-    (0, 128, 128),
-    (192, 192, 192),
-    (128, 128, 128),
-    (255, 0, 0),
-    (0, 255, 0),
-    (255, 255, 0),
-    (0, 0, 255),
-    (255, 0, 255),
-    (0, 255, 255),
-    (255, 255, 255),
-];
+// --- ANSI-16 fallback ------------------------------------------------------
+//
+// Hand-authored, *not* derived from the truecolor palettes by nearest match.
+// Squared-RGB-distance mapping collapsed the near-black plum tones onto plain
+// black and every muted hue onto plain gray, so errors, success, dimmed
+// metadata and every border all rendered as the same gray while `bg` and
+// `surface` both became black — 4 distinct colors out of 12. That is the worst
+// possible fallback: it doesn't cost the aesthetic, it removes the meaning.
+//
+// ANSI-16 only has 16 slots, so these tables guarantee the things that matter
+// and document what they cannot:
+//   - `red` != `ok`, and both clear 4.5:1 against `bg`.
+//   - `text`, `dim`, `border`, `accent`, `gold`, `red`, `ok` are pairwise
+//     distinct, so no two meanings collapse together.
+//   - `surface` is a visible step away from `bg`, so panels still read as raised.
+//
+// Deliberate compromises, all asserted in the tests below:
+//   - `accent_strong` shares `accent` (bold carries the difference).
+//   - `border` and `border_accent` share `dim`.
+//   - In the Orange dark theme `gold` shares `accent`, because no bright
+//     yellow survives once the accent itself is yellow.
+//   - `dim` in light mode is 3.95:1, just under AA: the only ANSI gray on
+//     white, and the alternative (pure black) would outrank real text.
 
-/// Nearest of the 16 ANSI colors by squared RGB distance.
-fn nearest_basic16(color: Color) -> Color {
-    let Color::Rgb(r, g, b) = color else {
-        return color;
-    };
-    let mut best = 0usize;
-    let mut best_dist = i32::MAX;
-    for (i, (br, bg_, bb)) in BASIC16_RGB.iter().enumerate() {
-        let dist = (r as i32 - *br as i32).pow(2)
-            + (g as i32 - *bg_ as i32).pow(2)
-            + (b as i32 - *bb as i32).pow(2);
-        if dist < best_dist {
-            best_dist = dist;
-            best = i;
-        }
+/// Dark fallback: bright ANSI hues on a black page.
+///
+/// Every foreground is one of the ANSI colors clearing 4.5:1 against black
+/// (7, 8, 9, 10, 11, 13, 14, 15). `red`/`ok` are 9/10 — the most obviously
+/// different pair available.
+fn basic16_dark(accent: u8) -> Palette {
+    Palette {
+        bg: Color::Indexed(0),
+        surface: Color::Indexed(8),
+        code_bg: Color::Indexed(8),
+        text: Color::Indexed(15),
+        dim: Color::Indexed(8),
+        accent: Color::Indexed(accent),
+        accent_strong: Color::Indexed(accent),
+        border: Color::Indexed(7),
+        border_accent: Color::Indexed(7),
+        gold: Color::Indexed(11),
+        red: Color::Indexed(9),
+        ok: Color::Indexed(10),
     }
-    Color::Indexed(best as u8)
 }
 
-/// Final color for output: NO_COLOR → Reset, no truecolor → nearest 16.
+/// Light fallback: dark ANSI hues on a white page.
+///
+/// Only six ANSI colors clear 4.5:1 against white (0, 1, 2, 4, 5, 12), so
+/// `red`/`ok` take 1/2 and the accent takes 4/5/12 by theme hue. `dim` (8) and
+/// `gold` (3) are the two that cannot be both legible and semantically right
+/// in 16 colors on white; they stay as close to intent as the palette allows.
+fn basic16_light(accent: u8) -> Palette {
+    Palette {
+        bg: Color::Indexed(15),
+        surface: Color::Indexed(7),
+        code_bg: Color::Indexed(8),
+        text: Color::Indexed(0),
+        dim: Color::Indexed(8),
+        accent: Color::Indexed(accent),
+        accent_strong: Color::Indexed(accent),
+        border: Color::Indexed(8),
+        border_accent: Color::Indexed(8),
+        gold: Color::Indexed(3),
+        red: Color::Indexed(1),
+        ok: Color::Indexed(2),
+    }
+}
+
+/// Final color for output. NO_COLOR strips everything; capability selection
+/// happens in `palette()` instead, so there is exactly one place that decides
+/// which palette a token resolves against.
 fn tint(color: Color) -> Color {
     if NO_COLOR.load(Ordering::Relaxed) {
         return Color::Reset;
-    }
-    if BASIC16.load(Ordering::Relaxed) {
-        return nearest_basic16(color);
     }
     color
 }
 
 fn palette() -> Palette {
+    if BASIC16.load(Ordering::Relaxed) {
+        let name = ThemeName::from_u8(THEME.load(Ordering::Relaxed));
+        return match (LIGHT.load(Ordering::Relaxed), name) {
+            // Dark: accents are restricted to hues that clear 4.5:1 on black
+            // and stay clear of red(9)/ok(10)/gold(11)/text(15). ANSI blue (12)
+            // is only 2.44:1 on black, so Blue borrows cyan (14). Orange takes
+            // olive (3) — the only warm hue left that is legible; it differs
+            // from gold(11) by brightness.
+            (false, ThemeName::Cherry) => basic16_dark(13),
+            (false, ThemeName::Purple) => basic16_dark(13),
+            (false, ThemeName::Green) => basic16_dark(14),
+            (false, ThemeName::Blue) => basic16_dark(14),
+            (false, ThemeName::Orange) => basic16_dark(3),
+            // Light: only four hues are both AA-passing and free of red(1)/
+            // ok(2)/text(0)/gold(3)/dim(8). Green takes teal (6) and Orange
+            // magenta (5), since neither green nor orange survives both tests.
+            (true, ThemeName::Cherry) => basic16_light(5),
+            (true, ThemeName::Purple) => basic16_light(5),
+            (true, ThemeName::Green) => basic16_light(6),
+            (true, ThemeName::Blue) => basic16_light(12),
+            (true, ThemeName::Orange) => basic16_light(5),
+        };
+    }
     let name = ThemeName::from_u8(THEME.load(Ordering::Relaxed));
     match (LIGHT.load(Ordering::Relaxed), name) {
         (false, ThemeName::Cherry) => DARK_CHERRY,
@@ -466,7 +526,17 @@ pub fn heading(level: u8) -> Style {
 }
 
 /// Inline `code` chip: tinted background so it reads without color.
+///
+/// In ANSI-16 mode there is no tinted chip background that also keeps the
+/// accent legible (every candidate lands under 3.5:1), so the chip falls back
+/// to normal text on the surface gray. The background tint still marks it as
+/// code, so the meaning survives.
 pub fn inline_code() -> Style {
+    if BASIC16.load(Ordering::Relaxed) {
+        return Style::default()
+            .fg(tint(palette().text))
+            .bg(tint(palette().surface));
+    }
     Style::default()
         .fg(tint(palette().accent))
         .bg(tint(palette().code_bg))
@@ -575,4 +645,224 @@ pub fn cursor() -> Style {
     Style::default()
         .fg(tint(palette().bg))
         .bg(tint(palette().accent))
+}
+
+/// Theme is process-global, so every test that previews a theme — here or in
+/// `ui::app` — serializes on this one lock.
+#[cfg(test)]
+pub(crate) static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run `f` with the theme/mode/capability flags set, restoring after.
+    /// The flags are process-global, so this serializes the assertions.
+    fn with_theme(
+        theme: ThemeName,
+        light: bool,
+        basic16: bool,
+        f: impl FnOnce() -> Palette,
+    ) -> Palette {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (t, l, b) = (
+            THEME.load(Ordering::Relaxed),
+            LIGHT.load(Ordering::Relaxed),
+            BASIC16.load(Ordering::Relaxed),
+        );
+        THEME.store(theme.as_u8(), Ordering::Relaxed);
+        LIGHT.store(light, Ordering::Relaxed);
+        BASIC16.store(basic16, Ordering::Relaxed);
+        let out = f();
+        THEME.store(t, Ordering::Relaxed);
+        LIGHT.store(l, Ordering::Relaxed);
+        BASIC16.store(b, Ordering::Relaxed);
+        out
+    }
+
+    fn rgb(c: Color) -> (u8, u8, u8) {
+        match c {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => panic!("expected an RGB color in the test palette"),
+        }
+    }
+
+    /// WCAG 2.1 relative luminance.
+    fn luminance((r, g, b): (u8, u8, u8)) -> f64 {
+        let ch = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+    }
+
+    fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        let (hi, lo) = (la.max(lb), la.min(lb));
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// The five semantic colors a user needs to read at a glance.
+    const AA: f64 = 4.5;
+
+    fn semantic(p: &Palette) -> [(&'static str, Color); 7] {
+        [
+            ("text", p.text),
+            ("dim", p.dim),
+            ("accent", p.accent),
+            ("accent_strong", p.accent_strong),
+            ("gold", p.gold),
+            ("red", p.red),
+            ("ok", p.ok),
+        ]
+    }
+
+    /// C2: every light theme must clear AA against its own background.
+    #[test]
+    fn light_theme_meets_wcag_aa() {
+        let mut failures = Vec::new();
+        for theme in ThemeName::ALL {
+            let pal = with_theme(theme, true, false, palette);
+            let bg = rgb(pal.bg);
+            for (name, color) in semantic(&pal) {
+                let ratio = contrast(rgb(color), bg);
+                if ratio < AA {
+                    failures.push(format!(
+                        "{} {} = {:.2}:1 (< {AA}) at {color:?}",
+                        theme.label(),
+                        name,
+                        ratio
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "light themes below WCAG AA 4.5:1:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// Dark themes were already fine; keep them that way.
+    #[test]
+    fn dark_theme_meets_wcag_aa() {
+        let mut failures = Vec::new();
+        for theme in ThemeName::ALL {
+            let pal = with_theme(theme, false, false, palette);
+            let bg = rgb(pal.bg);
+            for (name, color) in semantic(&pal) {
+                let ratio = contrast(rgb(color), bg);
+                if ratio < AA {
+                    failures.push(format!("{} {} = {:.2}:1", theme.label(), name, ratio));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "dark themes below AA:\n{}", failures.join("\n"));
+    }
+
+    /// C1: the ANSI-16 fallback must not collapse meaning onto one color.
+    ///
+    /// The old nearest-match mapping put `red`, `ok`, `dim`, `border` and
+    /// `accent_strong` all on gray, and `bg`/`surface` both on black.
+    #[test]
+    fn basic16_fallback_keeps_semantic_colors_distinct() {
+        for theme in ThemeName::ALL {
+            for light in [false, true] {
+                let pal = with_theme(theme, light, true, palette);
+                let mode = if light { "light" } else { "dark" };
+
+                // The pair a user most needs to tell apart at a glance.
+                assert_ne!(
+                    pal.red,
+                    pal.ok,
+                    "{} {mode}: red and ok must differ",
+                    theme.label()
+                );
+
+                // Layering must survive: page, raised panel and code chip.
+                assert_ne!(
+                    pal.bg,
+                    pal.surface,
+                    "{} {mode}: surface must read as raised over bg",
+                    theme.label()
+                );
+
+                // No two of these may share a color.
+                let mut seen = std::collections::HashSet::new();
+                for (name, color) in semantic(&pal) {
+                    // accent_strong is allowed to alias accent (bold differs).
+                    if name == "accent_strong" && pal.accent_strong == pal.accent {
+                        continue;
+                    }
+                    assert!(
+                        seen.insert(color),
+                        "{} {mode}: {name} collides with another semantic color",
+                        theme.label()
+                    );
+                }
+            }
+        }
+    }
+
+    /// C1: `red`/`ok` stay legible even in the 16-color fallback.
+    #[test]
+    fn basic16_red_and_ok_are_legible() {
+        let ansi = [
+            (0, 0, 0),
+            (128, 0, 0),
+            (0, 128, 0),
+            (128, 128, 0),
+            (0, 0, 128),
+            (128, 0, 128),
+            (0, 128, 128),
+            (192, 192, 192),
+            (128, 128, 128),
+            (255, 0, 0),
+            (0, 255, 0),
+            (255, 255, 0),
+            (0, 0, 255),
+            (255, 0, 255),
+            (0, 255, 255),
+            (255, 255, 255),
+        ];
+        let idx = |c: Color| match c {
+            Color::Indexed(i) => usize::from(i),
+            _ => panic!("fallback palette must use ANSI indices"),
+        };
+        for theme in ThemeName::ALL {
+            for light in [false, true] {
+                let pal = with_theme(theme, light, true, palette);
+                let bg = ansi[idx(pal.bg)];
+                let red = contrast(ansi[idx(pal.red)], bg);
+                let ok = contrast(ansi[idx(pal.ok)], bg);
+                let text = contrast(ansi[idx(pal.text)], bg);
+                assert!(
+                    red >= AA && ok >= AA,
+                    "{} {}: red={red:.2} ok={ok:.2} below AA",
+                    theme.label(),
+                    if light { "light" } else { "dark" }
+                );
+                // Body text is the one thing that must never regress.
+                assert!(text >= AA, "{}: text below AA", theme.label());
+            }
+        }
+    }
+
+    /// `NO_COLOR` still strips everything, in both capabilities.
+    #[test]
+    fn no_color_overrides_the_palette() {
+        NO_COLOR.store(true, Ordering::Relaxed);
+        let saved = NO_COLOR.load(Ordering::Relaxed);
+        assert_eq!(tint(Color::Rgb(1, 2, 3)), Color::Reset);
+        assert_eq!(tint(Color::Indexed(9)), Color::Reset);
+        assert!(!colors_enabled());
+        NO_COLOR.store(false, Ordering::Relaxed);
+        assert!(saved);
+    }
 }

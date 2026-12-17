@@ -13,7 +13,7 @@ use ratatui::{
 };
 
 use crate::settings::{PixyProfile, Settings};
-use crate::ui::{glyphs, theme};
+use crate::ui::{glyphs, textfield::TextField, theme};
 
 /// Number of user-profile fields; everything after them is the pixy page.
 const USER_FIELD_COUNT: usize = 6;
@@ -42,12 +42,8 @@ pub enum FormAction {
 /// Editable value of a single field.
 #[derive(Debug)]
 enum FieldValue {
-    /// Free text; `digits_only` restricts input to 0-9 (the age field).
-    Text {
-        buffer: String,
-        max_len: usize,
-        digits_only: bool,
-    },
+    /// Free text with a character cursor (Home/End/Left/Right/Delete work).
+    Text(TextField),
     /// Pick one of a fixed set of options with ← / →.
     Choice {
         options: Vec<String>,
@@ -77,10 +73,8 @@ pub struct OnboardingForm {
 impl OnboardingForm {
     /// Build the form, prefilled from whatever is already stored.
     pub fn new(settings: &Settings) -> Self {
-        let text = |value: Option<&str>, max_len: usize, digits_only: bool| FieldValue::Text {
-            buffer: value.unwrap_or("").to_string(),
-            max_len,
-            digits_only,
+        let text = |value: Option<&str>, max_len: usize, digits_only: bool| {
+            FieldValue::Text(TextField::with_digits(value.unwrap_or(""), max_len, digits_only))
         };
         let gender_selected = |value: Option<&str>| {
             value
@@ -188,50 +182,77 @@ impl OnboardingForm {
     }
 
     /// Apply one key press; returns what the event loop should do next.
+    ///
+    /// Navigation does not clear validation errors; only an edit does (H4).
     pub fn handle_key(&mut self, code: KeyCode) -> FormAction {
-        self.error = None;
-        match code {
+        let before = self.form_signature();
+        let action = match code {
             KeyCode::Esc => FormAction::Skipped,
             KeyCode::Tab | KeyCode::Down | KeyCode::Enter => self.advance(),
             KeyCode::BackTab | KeyCode::Up => {
                 self.focus = self.focus.saturating_sub(1);
                 FormAction::Continue
             }
-            KeyCode::Left => self.cycle(-1),
-            KeyCode::Right => self.cycle(1),
-            KeyCode::Backspace => {
-                if let FieldValue::Text { buffer, .. } = &mut self.fields[self.focus].value {
-                    buffer.pop();
+            KeyCode::Left => self.move_or_cycle(-1),
+            KeyCode::Right => self.move_or_cycle(1),
+            KeyCode::Home => {
+                if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
+                    tf.set_cursor(0);
                 }
                 FormAction::Continue
             }
-            KeyCode::Char(c) => self.insert(c),
-            _ => FormAction::Continue,
-        }
-    }
-
-    /// Insert a character into the focused text field (respecting the
-    /// digits-only rule and the length cap).
-    fn insert(&mut self, c: char) -> FormAction {
-        if let FieldValue::Text {
-            buffer,
-            max_len,
-            digits_only,
-        } = &mut self.fields[self.focus].value
-        {
-            let allowed = !*digits_only || c.is_ascii_digit();
-            if allowed && buffer.chars().count() < *max_len {
-                buffer.push(c);
+            KeyCode::End => {
+                if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
+                    tf.set_cursor(usize::MAX);
+                }
+                FormAction::Continue
             }
+            KeyCode::Backspace => {
+                if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
+                    tf.backspace();
+                }
+                FormAction::Continue
+            }
+            KeyCode::Delete => {
+                if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
+                    tf.delete();
+                }
+                FormAction::Continue
+            }
+            KeyCode::Char(c) => {
+                if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
+                    tf.insert(c);
+                }
+                FormAction::Continue
+            }
+            _ => FormAction::Continue,
+        };
+        if self.form_signature() != before {
+            self.error = None;
         }
-        FormAction::Continue
+        action
     }
 
-    /// Cycle the focused choice field; wraps around at both ends.
-    fn cycle(&mut self, delta: isize) -> FormAction {
-        if let FieldValue::Choice { options, selected } = &mut self.fields[self.focus].value {
-            let len = options.len() as isize;
-            *selected = (*selected as isize + delta).rem_euclid(len) as usize;
+    /// Signature of all field values, used to decide when an edit clears an error.
+    fn form_signature(&self) -> String {
+        self.fields
+            .iter()
+            .map(|f| match &f.value {
+                FieldValue::Text(tf) => tf.value().to_string(),
+                FieldValue::Choice { selected, .. } => format!("#{selected}"),
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    /// Left/Right: move the cursor inside text fields, cycle choice fields.
+    fn move_or_cycle(&mut self, delta: isize) -> FormAction {
+        match &mut self.fields[self.focus].value {
+            FieldValue::Text(tf) => tf.move_cursor(delta),
+            FieldValue::Choice { options, selected } => {
+                let len = options.len() as isize;
+                *selected = (*selected as isize + delta).rem_euclid(len) as usize;
+            }
         }
         FormAction::Continue
     }
@@ -267,8 +288,8 @@ impl OnboardingForm {
     fn build_settings(&self) -> Option<Settings> {
         let field_text = |i: usize| -> Option<String> {
             match &self.fields[i].value {
-                FieldValue::Text { buffer, .. } => {
-                    let trimmed = buffer.trim();
+                FieldValue::Text(tf) => {
+                    let trimmed = tf.trimmed();
                     (!trimmed.is_empty()).then(|| trimmed.to_string())
                 }
                 FieldValue::Choice { .. } => None,
@@ -309,7 +330,7 @@ impl OnboardingForm {
 /// fields are rendered, with a page indicator in the title.
 pub fn draw(frame: &mut Frame, area: Rect, form: &OnboardingForm) {
     let range = form.page_range();
-    let height = (range.len() as u16 + 5).min(area.height); // fields + blank + error + help + borders
+    let height = (range.len() as u16 + 6).min(area.height); // fields + blank + error + hint + help + borders
     let width = area.width.clamp(56, 72).min(area.width);
     let modal = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -334,18 +355,23 @@ pub fn draw(frame: &mut Frame, area: Rect, form: &OnboardingForm) {
         .border_type(BorderType::Rounded)
         .border_style(theme::modal_border());
 
-    let mut lines: Vec<Line> = range
-        .map(|i| field_line(&form.fields[i], i == form.focus))
-        .collect();
-    lines.push(Line::from(""));
+    // Error goes first (H4): on a short terminal the bottom is what clips.
+    let mut lines: Vec<Line> = Vec::new();
     if let Some(error) = &form.error {
         lines.push(Line::from(Span::styled(
             format!(" {error}"),
             theme::error_text(),
         )));
+        lines.push(Line::from(""));
     }
+    lines.extend(range.map(|i| field_line(&form.fields[i], i == form.focus)));
+    lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " Tab/↓ next · ↑/BackTab back · ←/→ choose · Enter save · Esc skip ",
+        " stored locally in ~/.pixy/settings.yaml · Esc to skip setup ",
+        theme::reasoning_gutter(),
+    )));
+    lines.push(Line::from(Span::styled(
+        " Tab/↓ next · ↑/BackTab back · ←/→ move/choose · Home/End · Enter save · Esc skip setup ",
         theme::reasoning_text(),
     )));
 
@@ -367,19 +393,39 @@ fn field_line(field: &Field, focused: bool) -> Line<'static> {
         Span::styled(format!("{}: ", field.label), row_style),
     ];
     match &field.value {
-        FieldValue::Text { buffer, .. } if buffer.is_empty() => {
-            spans.push(Span::styled(
-                field.placeholder.to_string(),
-                theme::tagline(),
-            ));
-            if focused {
-                spans.push(Span::styled("█".to_string(), theme::cursor()));
-            }
-        }
-        FieldValue::Text { buffer, .. } => {
-            spans.push(Span::styled(buffer.clone(), row_style));
-            if focused {
-                spans.push(Span::styled("█".to_string(), theme::cursor()));
+        FieldValue::Text(tf) => {
+            let buffer = tf.value().to_string();
+            let cursor = tf.cursor();
+            if buffer.is_empty() {
+                spans.push(Span::styled(
+                    field.placeholder.to_string(),
+                    theme::tagline(),
+                ));
+                if focused {
+                    spans.push(Span::styled("█".to_string(), theme::cursor()));
+                }
+            } else {
+                let chars: Vec<char> = buffer.chars().collect();
+                let cursor = cursor.min(chars.len());
+                spans.push(Span::styled(
+                    chars[..cursor].iter().collect::<String>(),
+                    row_style,
+                ));
+                let current: String = chars
+                    .get(cursor)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "█".to_string());
+                if focused {
+                    spans.push(Span::styled(current, theme::cursor()));
+                } else {
+                    spans.push(Span::styled(current, row_style));
+                }
+                if cursor < chars.len() {
+                    spans.push(Span::styled(
+                        chars[cursor + 1..].iter().collect::<String>(),
+                        row_style,
+                    ));
+                }
             }
         }
         FieldValue::Choice { options, selected } => {
@@ -456,16 +502,16 @@ mod tests {
         let mut form = OnboardingForm::new(&Settings::default());
         next_field(&mut form, 1); // focus = age
         typed(&mut form, "3ab0");
-        let FieldValue::Text { buffer, .. } = &form.fields[1].value else {
+        let FieldValue::Text(tf) = &form.fields[1].value else {
             panic!("age must be a text field");
         };
-        assert_eq!(buffer, "30"); // letters rejected, 3-char cap
-                                  // The cap really holds: fill to 3 digits, one more is rejected.
+        assert_eq!(tf.value(), "30"); // letters rejected, 3-char cap
+                                       // The cap really holds: fill to 3 digits, one more is rejected.
         typed(&mut form, "789");
-        let FieldValue::Text { buffer, .. } = &form.fields[1].value else {
+        let FieldValue::Text(tf) = &form.fields[1].value else {
             panic!("age must be a text field");
         };
-        assert_eq!(buffer, "307");
+        assert_eq!(tf.value(), "307");
     }
 
     #[test]
@@ -572,23 +618,23 @@ mod tests {
             ..Default::default()
         };
         let form = OnboardingForm::new(&existing);
-        let FieldValue::Text { buffer, .. } = &form.fields[0].value else {
+        let FieldValue::Text(tf) = &form.fields[0].value else {
             panic!("name must be a text field");
         };
-        assert_eq!(buffer, "Alex");
+        assert_eq!(tf.value(), "Alex");
         let FieldValue::Choice { options, selected } = &form.fields[2].value else {
             panic!("gender must be a choice field");
         };
         assert_eq!(options[*selected], "female");
         // Pixy page prefill:
-        let FieldValue::Text { buffer, .. } = &form.fields[6].value else {
+        let FieldValue::Text(tf) = &form.fields[6].value else {
             panic!("pixy age must be a text field");
         };
-        assert_eq!(buffer, "22");
-        let FieldValue::Text { buffer, .. } = &form.fields[10].value else {
+        assert_eq!(tf.value(), "22");
+        let FieldValue::Text(tf) = &form.fields[10].value else {
             panic!("pixy behavior must be a text field");
         };
-        assert_eq!(buffer, "chaotic");
+        assert_eq!(tf.value(), "chaotic");
     }
 
     /// Tab through all remaining fields from the current position and submit.

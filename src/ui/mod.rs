@@ -6,6 +6,7 @@ pub mod markdown;
 pub mod onboarding;
 pub mod preview;
 pub mod settings_dialog;
+pub mod textfield;
 pub mod theme;
 pub mod widgets;
 pub mod wrap;
