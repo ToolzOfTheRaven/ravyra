@@ -354,6 +354,7 @@ impl Worker {
     /// No artificial round limit: the loop runs until the model answers,
     /// the user cancels, or an error occurs.
     async fn streaming_conversation(&mut self) -> Result<()> {
+        let mut empty_visible_replies = 0usize;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -384,21 +385,37 @@ impl Worker {
 
             let Some(call) = turn.tool_call else {
                 let visible = visible_reply(&turn.content);
-                self.session.push("assistant", &visible)?;
-                if !visible.trim().is_empty() {
-                    let _ = self.events.send(UiEvent::Message { content: visible });
+                if visible.trim().is_empty() {
+                    empty_visible_replies += 1;
+                    self.session.push("assistant", "")?;
+                    if empty_visible_replies > 2 {
+                        let _ = self.events.send(UiEvent::Error(
+                            "model produced no visible answer after multiple retries".to_string(),
+                        ));
+                        return Ok(());
+                    }
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": "SYSTEM_NOTE: Your previous reply had no user-visible answer. Continue and provide the final answer (or the next tool call)."
+                    }))?;
+                    let _ = self.events.send(UiEvent::Note(
+                        "model returned no visible answer; requesting continuation".to_string(),
+                    ));
+                    continue;
                 }
+                self.session.push("assistant", &visible)?;
+                let _ = self.events.send(UiEvent::Message { content: visible });
                 return Ok(());
             };
+            empty_visible_replies = 0;
 
-            // Persist only user-visible assistant text; the tool block stays out of history.
-            let visible_turn = visible_reply(&turn.content);
-            if visible_turn.trim().is_empty() {
-                // Keep turn structure without leaking tool/thinking markup.
-                self.session.push("assistant", "")?;
-            } else {
-                self.session.push("assistant", &visible_turn)?;
-            }
+            // Persist assistant turn for model context: keep tool block, strip thinking markup.
+            // This is critical for the dev loop: the next model call must see the tool
+            // call it issued, followed by TOOL_RESULT, or it will lose track and stop.
+            let stored_turn = crate::llm::text_without_thinking(&turn.content)
+                .trim()
+                .to_string();
+            self.session.push("assistant", &stored_turn)?;
             let id = self.next_tool_id;
             self.next_tool_id += 1;
             let tool = call["tool"].as_str().unwrap_or("?").to_string();
@@ -428,17 +445,21 @@ impl Worker {
                 .and_then(|_| build_diff(&call, pre_content));
             let _ = self.events.send(UiEvent::ToolOutput {
                 id,
-                output,
+                output: if ok {
+                    format_tool_result_text(&tool, &call, &output)
+                } else {
+                    output
+                },
                 ok,
                 diff,
             });
 
             let result_json =
                 result.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
-            self.session.messages.push(json!({
+            self.session.push_message(json!({
                 "role": "user",
                 "content": format!("TOOL_RESULT: {result_json}"),
-            }));
+            }))?;
 
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -457,33 +478,44 @@ async fn conversation_loop(
     policy: Option<CompactionPolicy>,
 ) -> Result<()> {
     let never = AtomicBool::new(false);
+    let mut empty_visible_replies = 0usize;
     loop {
         compact_if_needed(client, &never, policy, session).await;
         let turn = client.chat(&session.messages, &never).await?;
 
         let Some(call) = turn.tool_call else {
             let visible = visible_reply(&turn.content);
-            session.push("assistant", &visible)?;
-            if !visible.trim().is_empty() {
-                println!("{visible}");
+            if visible.trim().is_empty() {
+                empty_visible_replies += 1;
+                session.push("assistant", "")?;
+                if empty_visible_replies > 2 {
+                    anyhow::bail!("model produced no visible answer after multiple retries");
+                }
+                session.push_message(json!({
+                    "role": "user",
+                    "content": "SYSTEM_NOTE: Your previous reply had no user-visible answer. Continue and provide the final answer (or the next tool call)."
+                }))?;
+                continue;
             }
+            session.push("assistant", &visible)?;
+            println!("{visible}");
             return Ok(());
         };
+        empty_visible_replies = 0;
 
-        let visible_turn = visible_reply(&turn.content);
-        if visible_turn.trim().is_empty() {
-            session.push("assistant", "")?;
-        } else {
-            session.push("assistant", &visible_turn)?;
-        }
+        // Persist assistant turn for model context: keep tool block, strip thinking markup.
+        let stored_turn = crate::llm::text_without_thinking(&turn.content)
+            .trim()
+            .to_string();
+        session.push("assistant", &stored_turn)?;
         let result = match tools::dispatch(ctx, &call).await {
             Ok(value) => value,
             Err(error) => json!({"ok": false, "error": error.to_string()}),
         };
-        session.messages.push(json!({
+        session.push_message(json!({
             "role": "user",
             "content": format!("TOOL_RESULT: {result}"),
-        }));
+        }))?;
     }
 }
 
@@ -531,23 +563,44 @@ async fn compact_if_needed(
 }
 
 /// Old/new text of a file edit/write, for diff rendering in the TUI.
-/// `old` must be the pre-mutation content captured before the tool ran.
-fn build_diff(call: &Value, old: Option<String>) -> Option<ToolDiff> {
+/// For edits this shows the actual replacement (old_string -> new_string).
+/// For writes it shows previous content (when overwriting) vs new content.
+fn build_diff(call: &Value, previous_content: Option<String>) -> Option<ToolDiff> {
     let tool = call["tool"].as_str()?;
     if !matches!(tool, "edit" | "write") {
         return None;
     }
     let path = call["file_path"].as_str()?.to_string();
-    let new = match tool {
-        "edit" => call["new_string"].as_str()?.to_string(),
-        "write" => call["content"].as_str()?.to_string(),
+    let (old, new) = match tool {
+        "edit" => {
+            if let (Some(old), Some(new)) =
+                (call["old_string"].as_str(), call["new_string"].as_str())
+            {
+                (old.to_string(), new.to_string())
+            } else if let Some(edits) = call["edits"].as_array() {
+                let mut olds = Vec::new();
+                let mut news = Vec::new();
+                for (i, e) in edits.iter().enumerate() {
+                    let o = e["old_string"].as_str().unwrap_or("");
+                    let n = e["new_string"].as_str().unwrap_or("");
+                    olds.push(format!("// edit {}\n{}", i + 1, o));
+                    news.push(format!("// edit {}\n{}", i + 1, n));
+                }
+                if olds.is_empty() {
+                    return None;
+                }
+                (olds.join("\n\n"), news.join("\n\n"))
+            } else {
+                return None;
+            }
+        }
+        "write" => (
+            previous_content.unwrap_or_default(),
+            call["content"].as_str()?.to_string(),
+        ),
         _ => return None,
     };
-    Some(ToolDiff {
-        path,
-        old: old.unwrap_or_default(),
-        new,
-    })
+    Some(ToolDiff { path, old, new })
 }
 
 /// Read a file's current content before a mutation tool runs (best-effort).
@@ -721,6 +774,28 @@ fn describe_tool(call: &Value) -> String {
         call["tool"].as_str().unwrap_or("?").to_string()
     } else {
         summary
+    }
+}
+
+/// Make tool result cards more verbose/readable for common mutation tools.
+fn format_tool_result_text(tool: &str, call: &Value, fallback: &str) -> String {
+    match tool {
+        "write" => {
+            let path = call["file_path"].as_str().unwrap_or("?");
+            let bytes = call["content"].as_str().map(|s| s.len()).unwrap_or(0);
+            format!(
+                "wrote {path} ({bytes} bytes)
+{fallback}"
+            )
+        }
+        "edit" => {
+            let path = call["file_path"].as_str().unwrap_or("?");
+            format!(
+                "edited {path}
+{fallback}"
+            )
+        }
+        _ => fallback.to_string(),
     }
 }
 

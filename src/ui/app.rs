@@ -418,7 +418,16 @@ impl App {
                     .push_str(&delta);
             }
             UiEvent::ToolStart { id, tool, summary } => {
-                self.flush_streaming(false);
+                // Drop raw streamed tool markup; keep only visible preamble text.
+                if let Some(buf) = self.streaming.take() {
+                    let visible = crate::llm::visible_reply(&buf.text);
+                    if !visible.trim().is_empty() {
+                        self.transcript.push(TranscriptItem::Assistant {
+                            content: visible,
+                            cancelled: false,
+                        });
+                    }
+                }
                 self.tool_timers.insert(id, Instant::now());
                 self.transcript.push(TranscriptItem::Tool(ToolCard {
                     id,
@@ -1856,27 +1865,73 @@ impl App {
         if let Some(result) = Self::card_result_spans(card, width) {
             lines.push(Self::card_row(&box_, width, result));
         }
-        if !card.expanded {
-            let hidden = card.output.lines().count();
-            if hidden > 3 {
+        if card.status == ToolStatus::Running && !card.output.is_empty() {
+            for line in card.output.lines().take(2) {
                 lines.push(Self::card_row(
                     &box_,
                     width,
                     vec![Span::styled(
-                        format!("… {hidden} lines hidden — `e` to expand"),
+                        truncate_chars(line, width.saturating_sub(4)),
                         theme::tool_text(),
                     )],
                 ));
             }
-            if card.diff.is_some() {
-                lines.push(Self::card_row(
-                    &box_,
-                    width,
-                    vec![Span::styled(
-                        "… full file preview — `^O` to open".to_string(),
-                        theme::tool_text(),
-                    )],
-                ));
+        }
+        if !card.expanded {
+            if let Some(diff) = &card.diff {
+                for line in diff.old.lines().take(6) {
+                    lines.push(Self::card_row(
+                        &box_,
+                        width,
+                        vec![Span::styled(
+                            format!("−{}", truncate_chars(line, width.saturating_sub(5))),
+                            theme::error_text(),
+                        )],
+                    ));
+                }
+                for line in diff.new.lines().take(10) {
+                    lines.push(Self::card_row(
+                        &box_,
+                        width,
+                        vec![Span::styled(
+                            format!("+{}", truncate_chars(line, width.saturating_sub(5))),
+                            theme::ok_text(),
+                        )],
+                    ));
+                }
+                let total_new = diff.new.lines().count();
+                let total_old = diff.old.lines().count();
+                if total_new > 10 || total_old > 6 {
+                    lines.push(Self::card_row(
+                        &box_,
+                        width,
+                        vec![Span::styled(
+                            format!("… diff truncated (old {total_old}, new {total_new}) — `e` expand, `^O` full syntax-highlighted preview"),
+                            theme::tool_text(),
+                        )],
+                    ));
+                } else {
+                    lines.push(Self::card_row(
+                        &box_,
+                        width,
+                        vec![Span::styled(
+                            "`e` expand · `^O` full syntax-highlighted preview".to_string(),
+                            theme::tool_text(),
+                        )],
+                    ));
+                }
+            } else {
+                let hidden = card.output.lines().count();
+                if hidden > 6 {
+                    lines.push(Self::card_row(
+                        &box_,
+                        width,
+                        vec![Span::styled(
+                            format!("… {hidden} output lines total — `e` to expand"),
+                            theme::tool_text(),
+                        )],
+                    ));
+                }
             }
             lines.push(bottom);
             return lines;
@@ -1903,7 +1958,7 @@ impl App {
                     )],
                 ));
             }
-            for line in diff.new.lines().take(20) {
+            for line in diff.new.lines().take(40) {
                 lines.push(Self::card_row(
                     &box_,
                     width,
@@ -1913,13 +1968,17 @@ impl App {
                     )],
                 ));
             }
-            let total = diff.new.lines().count();
-            if total > 20 {
+            let total_new = diff.new.lines().count();
+            let total_old = diff.old.lines().count();
+            if total_new > 40 || total_old > 20 {
                 lines.push(Self::card_row(
                     &box_,
                     width,
                     vec![Span::styled(
-                        format!("… {} more lines — `^O` for the full preview", total - 20),
+                        format!(
+                            "… diff truncated (old {} lines, new {} lines) — `^O` for full preview",
+                            total_old, total_new
+                        ),
                         theme::tool_text(),
                     )],
                 ));
