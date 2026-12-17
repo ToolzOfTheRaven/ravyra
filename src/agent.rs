@@ -134,6 +134,30 @@ pub fn init_session(config: &Config) -> Result<Session> {
     Ok(session)
 }
 
+/// Per-session compaction state.
+///
+/// Review Bug 1: if a compaction leaves usage at or above the trigger line,
+/// the trigger fires again next round, compacts again, and frees nothing —
+/// a paid-for loop with no progress. Once that happens the gate closes for
+/// the rest of the session and the user is told to start a new one.
+#[derive(Default)]
+struct CompactionGate {
+    exhausted: bool,
+}
+
+impl CompactionGate {
+    /// Close the gate. Returns `true` only on the first call, so the caller
+    /// can warn the user exactly once instead of every round.
+    fn give_up(&mut self) -> bool {
+        if self.exhausted {
+            false
+        } else {
+            self.exhausted = true;
+            true
+        }
+    }
+}
+
 /// Shared state for one interactive worker lifetime.
 struct Worker {
     client: LlmClient,
@@ -145,6 +169,8 @@ struct Worker {
     /// Planning mode: when on, every model call gets the planning
     /// instructions plus a fresh PLAN.md reminder (transient, not persisted).
     plan_mode: bool,
+    /// Compaction give-up state for this session (Review Bug 1).
+    compaction_gate: CompactionGate,
     events: mpsc::UnboundedSender<UiEvent>,
     cancel: Arc<AtomicBool>,
     next_tool_id: u64,
@@ -165,6 +191,7 @@ pub async fn worker(
         session,
         policy: CompactionPolicy::for_window(context_window),
         plan_mode: false,
+        compaction_gate: CompactionGate::default(),
         events,
         cancel: Arc::new(AtomicBool::new(false)),
         next_tool_id: 1,
@@ -385,21 +412,36 @@ impl Worker {
                 let _ = self.events.send(UiEvent::Cancelled);
                 return Ok(());
             }
-            if let Some(outcome) =
-                compact_if_needed(&self.client, &self.cancel, self.policy, &mut self.session).await
+            if let Some(outcome) = compact_if_needed(
+                &self.client,
+                &self.cancel,
+                self.policy,
+                &mut self.session,
+                &mut self.compaction_gate,
+            )
+            .await
             {
+                let exhausted = self.compaction_gate.exhausted;
                 let _ = self.events.send(UiEvent::Compacted {
                     tokens_freed: outcome.tokens_freed,
                     note: outcome.note,
                 });
+                if exhausted {
+                    let _ = self.events.send(UiEvent::Note(
+                        "compaction could not free enough context — this session is full. \
+                         Start a new session to continue."
+                            .to_string(),
+                    ));
+                }
             }
             let stream_events = self.events.clone();
             let cancel = self.cancel.clone();
             let request_messages = self.request_messages();
-            // Report the true prompt size for this call. Measured on the
-            // request payload itself (including the transient plan reminder),
-            // so the header meter and the compaction trigger agree with what
-            // the server actually receives.
+            // Report the size of this call's payload, including the transient
+            // plan reminder. Note (Review Bug 5): the compaction trigger counts
+            // `session.messages`, which does not contain the reminder, so in
+            // plan mode the meter can read slightly higher than the number the
+            // trigger uses.
             let _ = self.events.send(UiEvent::ContextUsage {
                 tokens: count_tokens(&request_messages),
             });
@@ -511,8 +553,9 @@ async fn conversation_loop(
 ) -> Result<()> {
     let never = AtomicBool::new(false);
     let mut empty_visible_replies = 0usize;
+    let mut gate = CompactionGate::default();
     loop {
-        compact_if_needed(client, &never, policy, session).await;
+        compact_if_needed(client, &never, policy, session, &mut gate).await;
         let turn = client.chat(&session.messages, &never).await?;
 
         let Some(call) = turn.tool_call else {
@@ -562,8 +605,12 @@ async fn compact_if_needed(
     cancel: &AtomicBool,
     policy: Option<CompactionPolicy>,
     session: &mut Session,
+    gate: &mut CompactionGate,
 ) -> Option<CompactionOutcome> {
     let policy = policy?;
+    if gate.exhausted {
+        return None;
+    }
     if !policy.should_compact(count_tokens(&session.messages)) {
         return None;
     }
@@ -586,11 +633,38 @@ async fn compact_if_needed(
     )
     .await;
     match outcome {
-        Ok(outcome) => Some(outcome),
+        Ok(outcome) => Some(settle_compaction(policy, &session.messages, gate, outcome)),
         Err(error) => {
             eprintln!("compaction skipped (pipeline error): {error:#}");
             None
         }
+    }
+}
+
+/// Decide what a finished compaction means for this session (Review Bug 1).
+///
+/// If usage is still at the trigger line the next round would pay for another
+/// summarizer call and free nothing — the loop would run forever with no
+/// progress. So the gate closes and the outcome says so. Returns the outcome
+/// to display; `gate.exhausted` is true once the session is declared full.
+fn settle_compaction(
+    policy: CompactionPolicy,
+    messages: &[Value],
+    gate: &mut CompactionGate,
+    outcome: CompactionOutcome,
+) -> CompactionOutcome {
+    if !policy.should_compact(count_tokens(messages)) {
+        return outcome;
+    }
+    if gate.give_up() {
+        eprintln!("compaction exhausted: still at/above the trigger line after compaction");
+    }
+    CompactionOutcome {
+        tokens_freed: outcome.tokens_freed,
+        note: format!(
+            "{} — still at the trigger line; compaction disabled for this session",
+            outcome.note
+        ),
     }
 }
 
@@ -1013,6 +1087,9 @@ mod tests {
     use super::*;
     /// Double quote, for test strings that need one without escaping.
     const DQ: &str = "\"";
+    /// An 8-section summary that satisfies `check_summary_contract`, so the
+    /// contract-retry path is not what a test is counting.
+    const CONTRACT_VALID_SUMMARY: &str = "1. OBJECTIVE: fix the build\n2. ENVIRONMENT: cwd /repo\n3. STATE: nothing done\n4. DECISIONS: none\n5. ERRORS & LESSONS: none\n6. USER FACTS: none\n7. NEXT STEP: continue\n8. OPEN QUESTIONS: none";
 
     use crate::settings::Settings;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1221,6 +1298,97 @@ mod tests {
         let message = system_message(&config);
         let content = message["content"].as_str().unwrap();
         assert!(!content.contains("Durable memory"));
+    }
+
+    /// Review Bug 1: a compaction that leaves usage at the trigger line must
+    /// close the gate, so the tool loop stops paying for summarizer calls that
+    /// free nothing. Before, the trigger re-fired every round, forever.
+    #[tokio::test]
+    async fn compaction_stops_when_it_cannot_free_enough() {
+        let (config, dir) = temp_config();
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        let mut session = init_session(&config).unwrap();
+        // A system prompt that alone sits above the trigger line: no summary can
+        // shrink it, so every compaction is a no-op and the trigger re-fires.
+        let huge = "x".repeat((policy.trigger_hi + 1) * 4);
+        session.messages[0]["content"] = json!(huge);
+        session.push("user", "keep going").unwrap();
+        session.push("assistant", "ok").unwrap();
+        let mut gate = CompactionGate::default();
+        let transcript = dir.join("session.jsonl");
+
+        // The summarizer counts its calls: a looping implementation would be
+        // called once per round.
+        let calls = AtomicU32::new(0);
+        let mut rounds_without_compaction = 0usize;
+        for _round in 0..5 {
+            if gate.exhausted {
+                rounds_without_compaction += 1;
+                continue;
+            }
+            if !policy.should_compact(count_tokens(&session.messages)) {
+                rounds_without_compaction += 1;
+                continue;
+            }
+            let outcome = compact_session(
+                &mut compaction::SessionView {
+                    transcript_path: &transcript,
+                    messages: &mut session.messages,
+                },
+                &policy,
+                |_prompt: String| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(CONTRACT_VALID_SUMMARY.to_string()))
+                },
+            )
+            .await
+            .unwrap();
+            let settled = settle_compaction(policy, &session.messages, &mut gate, outcome);
+            assert!(
+                settled
+                    .note
+                    .contains("compaction disabled for this session"),
+                "the outcome says the session is full: {}",
+                settled.note
+            );
+        }
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "exactly one summarizer call, not one per round"
+        );
+        assert!(gate.exhausted, "the gate is closed");
+        assert_eq!(
+            rounds_without_compaction, 4,
+            "rounds 2..5 skip the pipeline"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compaction that *does* get under the trigger line leaves the gate open,
+    /// so later compactions still happen.
+    #[test]
+    fn compaction_that_helps_keeps_the_gate_open() {
+        let policy = CompactionPolicy::for_window(131_072).unwrap();
+        let mut gate = CompactionGate::default();
+        let below = vec![json!({"role": "user", "content": "small"})];
+        let outcome = settle_compaction(
+            policy,
+            &below,
+            &mut gate,
+            CompactionOutcome {
+                tokens_freed: 5_000,
+                note: "llm summary".to_string(),
+            },
+        );
+        assert!(!gate.exhausted);
+        assert_eq!(outcome.tokens_freed, 5_000);
+        assert!(
+            !outcome.note.contains("disabled"),
+            "no give-up note: {}",
+            outcome.note
+        );
     }
 
     #[test]
