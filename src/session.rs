@@ -23,7 +23,6 @@ pub struct Session {
     path: PathBuf,
     /// Canonical working directory this session belongs to.
     workdir: PathBuf,
-    created_at: u64,
     pub messages: Vec<Value>,
 }
 
@@ -94,7 +93,6 @@ impl Session {
                     return Ok(Self {
                         path,
                         workdir: config.workdir.clone(),
-                        created_at,
                         messages: Vec::new(),
                     });
                 }
@@ -136,7 +134,6 @@ impl Session {
         Ok(Self {
             path: path.to_path_buf(),
             workdir: PathBuf::from(raw_workdir),
-            created_at: meta["created_at"].as_u64().unwrap_or(0),
             messages,
         })
     }
@@ -212,32 +209,6 @@ impl Session {
     pub fn transcript_path(&self) -> &Path {
         &self.path
     }
-}
-
-/// First meaningful user line, shortened for the picker. Tool results and
-/// injected compaction summaries are not useful previews.
-fn preview_messages(messages: &[Value]) -> String {
-    messages
-        .iter()
-        .find(|message| {
-            message["role"] == json!("user")
-                && message_text(message.get("content")).is_some_and(|text| {
-                    !text.starts_with("TOOL_RESULT: ")
-                        && !text.starts_with(crate::compaction::SUMMARY_PREFIX)
-                })
-        })
-        .and_then(|message| message_text(message.get("content")))
-        .map(|text| {
-            let line = text.lines().next().unwrap_or("");
-            let mut chars = line.chars();
-            let head: String = chars.by_ref().take(48).collect();
-            if chars.next().is_some() {
-                format!("{head}…")
-            } else {
-                head
-            }
-        })
-        .unwrap_or_else(|| "(no messages)".to_string())
 }
 
 /// Extract plain text from a message content value (string or multimodal parts).

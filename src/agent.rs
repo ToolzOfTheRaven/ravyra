@@ -17,7 +17,7 @@ use crate::compaction::{
     self, compact_session, count_tokens, CompactionOutcome, CompactionPolicy, SessionView,
 };
 use crate::config::Config;
-use crate::llm::{text_without_tool_call, tool_args_summary_of, visible_reply, LlmClient};
+use crate::llm::{tool_args_summary_of, visible_reply, LlmClient};
 use crate::memory;
 use crate::models::{ModelConfig, VisionMode};
 use crate::prompt::system_prompt;
