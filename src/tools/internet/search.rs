@@ -382,10 +382,7 @@ fn dedupe_results(results: Vec<SearchResult>) -> Vec<SearchResult> {
     let mut unique: Vec<SearchResult> = Vec::new();
     for result in results {
         let lowered = result.url.to_lowercase();
-        let stem = lowered
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(&lowered);
+        let stem = lowered.split(['?', '#']).next().unwrap_or(&lowered);
         let key = stem.trim_end_matches('/').to_string();
         if seen.insert(key) {
             unique.push(result);
