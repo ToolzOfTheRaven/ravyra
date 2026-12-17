@@ -130,9 +130,13 @@ impl ModelDialog {
     }
 
     /// Apply one key press; returns what the event loop should do next.
+    ///
+    /// The error survives navigation: it is cleared only when a field's value
+    /// actually changed, so arrow-keying through the form can't dismiss a
+    /// validation message before it has been read (review H4).
     pub fn handle_key(&mut self, code: KeyCode) -> DialogAction {
-        self.error = None;
-        match code {
+        let before = self.form_signature();
+        let action = match code {
             KeyCode::Esc => DialogAction::Cancelled,
             KeyCode::Tab | KeyCode::Down | KeyCode::Enter => self.advance(),
             KeyCode::BackTab | KeyCode::Up => {
@@ -180,7 +184,24 @@ impl ModelDialog {
                 DialogAction::Continue
             }
             _ => DialogAction::Continue,
+        };
+        if self.form_signature() != before {
+            self.error = None;
         }
+        action
+    }
+
+    /// Concatenated value of every field — the signature an edit must change
+    /// before a validation error counts as addressed.
+    fn form_signature(&self) -> String {
+        self.fields
+            .iter()
+            .map(|field| match &field.value {
+                FieldValue::Text { buffer, .. } => buffer.clone(),
+                FieldValue::Choice { selected, .. } => format!("#{selected}"),
+            })
+            .collect::<Vec<_>>()
+            .join("|")
     }
 
     /// Move the text cursor, or cycle a choice field.
@@ -293,10 +314,17 @@ impl ThemesDialog {
 ///
 /// The list is built by `Session::list_for_workdir`, so only sessions whose
 /// stored working directory matches the current folder ever appear here.
+/// Long lists scroll: `set_visible_rows` tells the picker how many rows fit,
+/// and the selection window (with PageUp/PageDown/Home/End) keeps the
+/// highlighted entry visible so nothing below the fold is unreachable (H2).
 #[derive(Debug)]
 pub struct SessionPicker {
     sessions: Vec<SessionInfo>,
     selected: usize,
+    /// Index of the first visible row in the scroll window.
+    scroll: usize,
+    /// Rows visible at once, refreshed by the draw pass.
+    visible_rows: usize,
 }
 
 impl SessionPicker {
@@ -304,7 +332,37 @@ impl SessionPicker {
         Self {
             sessions,
             selected: 0,
+            scroll: 0,
+            visible_rows: 1,
         }
+    }
+
+    /// Tell the picker how many list rows fit on screen (called by draw),
+    /// then re-fit the scroll window to the selection.
+    pub fn set_visible_rows(&mut self, rows: usize) {
+        self.visible_rows = rows.max(1);
+        self.fit_scroll();
+    }
+
+    /// Keep the selected row inside the `[scroll, scroll + visible)` window.
+    fn fit_scroll(&mut self) {
+        let visible = self.visible_rows.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + visible {
+            self.scroll = self.selected + 1 - visible;
+        }
+    }
+
+    /// Move the selection and keep the window in sync.
+    fn select(&mut self, target: usize) {
+        self.selected = target.min(self.sessions.len().saturating_sub(1));
+        self.fit_scroll();
+    }
+
+    /// Page size for PageUp/PageDown: one screenful.
+    fn page(&self) -> usize {
+        self.visible_rows.max(1)
     }
 
     /// Apply one key press; Enter asks the app to load the highlighted session.
@@ -312,11 +370,27 @@ impl SessionPicker {
         match code {
             KeyCode::Esc => DialogAction::Cancelled,
             KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
-                self.selected = self.selected.saturating_sub(1);
+                self.select(self.selected.saturating_sub(1));
                 DialogAction::Continue
             }
             KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
-                self.selected = (self.selected + 1).min(self.sessions.len().saturating_sub(1));
+                self.select(self.selected + 1);
+                DialogAction::Continue
+            }
+            KeyCode::PageUp => {
+                self.select(self.selected.saturating_sub(self.page()));
+                DialogAction::Continue
+            }
+            KeyCode::PageDown => {
+                self.select(self.selected + self.page());
+                DialogAction::Continue
+            }
+            KeyCode::Home => {
+                self.select(0);
+                DialogAction::Continue
+            }
+            KeyCode::End => {
+                self.select(usize::MAX);
                 DialogAction::Continue
             }
             KeyCode::Enter => self
@@ -329,11 +403,27 @@ impl SessionPicker {
         }
     }
 
+    /// Title with a position indicator (`sessions 3/17`) so an overflowing
+    /// list is visibly not the whole list.
+    pub fn title(&self) -> String {
+        if self.sessions.is_empty() {
+            " sessions ".to_string()
+        } else {
+            format!(
+                " sessions {}/{} ",
+                self.selected + 1,
+                self.sessions.len()
+            )
+        }
+    }
+
     fn rows(&self) -> Vec<Line<'static>> {
-        self.sessions
+        let end = (self.scroll + self.visible_rows).min(self.sessions.len());
+        self.sessions[self.scroll..end]
             .iter()
             .enumerate()
-            .map(|(i, session)| {
+            .map(|(offset, session)| {
+                let i = self.scroll + offset;
                 let active = i == self.selected;
                 let style = if active {
                     theme::palette_selected()
@@ -376,7 +466,10 @@ impl SettingsDialog {
     }
 
     /// Draw the dialog centered over `area` (the chat pane).
-    pub fn draw(&self, frame: &mut Frame, area: Rect) {
+    ///
+    /// Takes `&mut self` because the session picker refreshes its viewport
+    /// size here before choosing which rows to draw.
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
         match self {
             Self::Model(form) => draw_modal(
                 frame,
@@ -392,32 +485,42 @@ impl SettingsDialog {
                 form.rows(),
                 " ←/→ preview · Enter save · Esc cancel ",
             ),
-            Self::Sessions(form) => draw_modal(
-                frame,
-                area,
-                " sessions for this folder ",
-                form.rows(),
-                " ↑/↓ choose · Enter resume · Esc cancel ",
-            ),
+            Self::Sessions(form) => {
+                // Reserve two border rows plus the help line; whatever is
+                // left is the list budget the picker scrolls within.
+                let budget = area.height.saturating_sub(3) as usize;
+                form.set_visible_rows(budget);
+                draw_modal(
+                    frame,
+                    area,
+                    &form.title(),
+                    form.rows(),
+                    " ↑/↓ choose · PgUp/PgDn/Home/End page · Enter resume · Esc cancel ",
+                );
+            }
         }
     }
 }
 
 impl ModelDialog {
     fn rows(&self) -> Vec<Line<'static>> {
-        let mut rows: Vec<Line<'static>> = self
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(i, field)| field_line(field, i == self.focus))
-            .collect();
-        rows.push(Line::from(""));
+        // The error leads the modal, not trails it: on a short terminal the
+        // trailing slot is exactly what gets clipped below the fold (H4).
+        let mut rows: Vec<Line<'static>> = Vec::new();
         if let Some(error) = &self.error {
             rows.push(Line::from(Span::styled(
                 format!(" {error}"),
                 theme::error_text(),
             )));
+            rows.push(Line::from(""));
         }
+        rows.extend(
+            self.fields
+                .iter()
+                .enumerate()
+                .map(|(i, field)| field_line(field, i == self.focus)),
+        );
+        rows.push(Line::from(""));
         rows.push(Line::from(Span::styled(
             " local models only · saved to ~/.pixy/models.yaml ",
             theme::reasoning_gutter(),
@@ -664,13 +767,64 @@ mod tests {
     fn draw_renders_all_dialogs_without_panicking() {
         use ratatui::backend::TestBackend;
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test backend");
-        let model = SettingsDialog::Model(ModelDialog::new(&cfg()));
-        let themes = SettingsDialog::Themes(ThemesDialog::new(theme::ThemeName::Cherry));
-        let sessions = SettingsDialog::Sessions(SessionPicker::new(vec![session("session-100")]));
-        for dialog in [&model, &themes, &sessions] {
+        let mut dialogs = [
+            SettingsDialog::Model(ModelDialog::new(&cfg())),
+            SettingsDialog::Themes(ThemesDialog::new(theme::ThemeName::Cherry)),
+            SettingsDialog::Sessions(SessionPicker::new(vec![session("session-100")])),
+        ];
+        for dialog in dialogs.iter_mut() {
             terminal
                 .draw(|frame| dialog.draw(frame, frame.area()))
                 .expect("dialog draw must not panic");
         }
+    }
+
+    /// H4: navigation must not dismiss a validation error; editing a value
+    /// must.
+    #[test]
+    fn model_dialog_error_survives_navigation_until_an_edit() {
+        let mut dialog = ModelDialog::new(&ModelConfig::new(
+            "https://api.example.com/v1",
+            "local-model",
+            ThinkingMode::Off,
+        ));
+        for _ in 0..4 {
+            dialog.handle_key(KeyCode::Enter);
+        }
+        assert!(dialog.error.is_some(), "submit must have failed");
+        // Focus rests on the last (choice) field; step back to the model
+        // text field. Focus changes and cursor moves alone must not clear.
+        dialog.handle_key(KeyCode::Up);
+        dialog.handle_key(KeyCode::Up);
+        dialog.handle_key(KeyCode::Right);
+        dialog.handle_key(KeyCode::Home);
+        assert!(dialog.error.is_some(), "navigation must not clear the error");
+        dialog.handle_key(KeyCode::Char('X')); // a real edit
+        assert!(dialog.error.is_none(), "editing a value must clear the error");
+    }
+
+    /// H2: a long session list is reachable — PageDown/End scroll the window
+    /// so the selection stays visible.
+    #[test]
+    fn session_picker_scrolls_to_reach_rows_below_the_fold() {
+        let many: Vec<SessionInfo> = (0..20).map(|i| session(&format!("session-{i}"))).collect();
+        let mut picker = SessionPicker::new(many);
+        picker.set_visible_rows(4);
+        for _ in 0..6 {
+            picker.handle_key(KeyCode::Down);
+        }
+        assert_eq!(picker.selected, 6);
+        assert!(picker.scroll > 0, "the window must follow the selection");
+        picker.handle_key(KeyCode::PageUp);
+        assert_eq!(picker.selected, 2);
+        picker.handle_key(KeyCode::End);
+        assert_eq!(picker.selected, 19);
+        picker.handle_key(KeyCode::Home);
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.scroll, 0);
+        assert!(matches!(
+            picker.handle_key(KeyCode::Enter),
+            DialogAction::Restore(first) if first.id == "session-0"
+        ));
     }
 }

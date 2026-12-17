@@ -117,17 +117,17 @@ pub fn pill() -> &'static str {
 
 /// Attachment chip glyph (bracketed-paste became a chip, §7).
 pub fn clip() -> &'static str {
-    pick("📎", "[attach]")
+    pick("⌲", "[attach]")
 }
 
 /// "Path copied to clipboard" note glyph.
 pub fn copied() -> &'static str {
-    pick("📋", "copied:")
+    pick("⎘", "copied:")
 }
 
 /// "Path link" note glyph.
 pub fn link() -> &'static str {
-    pick("🔗", "link:")
+    pick("⛓", "link:")
 }
 
 /// Pixy's label heart.
@@ -162,7 +162,7 @@ pub fn dot() -> &'static str {
 
 /// Queued-message glyph (hourglass) for the status bar.
 pub fn queued_msg() -> &'static str {
-    pick("⏳", "queue:")
+    pick("◷", "queue:")
 }
 
 /// User-message marker glyph.
