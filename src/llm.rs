@@ -412,6 +412,24 @@ fn locate_tool_block(content: &str) -> Option<(usize, ToolBlockKind)> {
     candidates.into_iter().flatten().min_by_key(|(pos, _)| *pos)
 }
 
+/// Byte offset in `after_marker` (the text right after a block's opening
+/// marker) where a block of `kind` ends — just past its closer — or `None`
+/// when the block never closes. For fence blocks the closer is searched only
+/// after the end of the balanced JSON object, so literal ``` fences inside
+/// string values (e.g. markdown file content) do not end the block early.
+fn block_body_end(after_marker: &str, kind: ToolBlockKind) -> Option<usize> {
+    let closer = kind.closer();
+    let search_from = match kind {
+        ToolBlockKind::Fence => json_object_span(after_marker)
+            .map(|(_, end)| end + 1)
+            .unwrap_or(0),
+        _ => 0,
+    };
+    after_marker[search_from..]
+        .find(closer)
+        .map(|rel| search_from + rel + closer.len())
+}
+
 /// Remove every tool-call block (fence or tag style, closed or still
 /// streaming), keeping only visible prose. An unclosed block at the end is
 /// dropped entirely so partial payloads never reach the transcript.
@@ -421,8 +439,8 @@ pub fn text_without_tool_call(content: &str) -> String {
     while let Some((start, kind)) = locate_tool_block(rest) {
         result.push_str(&rest[..start]);
         let after_marker = &rest[start + kind.marker().len()..];
-        rest = match after_marker.find(kind.closer()) {
-            Some(rel) => &after_marker[rel + kind.closer().len()..],
+        rest = match block_body_end(after_marker, kind) {
+            Some(end) => &after_marker[end..],
             None => "",
         };
     }
@@ -481,10 +499,10 @@ pub fn split_tool_block(content: &str) -> (String, Option<String>) {
         ToolBlockKind::Wrapper => start + WRAPPER_OPEN.len(),
     };
     let after_marker = &content[body_start..];
-    let (body, tail) = match after_marker.find(kind.closer()) {
-        Some(rel) => (
-            &after_marker[..rel],
-            &after_marker[rel + kind.closer().len()..],
+    let (body, tail) = match block_body_end(after_marker, kind) {
+        Some(end) => (
+            &after_marker[..end - kind.closer().len()],
+            &after_marker[end..],
         ),
         None => (after_marker, ""),
     };
@@ -731,13 +749,77 @@ fn one_line_truncated(text: &str, max: usize) -> String {
 fn extract_tool_call(content: &str) -> Option<Value> {
     if let Some(start) = content.find(TOOL_FENCE) {
         let body = &content[start + TOOL_FENCE.len()..];
+        // Prefer the balanced-object scan: the JSON string values may contain
+        // literal ``` fences (writing markdown files), which would otherwise
+        // truncate the block at the first inner fence.
+        if let Some(object) = json_object_in(body) {
+            if let Some(value) = parse_lenient_json(object) {
+                return Some(value);
+            }
+        }
+        // Fallback for bodies without a closed object: strict region up to the
+        // next fence (covers trailing text between object and closer).
         if let Some(end) = body.find("```") {
-            if let Ok(value) = serde_json::from_str::<Value>(body[..end].trim()) {
+            if let Some(value) = parse_lenient_json(body[..end].trim()) {
                 return Some(value);
             }
         }
     }
     extract_tag_tool_call(content).or_else(|| extract_wrapper_tool_call(content))
+}
+
+/// Parse JSON tolerating raw control characters (literal newlines/tabs) inside
+/// string values — a common model deviation when embedding multi-line file
+/// content. Strict parse first; on failure, escape the raw control bytes and
+/// retry. `None` only when the text is genuinely not a JSON object.
+fn parse_lenient_json(text: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return Some(value);
+    }
+    let repaired = escape_control_chars_in_strings(text);
+    serde_json::from_str::<Value>(&repaired).ok()
+}
+
+/// Rewrite raw control characters (bytes < 0x20) inside JSON string literals
+/// as their escape sequences, leaving everything outside strings untouched.
+fn escape_control_chars_in_strings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '\\' if in_string => {
+                escaped = true;
+                out.push(ch);
+            }
+            '"' => {
+                in_string = !in_string;
+                out.push(ch);
+            }
+            c if in_string && (c as u32) < 0x20 => {
+                for byte in escape_replacement(c).as_bytes() {
+                    out.push(*byte as char);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// JSON escape text for one raw control character.
+fn escape_replacement(c: char) -> String {
+    match c {
+        '\n' => "\\n".to_string(),
+        '\r' => "\\r".to_string(),
+        '\t' => "\\t".to_string(),
+        other => format!("\\u{:04x}", other as u32),
+    }
 }
 
 /// Parse a complete tag-style block into the harness tool-call JSON shape.
@@ -762,7 +844,7 @@ fn extract_tag_tool_call(content: &str) -> Option<Value> {
     }
     // Raw-JSON body: the object may carry the real tool name itself.
     if let Some(object) = json_object_in(inner) {
-        if let Ok(mut value) = serde_json::from_str::<Value>(object) {
+        if let Some(mut value) = parse_lenient_json(object) {
             if value.get("tool").and_then(Value::as_str).is_none() {
                 value["tool"] = json!(name);
             }
@@ -804,16 +886,17 @@ fn extract_wrapper_tool_call(content: &str) -> Option<Value> {
     let after_open = &content[start + WRAPPER_OPEN.len()..];
     let end = after_open.find(WRAPPER_CLOSE)?;
     let object = json_object_in(after_open[..end].trim())?;
-    let value = serde_json::from_str::<Value>(object).ok()?;
+    let value = parse_lenient_json(object)?;
     value.get("tool").and_then(Value::as_str)?;
     Some(value)
 }
 
-/// Slice of the first balanced `{…}` JSON object in `text`, honouring string
-/// literals and backslash escapes. `None` when no object closes (e.g. a
-/// half-streamed payload). Byte scanning is safe: the JSON structural bytes
-/// `{`, `}` and `"` never appear inside multi-byte UTF-8 sequences.
-fn json_object_in(text: &str) -> Option<&str> {
+/// Byte offsets `(start, end_inclusive)` of the first balanced `{…}` JSON
+/// object in `text`, honouring string literals and backslash escapes.
+/// `None` when no object closes (e.g. a half-streamed payload). Byte scanning
+/// is safe: the JSON structural bytes `{`, `}` and `"` never appear inside
+/// multi-byte UTF-8 sequences.
+fn json_object_span(text: &str) -> Option<(usize, usize)> {
     let start = text.find('{')?;
     let mut depth = 0usize;
     let mut in_string = false;
@@ -830,13 +913,20 @@ fn json_object_in(text: &str) -> Option<&str> {
             b'}' if !in_string => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&text[start..=idx]);
+                    return Some((start, idx));
                 }
             }
             _ => {}
         }
     }
     None
+}
+
+/// Slice of the first balanced `{…}` JSON object in `text`. See
+/// [`json_object_span`] for the scanning contract.
+fn json_object_in(text: &str) -> Option<&str> {
+    let (start, end) = json_object_span(text)?;
+    Some(&text[start..=end])
 }
 
 #[cfg(test)]
@@ -1026,6 +1116,68 @@ mod tests {
     #[test]
     fn strips_unclosed_trailing_tag_block() {
         assert_eq!(text_without_tool_call("prose <function=bash><par"), "prose");
+    }
+
+    /// Regression (session-1797530332): a `write` call whose content is a
+    /// markdown document with its own ``` fences. The naive closer search cut
+    /// the block at the first inner fence, dropping the call and mangling the
+    /// transcript with a mid-document fragment.
+    #[test]
+    fn extract_reads_write_whose_content_contains_fences() {
+        let content = "writing the review\n```tool\n{\"tool\": \"write\", \"file_path\": \"REVIEW.md\", \"content\": \"# Review\n\n```sh\nbefore: a.sh 750\nafter: a.sh 644\n```\n\nDone.\n\"}\n```\nafter prose";
+        let call = extract_tool_call(content)
+            .expect("fences inside the string must not truncate the block");
+        assert_eq!(call["tool"], "write");
+        assert_eq!(call["file_path"], "REVIEW.md");
+        assert!(call["content"].as_str().unwrap().contains("```sh"));
+    }
+
+    /// Same collision with *raw* newlines inside the JSON string — strict
+    /// `serde_json` rejects control characters, so the lenient parser must
+    /// repair them before parsing.
+    #[test]
+    fn extract_reads_fence_block_with_raw_newlines_in_strings() {
+        let content = concat!(
+            "```tool\n",
+            "{\"tool\": \"write\", \"file_path\": \"a.md\", \"content\": \"line1\n\n```\ncode\n```\nline2\"}\n",
+            "```"
+        );
+        let call =
+            extract_tool_call(content).expect("raw newlines inside strings must be repaired");
+        assert_eq!(call["tool"], "write");
+        assert_eq!(
+            call["content"].as_str().unwrap(),
+            "line1\n\n```\ncode\n```\nline2"
+        );
+    }
+
+    /// The transcript keeps only the prose around a fence block whose content
+    /// contains ``` fences — never a mangled mid-document fragment.
+    #[test]
+    fn strips_fence_block_with_inner_fences_cleanly() {
+        let content =
+            "before\n```tool\n{\"tool\": \"bash\", \"command\": \"echo ```\"}\n```\nafter";
+        // Whitespace around the removed block is preserved (harmless).
+        assert_eq!(text_without_tool_call(content), "before\n\nafter");
+    }
+
+    /// An unclosed fence block is still dropped entirely (partial payloads
+    /// never reach the transcript), even when the object looks balanced.
+    #[test]
+    fn strips_unclosed_fence_block_whose_object_is_balanced() {
+        let content = "prose ```tool {\"tool\": \"bash\"}";
+        assert_eq!(text_without_tool_call(content), "prose");
+    }
+
+    /// The live-stream split sees the whole body, closer included after the
+    /// balanced object — inner fences must not cut the preview short.
+    #[test]
+    fn split_keeps_full_body_with_inner_fences() {
+        let content = "```tool\n{\"tool\": \"write\", \"content\": \"a```b\"}\n```\ntail";
+        let (prose, body) = split_tool_block(content);
+        assert_eq!(prose, "tail");
+        let body = body.expect("tool block present");
+        assert!(body.contains("a```b"), "body cut at inner fence: {body}");
     }
 
     #[test]
