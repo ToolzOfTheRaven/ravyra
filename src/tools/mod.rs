@@ -7,6 +7,7 @@
 
 pub mod bash;
 pub mod edit;
+pub mod internet;
 pub mod jobs;
 pub mod read;
 pub mod write;
@@ -107,7 +108,9 @@ pub(crate) fn render_guttered(text: &str, first_line: usize) -> String {
 
 /// Every tool name `dispatch` accepts — the single source of truth for the
 /// unknown-tool remedy, so the error can never drift from reality.
-const KNOWN_TOOLS: &[&str] = &["read", "write", "edit", "bash", "jobs", "remember"];
+const KNOWN_TOOLS: &[&str] = &[
+    "read", "write", "edit", "bash", "jobs", "remember", "internet",
+];
 
 /// Dispatch a parsed tool call to its implementation.
 pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
@@ -194,6 +197,20 @@ pub fn tool_schemas() -> Value {
             "parameters": {
                 "action": "string, default 'list' — one of: list, poll, kill, prune",
                 "job_id": "string, required for poll/kill — id returned by bash run_in_background"
+            }
+        },
+        {
+            "tool": "internet",
+            "description": "THE ONLY TOOL ALLOWED TO USE THE INTERNET. All network access goes through pixy's embedded Arti Tor client (no external Tor service). Other tools (especially bash) must NOT make network requests. Actions: (1) search — web search via a Tor engine cascade (DDG/brave/startpage/bing); args: query (string, required), crawl (bool, default false, fetches readable text from top 2 results). (2) fetch — grab a page over Tor and return readable markdown plus grouped asset links (images/video/audio/archives/documents/links); args: url (string, required), timeout (seconds, default 60), max_bytes (default 2000000), max_links_per_bucket (default 25). (3) download — download a file over Tor to the working directory; args: url (string, required), filename (optional plain name, default derived from URL), timeout (seconds, default 120), max_bytes (default 104857600). Use https:// URLs (http:// only for .onion). On failure the error names the cause and a remedy; Tor bootstrap on first use can take ~1 minute.",
+            "parameters": {
+                "action": "string, required — one of: search, fetch, download",
+                "query": "string, for search — the search query",
+                "crawl": "boolean, for search — also fetch readable text from top results (default false)",
+                "url": "string, for fetch/download — the https:// (or .onion http://) URL",
+                "filename": "string, for download — plain filename to save as (no paths); default derived from URL",
+                "timeout": "integer seconds, optional — per-request timeout",
+                "max_bytes": "integer, optional — max response bytes",
+                "max_links_per_bucket": "integer, for fetch — max links shown per asset bucket (default 25)"
             }
         },
         {

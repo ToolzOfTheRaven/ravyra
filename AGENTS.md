@@ -186,8 +186,8 @@ is ~1050, the tool layer is ~780 across `src/tools/`.
 5. In the TUI the worker streams deltas as `UiEvent`s and runs side-effectful
    tools (`bash`/`write`/`edit`) immediately — no approval prompts — while
    the main loop flushes `App.queue` to the worker whenever the agent goes
-   idle. `Esc` sets
-   the per-turn `AtomicBool` cancel flag; partial output is kept and marked.
+   idle. `Esc` sets the per-turn `AtomicBool` cancel flag; partial output is
+   kept and marked.
 
 ### Tool protocol (important — read before changing agent.rs/llm.rs)
 
@@ -204,7 +204,7 @@ is ~1050, the tool layer is ~780 across `src/tools/`.
   injected into the system prompt) + rule in `prompt.rs` if behavior needs
   explaining. Follow the Tool Ergonomics section below.
 
-Current tools: `read`, `write`, `edit`, `bash`, `jobs`, `remember`.
+Current tools: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (embedded Arti Tor: search/fetch/download; the only network-capable tool).
 
 ## Tool Ergonomics (core-tool design rules)
 
@@ -542,6 +542,12 @@ aspirational.
   local single-user harness; don't add confirmation dialogs without asking
   the user. The working directory persists across calls (a trailing `pwd`
   capture adopts the shell's final cwd); env vars and exit codes do not.
+- `internet` is the only network-capable tool. It embeds an Arti Tor client
+  (bootstrapped lazily on first use; state/cache under `~/.pixy/tor-*`) and
+  exposes `search`/`fetch`/`download` actions over hand-rolled HTTP/1.1 on
+  Tor `DataStream`s (no external tor service, no curl). The system prompt and
+  tool description state the policy: bash/other tools must not make network
+  requests. A live smoke test needs real Tor bootstrap and is `#[ignore]`d.
 - Read-state for the write/edit guards lives in `ToolContext`, in memory only:
   it resets every agent run and on session restore, and keys on canonicalized
   paths. A file changed by another process between read and edit is not

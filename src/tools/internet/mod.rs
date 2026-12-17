@@ -1,0 +1,183 @@
+//! The `internet` tool — pixy's only network-facing capability.
+//!
+//! Every outgoing request goes through the embedded Arti Tor client in
+//! [`tor`]; nothing else in the harness touches the network. The tool takes
+//! an `action` (`search` / `fetch` / `download`) plus action-specific
+//! arguments; the wire protocol lives in [`http`].
+
+pub mod dom;
+pub mod download;
+pub mod html;
+pub mod http;
+pub mod page;
+pub mod search;
+pub mod tor;
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use url::Url;
+
+use super::ToolContext;
+
+/// Runs one `internet` tool call: validates the action, ensures the shared
+/// Tor client exists, then dispatches to the action handler.
+pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+    let action = call
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("search");
+    if !matches!(action, "search" | "fetch" | "download") {
+        bail!("unknown internet action '{action}' — use one of: search, fetch, download");
+    }
+    let client = tor::shared_client(&ctx.config.home).await?;
+    match action {
+        "search" => run_search(&client, call).await,
+        "fetch" => run_fetch(&client, call).await,
+        "download" => run_download(&client, ctx, call).await,
+        _ => unreachable!("action validated above"),
+    }
+}
+
+async fn run_search(
+    client: &arti_client::TorClient<tor_rtcompat::PreferredRuntime>,
+    call: &Value,
+) -> Result<Value> {
+    let query = call
+        .get("query")
+        .and_then(Value::as_str)
+        .context("`search` needs a `query` string argument")?;
+    if query.trim().is_empty() {
+        bail!("`search` needs a non-empty `query` string");
+    }
+    let crawl = call.get("crawl").and_then(Value::as_bool).unwrap_or(false);
+    let output = search::search(client, query, crawl).await?;
+    Ok(json!({ "ok": true, "content": search::format(&output) }))
+}
+
+async fn run_fetch(
+    client: &arti_client::TorClient<tor_rtcompat::PreferredRuntime>,
+    call: &Value,
+) -> Result<Value> {
+    let url_str = call
+        .get("url")
+        .and_then(Value::as_str)
+        .context("`fetch` needs a `url` string argument")?;
+    let url = parse_url(url_str)?;
+    let timeout_secs = call
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(page::DEFAULT_TIMEOUT_SECS)
+        .clamp(5, 180);
+    let max_bytes = call
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(page::DEFAULT_FETCH_MAX_BYTES)
+        .clamp(16 * 1024, 8 * 1024 * 1024);
+    let max_links = call
+        .get("max_links_per_bucket")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(page::DEFAULT_LINK_PREVIEW_LIMIT)
+        .clamp(1, 200);
+
+    let report = page::fetch_page(client, url, timeout_secs, max_bytes).await?;
+    let mut content = page::render_page_report(&report, max_links);
+    // Cap the markdown payload so a giant page doesn't drown the context.
+    if content.len() > page::DEFAULT_MAX_MARKDOWN_BYTES {
+        content.truncate(page::DEFAULT_MAX_MARKDOWN_BYTES);
+        content.push_str("\n\n[... truncated: page too large for the tool result; re-fetch with a smaller max_bytes or use `download` to save the raw file ...]");
+    }
+    Ok(json!({
+        "ok": true,
+        "content": content,
+        "url": report.page.url,
+        "status": report.status,
+        "content_type": report.content_type,
+        "bytes": report.bytes,
+        "title": report.page.title,
+        "links_found": report.page.assets.len(),
+    }))
+}
+
+async fn run_download(
+    client: &arti_client::TorClient<tor_rtcompat::PreferredRuntime>,
+    ctx: &mut ToolContext,
+    call: &Value,
+) -> Result<Value> {
+    let url_str = call
+        .get("url")
+        .and_then(Value::as_str)
+        .context("`download` needs a `url` string argument")?;
+    let url = parse_url(url_str)?;
+    let timeout_secs = call
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(download::DEFAULT_TIMEOUT_SECS)
+        .clamp(5, 600);
+    let max_bytes = call
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(download::DEFAULT_MAX_BYTES)
+        .clamp(1024, 500 * 1024 * 1024);
+    let filename = call.get("filename").and_then(Value::as_str);
+    // We don't know content-type before fetch; resolve with a placeholder then
+    // the fetch will still write to that path. Simpler: peek name from URL.
+    let out_path = download::resolve_out_path(ctx, &url, filename, "application/octet-stream")?;
+
+    let report = download::download(client, url, &out_path, timeout_secs, max_bytes).await?;
+    Ok(download::format_report(&report))
+}
+
+fn parse_url(raw: &str) -> Result<Url> {
+    let raw = raw.trim();
+    let url = Url::parse(raw)
+        .with_context(|| format!("invalid URL {raw:?} — pass a full http(s):// URL"))?;
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if url.host_str().is_some_and(|h| h.ends_with(".onion")) => Ok(url),
+        "http" => bail!("plain HTTP is only allowed for .onion addresses; use https:// for {raw}"),
+        other => bail!(
+            "unsupported URL scheme '{other}' — only https (and http for .onion) are supported"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_url_accepts_https_and_onion_http() {
+        assert!(parse_url("https://example.com").is_ok());
+        assert!(parse_url(
+            "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn parse_url_rejects_plain_http_and_bad_scheme() {
+        let err = parse_url("http://example.com").unwrap_err().to_string();
+        assert!(err.contains("plain HTTP is only allowed"));
+        let err = parse_url("ftp://example.com").unwrap_err().to_string();
+        assert!(err.contains("unsupported URL scheme"));
+    }
+
+    /// Live smoke test: real Tor bootstrap + real HTTPS fetch. Ignored by
+    /// default because it needs network access and can take a minute+.
+    #[tokio::test]
+    #[ignore]
+    async fn live_tor_fetch_smoke() {
+        let home = std::env::temp_dir().join("pixy-tor-smoke");
+        std::fs::create_dir_all(&home).unwrap();
+        let client = tor::shared_client(&home).await.expect("bootstrap tor");
+        let url = Url::parse("https://example.com/").unwrap();
+        let report = page::fetch_page(&client, url, 60, 512 * 1024)
+            .await
+            .expect("fetch example.com");
+        assert!(report.status < 500);
+        assert!(report.page.markdown.to_lowercase().contains("example"));
+    }
+}
