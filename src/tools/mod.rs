@@ -483,10 +483,12 @@ pub fn tool_schemas(config: &Config) -> Value {
 
 /// Remove and return a generated image payload from a tool result.
 ///
-/// `draw_picture::view` returns a base64 PNG here so the agent can attach it
-/// as an `image_url` part. Stripping it before the result is formatted keeps
-/// base64 out of tool cards and the persisted `TOOL_RESULT` text; the agent
-/// calls this on both the streaming and one-shot paths.
+/// `draw_picture::view` and `view_image` return a base64 PNG here so the agent
+/// can attach it as an `image_url` part. Stripping it before the result is
+/// formatted keeps base64 out of tool cards and the persisted `TOOL_RESULT`
+/// text. The single call site is `agent::tool_result_message`, which both the
+/// streaming and one-shot paths funnel through — there is no per-path handling
+/// to keep in sync.
 pub fn take_tool_image(value: &mut Value) -> Option<String> {
     value
         .as_object_mut()?

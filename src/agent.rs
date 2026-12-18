@@ -70,9 +70,12 @@ pub async fn run(config: Config) -> Result<()> {
 /// Buffered single-shot mode: print the final answer and exit.
 async fn one_shot(config: Config, mut ctx: ToolContext, message: String) -> Result<()> {
     let client = LlmClient::new(config.clone());
-    let mut session = init_session(&config)?;
-    session.push("user", &message)?;
-    // Best-effort probe so one-shot and TUI share the same capability/context behavior.
+    // Best-effort probe so one-shot and TUI share the same capability/context
+    // behavior. It MUST resolve before the session is seeded: the system message
+    // carries the tool schemas, and `view_image` is only advertised when the
+    // model is image-capable. Seeding first left that schema missing for the
+    // entire run, and nothing re-seeds it on this path (unlike
+    // `Worker::apply_model_config`).
     let vision_probe = match config.vision {
         VisionMode::Auto => client.fetch_model_supports_images().await,
         _ => None,
@@ -80,6 +83,8 @@ async fn one_shot(config: Config, mut ctx: ToolContext, message: String) -> Resu
     ctx.config.vision_probe = vision_probe;
     ctx.config.model_supports_images =
         crate::models::resolve_image_support(config.vision, vision_probe);
+    let mut session = init_session(&ctx.config)?;
+    session.push("user", &message)?;
     let context_window = compaction::resolve_context_window(client.fetch_context_window().await);
     let policy = CompactionPolicy::for_window(context_window);
     let result = conversation_loop(&client, &mut ctx, &mut session, policy).await;

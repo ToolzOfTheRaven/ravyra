@@ -13,6 +13,7 @@
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
+use image::GenericImageView as _;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -25,6 +26,17 @@ const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// Longest edge kept when downscaling for the model. Vision encoders tile the
 /// image, so a 6000px screenshot costs a fortune and adds no signal.
 const MAX_EDGE: u32 = 1568;
+
+/// Ceiling on decoded pixel data, checked against the dimensions the decoder
+/// reports *before* any pixels are allocated. The byte cap above only bounds
+/// the compressed file, which says nothing about the buffer a small PNG can
+/// expand into: a few hundred KB can describe 40000x40000 and 6.4GB of RGBA.
+const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Strict per-edge decode limit. The edge bound alone does not cap memory
+/// (32768x32768 RGBA is 4GiB), so `MAX_DECODED_BYTES` is checked against the
+/// dimensions the decoder reports, and `max_alloc` bounds the spend.
+const MAX_DECODE_DIMENSION: u32 = 32768;
 
 /// Show one image file from the workdir as a vision input.
 pub fn run(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
@@ -67,6 +79,10 @@ pub fn run(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "width": width,
         "height": height,
         "bytes": png.len(),
+        // Source dimensions whenever a resample happened, so a consumer can
+        // tell "1568 because the original was 4000" from "1568 because it
+        // already was 1568" without parsing the text receipt.
+        "rescaled_from": rescaled_from.map(|(w, h)| json!([w, h])),
     });
     // The receipt states the source size whenever a resample happened, so the
     // model knows detail was dropped and can ask for a larger max_edge (P8).
@@ -106,6 +122,10 @@ fn no_vision_error() -> anyhow::Error {
 }
 
 /// Validate the optional `max_edge` parameter before any work happens (P4).
+///
+/// The range check runs on the full `u64`, not on a `u32` cast of it: casting
+/// first would let a value like 4294967360 wrap to 64 and sail through the
+/// `64..=MAX_EDGE` bound.
 fn max_edge_param(call: &Value) -> Result<u32> {
     match call.get("max_edge") {
         None | Some(Value::Null) => Ok(MAX_EDGE),
@@ -115,12 +135,12 @@ fn max_edge_param(call: &Value) -> Result<u32> {
                     "'max_edge' must be an integer between 64 and {MAX_EDGE} (got {})",
                     value
                 )
-            })? as u32;
+            })?;
             anyhow::ensure!(
-                (64..=MAX_EDGE).contains(&edge),
+                (64..=MAX_EDGE as u64).contains(&edge),
                 "'max_edge' must be between 64 and {MAX_EDGE} (got {edge}) — smaller values save vision tokens but lose detail"
             );
-            Ok(edge)
+            Ok(edge as u32)
         }
     }
 }
@@ -180,21 +200,64 @@ fn load_image(path: &Path) -> Result<DecodedImage> {
         ),
     };
 
-    let decoded = image::load_from_memory(&bytes)
-        .map_err(|err| anyhow::anyhow!("decoding {}: {err}", path.display()))?
-        .to_rgba8();
+    // Decode under explicit limits. `load_from_memory` uses the decoder's
+    // defaults, which bound nothing about the dimensions: a few hundred KB of
+    // PNG can describe a huge canvas, and `max_alloc` is only a budget the
+    // decoder spends down — it does not stop one oversized allocation. The
+    // strict width/height checks are what actually fire before pixels are
+    // allocated, so they carry the real protection.
+    // `Limits` is `#[non_exhaustive]`, so every field is assigned individually:
+    // neither a struct literal nor `..base` syntax is allowed outside the crate.
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|err| decode_error(path, err))?;
     let (width, height) = decoded.dimensions();
     anyhow::ensure!(
         width > 0 && height > 0,
         "{} decoded to an empty image ({width}x{height})",
         path.display()
     );
+    // RGBA is the widest layout `to_rgba8` can produce, so this is the true
+    // worst case for the buffer we are about to own.
+    let decoded_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    anyhow::ensure!(
+        decoded_bytes <= MAX_DECODED_BYTES,
+        "{} decodes to {width}x{height}, which is {decoded_bytes} bytes of RGBA — above the {MAX_DECODED_BYTES} byte decode ceiling. Downscale it first with bash (`convert {} -resize 1568x small.png`) and view that.",
+        path.display(),
+        path.display()
+    );
+    let rgba = decoded.to_rgba8();
     Ok(DecodedImage {
         format: format_name,
         width,
         height,
-        rgba: decoded,
+        rgba,
     })
+}
+
+/// Turn a decode failure into a remedy. A limits rejection is a size problem,
+/// not a corruption problem, so it gets its own wording instead of the generic
+/// "not a decodable image" that would send the model hunting for the wrong fix.
+fn decode_error(path: &Path, err: image::ImageError) -> anyhow::Error {
+    if matches!(err, image::ImageError::Limits(_)) {
+        return anyhow::anyhow!(
+            "{} decodes to more than {} bytes of pixel data. That is a size limit, not a corrupt file — downscale it with bash (`convert {} -resize 1568x small.png`) and view the smaller copy.",
+            path.display(),
+            MAX_DECODED_BYTES,
+            path.display()
+        );
+    }
+    anyhow::anyhow!(
+        "decoding {}: {err}. Check what it really is with bash (`file {}`).",
+        path.display(),
+        path.display()
+    )
 }
 
 /// True when either edge exceeds `max_edge`.
@@ -202,14 +265,27 @@ fn needs_resize(width: u32, height: u32, max_edge: u32) -> bool {
     width > max_edge || height > max_edge
 }
 
-/// Largest integer scale keeping both edges within `max_edge`.
+/// Scale `width`x`height` down so the longest edge fits `max_edge`, preserving
+/// the aspect ratio. Never upscales, and never returns an edge above
+/// `max_edge` (the long edge is floored, the short one rounded).
 fn fit_inside(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
-    let scale = (max_edge as f64 / width.max(height) as f64).min(1.0);
-    let scale = if scale >= 1.0 { 1.0 } else { scale };
-    (
-        (width as f64 * scale).round().max(1.0) as u32,
-        (height as f64 * scale).round().max(1.0) as u32,
-    )
+    let long = width.max(height) as f64;
+    if long <= max_edge as f64 {
+        return (width.max(1), height.max(1));
+    }
+    let scale = max_edge as f64 / long;
+    // The long edge is floored so rounding can never push it past the limit;
+    // the short edge rounds, which keeps the aspect ratio closer.
+    let scaled = |dim: u32, round: bool| {
+        let value = dim as f64 * scale;
+        let value = if round { value.round() } else { value.floor() };
+        (value as u32).clamp(1, max_edge)
+    };
+    if width >= height {
+        (scaled(width, false), scaled(height, true))
+    } else {
+        (scaled(height, true), scaled(width, false))
+    }
 }
 
 /// Encode RGBA pixels as a plain 8-bit PNG, reusing the studio's encoder.
@@ -368,5 +444,141 @@ mod tests {
         assert!(description.contains("1568"), "states the ceiling");
         assert!(schema["parameters"]["file_path"].is_string());
     }
-}
 
+    /// `max_edge` must be range-checked as a `u64`. Casting to `u32` first
+    /// let values that wrap into the valid range through (regression).
+    #[test]
+    fn max_edge_rejects_values_that_wrap_on_a_u32_cast() {
+        // 4294967296 + 64 wraps to 64, which a u32 cast would accept.
+        let err = max_edge_param(&json!({"max_edge": 4294967360u64}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("between 64 and"),
+            "must reject, not wrap: {err}"
+        );
+        // The u32::MAX boundary and beyond are out of range too.
+        assert!(max_edge_param(&json!({"max_edge": u64::from(u32::MAX)})).is_err());
+        assert!(max_edge_param(&json!({"max_edge": 0})).is_err());
+        // A float is not an integer, even a whole one.
+        assert!(max_edge_param(&json!({"max_edge": 512.0})).is_err());
+        // Valid values still work.
+        assert_eq!(max_edge_param(&json!({"max_edge": 1568})).unwrap(), 1568);
+        assert_eq!(max_edge_param(&json!({"max_edge": 64})).unwrap(), 64);
+    }
+
+    /// `fit_inside` must never return an edge above the limit — rounding the
+    /// long edge up used to be able to slip one pixel past it (regression).
+    #[test]
+    fn fit_inside_never_exceeds_the_max_edge() {
+        let cases = [
+            (3136u32, 1568u32, 1568u32),
+            (4000, 100, 64),
+            (100, 4000, 64),
+            (1569, 1, 1568),
+            (1, 1569, 1568),
+            (3000, 2999, 1568),
+            (7, 7, 64), // smaller than the limit: never upscales
+        ];
+        for (w, h, edge) in cases {
+            let (ow, oh) = fit_inside(w, h, edge);
+            assert!(ow >= 1 && oh >= 1, "{w}x{h} -> {ow}x{oh} keeps both edges");
+            if w > edge || h > edge {
+                assert!(
+                    ow <= edge && oh <= edge,
+                    "{w}x{h} @ {edge} -> {ow}x{oh} must fit inside the limit"
+                );
+            }
+            // The long edge is preserved exactly when no downscale is needed.
+            if w <= edge && h <= edge {
+                assert_eq!((ow, oh), (w, h), "{w}x{h} must not be resampled");
+            }
+        }
+    }
+
+    /// A PNG whose dimensions expand past the decode ceiling must be refused
+    /// with a size remedy, not OOM the process (regression).
+    #[test]
+    fn refuses_images_wider_than_the_decode_limit() {
+        let (mut ctx, dir) = test_tool_context();
+        ctx.config.model_supports_images = true;
+        // 40000px is past MAX_DECODE_DIMENSION. Building the pixels would need
+        // gigabytes, so the header alone is enough to reach the dimension check:
+        // the decoder validates dimensions before it reads any scanline.
+        std::fs::write(dir.join("bomb.png"), png_header(40000, 40)).unwrap();
+        let err = run(&mut ctx, &json!({"file_path": "bomb.png"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("decode ceiling") || err.contains("downscale"),
+            "must name the size limit and a remedy: {err}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Minimal PNG signature + IHDR with the given dimensions. The IDAT is
+    /// deliberately absent: the decoder must reject on dimensions before it
+    /// reads any pixel data.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        // A `Vec`, not an array literal: the element type of an array literal
+        // is fixed by its first element, and mixing `[u8; 4]` with `[u8; 1]`
+        // does not unify.
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(0); // color type: grayscale
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        out.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&ihdr);
+        let crc = crc32(&[b"IHDR".to_vec(), ihdr].concat());
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    /// CRC-32 (PNG's polynomial), needed for a header the decoder will validate.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= *byte as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// The receipt must expose the source dimensions programmatically, not only
+    /// in prose (regression).
+    #[test]
+    fn details_report_the_source_dimensions_when_rescaled() {
+        let (mut ctx, dir) = test_tool_context();
+        ctx.config.model_supports_images = true;
+        let rgba = vec![10u8; (1600 * 1600 * 4) as usize];
+        let png = crate::tools::draw_picture::raster::encode_png(1600, 1600, &rgba).unwrap();
+        std::fs::write(dir.join("big.png"), &png).unwrap();
+        let result = run(&mut ctx, &json!({"file_path": "big.png"})).unwrap();
+        assert_eq!(
+            result["details"]["rescaled_from"],
+            json!([1600, 1600]),
+            "machine-readable source size"
+        );
+
+        // A small image is attached untouched, so the field stays null.
+        let small = vec![5u8; (8 * 4 * 4) as usize];
+        let png = crate::tools::draw_picture::raster::encode_png(8, 4, &small).unwrap();
+        std::fs::write(dir.join("small.png"), &png).unwrap();
+        let result = run(&mut ctx, &json!({"file_path": "small.png"})).unwrap();
+        assert!(
+            result["details"]["rescaled_from"].is_null(),
+            "no resample means no source: {}",
+            result["details"]
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
