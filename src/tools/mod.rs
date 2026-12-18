@@ -6,6 +6,7 @@
 //! that carries state across calls within one agent run.
 
 pub mod bash;
+pub mod draw_picture;
 pub mod edit;
 pub mod internet;
 pub mod jobs;
@@ -78,6 +79,10 @@ pub struct ToolContext {
     /// The process-wide Tor connection established at startup and shared by
     /// every `internet` call (dropped at agent shutdown).
     tor: Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>,
+    /// The persistent painting studio, loaded from `~/.pixy` on first use.
+    /// Kept across session restores (its state lives on disk, not in a
+    /// transcript) but reset with the rest of the process.
+    pub(crate) drawing: Option<draw_picture::store::DrawingStore>,
 }
 
 impl ToolContext {
@@ -90,6 +95,7 @@ impl ToolContext {
             jobs: std::collections::HashMap::new(),
             next_job_id: 1,
             tor: None,
+            drawing: None,
         }
     }
 
@@ -327,7 +333,14 @@ pub(crate) fn render_guttered(text: &str, first_line: usize) -> String {
 /// Every tool name `dispatch` accepts — the single source of truth for the
 /// unknown-tool remedy, so the error can never drift from reality.
 const KNOWN_TOOLS: &[&str] = &[
-    "read", "write", "edit", "bash", "jobs", "remember", "internet",
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "jobs",
+    "remember",
+    "internet",
+    "draw_picture",
 ];
 
 /// Dispatch a parsed tool call to its implementation.
@@ -343,6 +356,7 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "jobs" => jobs::run_jobs(ctx, call),
         "remember" => remember(ctx, call),
         "internet" => internet::run_internet(ctx, call).await,
+        "draw_picture" => draw_picture::run(ctx, call),
         // P3/P8: a typo'd or hallucinated tool name must carry the full valid
         // list plus the closest match, so recovery is one step, not a guess.
         other => anyhow::bail!(
@@ -438,8 +452,22 @@ pub fn tool_schemas() -> Value {
             "parameters": {
                 "fact": "string, required — concise durable fact to store (max 500 chars)"
             }
-        }
+        },
+        draw_picture::schema()
     ])
+}
+
+/// Remove and return a generated image payload from a tool result.
+///
+/// `draw_picture::view` returns a base64 PNG here so the agent can attach it
+/// as an `image_url` part. Stripping it before the result is formatted keeps
+/// base64 out of tool cards and the persisted `TOOL_RESULT` text; the agent
+/// calls this on both the streaming and one-shot paths.
+pub fn take_tool_image(value: &mut Value) -> Option<String> {
+    value
+        .as_object_mut()?
+        .remove("image")
+        .and_then(|image| image.as_str().map(str::to_string))
 }
 
 /// Write bytes via a sibling temp file + atomic rename, so a failure mid-write
