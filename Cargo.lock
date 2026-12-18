@@ -3083,6 +3083,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "image",
+ "libc",
  "pulldown-cmark",
  "ratatui",
  "regex",

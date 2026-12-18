@@ -21,7 +21,8 @@ use crate::config::Config;
 use crate::llm::LlmClient;
 use crate::settings::Settings;
 use crate::tools::ToolContext;
-use crate::ui::app::{App, InputAction};
+use crate::ui::app::{App, InputAction, UiEvent};
+use crate::ui::kitty::Graphics;
 use crate::ui::persona::{self, PersonaForm, PersonaFormAction};
 
 /// Target frame interval: ~30 fps is plenty for streaming text.
@@ -35,7 +36,11 @@ pub async fn run_tui(config: Config, tools: ToolContext) -> Result<()> {
     let mut terminal = setup_terminal()?;
     let mut config = config;
     ensure_user_profile(&mut terminal, &mut config)?;
-    let result = event_loop(&mut terminal, config, tools).await;
+    let mut graphics = Graphics::new();
+    let result = event_loop(&mut terminal, config, tools, &mut graphics).await;
+    // Tear down image layers before leaving the alternate screen; a panic
+    // mid-loop is covered by the panic hook's terminal restore.
+    graphics.cleanup();
     restore_terminal();
     result
 }
@@ -125,6 +130,7 @@ async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     config: Config,
     mut tools: ToolContext,
+    graphics: &mut Graphics,
 ) -> Result<()> {
     let client = LlmClient::new(config.clone());
 
@@ -180,12 +186,13 @@ async fn event_loop(
         server_context,
         config.model_supports_images,
     );
+    app.set_inline_images(graphics.enabled());
     let mut dirty = true;
     let mut last_frame = Instant::now();
     let mut should_quit = false;
 
     while !should_quit {
-        if drain_events(&mut ev_rx, &mut app) {
+        if drain_events(&mut ev_rx, &mut app, graphics) {
             dirty = true;
         }
 
@@ -204,6 +211,9 @@ async fn event_loop(
 
         if dirty && last_frame.elapsed() >= FRAME_INTERVAL {
             terminal.draw(|frame| app.render(frame))?;
+            // Sync terminal image layers to this frame's anchors (place /
+            // re-place / delete). No-op when the terminal lacks support.
+            graphics.sync(app.image_anchors());
             dirty = false;
             last_frame = Instant::now();
         }
@@ -280,11 +290,24 @@ async fn event_loop(
     Ok(())
 }
 
-/// Forward every pending agent event into the app state.
+/// Forward every pending agent event into the app state, caching image
+/// payloads for the graphics layer on the way through.
 /// Returns true if at least one event was applied (frame becomes dirty).
-fn drain_events(rx: &mut mpsc::UnboundedReceiver<crate::ui::app::UiEvent>, app: &mut App) -> bool {
+fn drain_events(
+    rx: &mut mpsc::UnboundedReceiver<UiEvent>,
+    app: &mut App,
+    graphics: &mut Graphics,
+) -> bool {
     let mut applied = false;
     while let Ok(event) = rx.try_recv() {
+        if let UiEvent::ToolOutput {
+            id,
+            image: Some(image),
+            ..
+        } = &event
+        {
+            graphics.register(*id, image.png.clone());
+        }
         app.apply_event(event);
         applied = true;
     }

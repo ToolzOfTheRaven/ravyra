@@ -17,7 +17,7 @@ use ratatui::{
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{glyphs, markdown, preview, settings_dialog, theme, widgets, wrap};
+use super::{glyphs, kitty, markdown, preview, settings_dialog, theme, widgets, wrap};
 use crate::compaction;
 use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
@@ -37,12 +37,14 @@ pub enum UiEvent {
     },
     /// A queued tool begins execution.
     ToolRunning { id: u64 },
-    /// A tool finished; `diff` is set for file edits/writes.
+    /// A tool finished; `diff` is set for file edits/writes and `image`
+    /// carries the inline-display payload for image-attaching tools.
     ToolOutput {
         id: u64,
         output: String,
         ok: bool,
         diff: Option<ToolDiff>,
+        image: Option<ToolImage>,
     },
     /// A completed assistant message.
     Message { content: String },
@@ -121,6 +123,17 @@ pub enum TranscriptItem {
     Note(String),
 }
 
+/// Inline-display payload attached to a tool result: decoded PNG bytes,
+/// their dimensions, and a human-readable label for the transcript
+/// placeholder. Produced by the worker before the model message consumes
+/// the base64 `image` key; rendered via the Kitty graphics layer.
+pub struct ToolImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub label: String,
+}
+
 /// A collapsible tool-call card.
 pub struct ToolCard {
     pub id: u64,
@@ -129,6 +142,9 @@ pub struct ToolCard {
     pub status: ToolStatus,
     pub output: String,
     pub diff: Option<ToolDiff>,
+    /// Inline image for image-attaching tools (view_image, draw_picture view).
+    /// Boxed: the PNG payload is heavy and most cards carry no image.
+    pub image: Option<Box<ToolImage>>,
     pub expanded: bool,
     pub started: Instant,
     pub finished: Option<Instant>,
@@ -319,6 +335,12 @@ pub struct App {
     vision: crate::models::VisionMode,
     /// Whether the active model is known to accept image inputs.
     model_supports_images: bool,
+    /// Whether inline image layers are enabled (terminal capability, set by
+    /// the TUI at startup). Off renders a text placeholder line only.
+    inline_images: bool,
+    /// Terminal-absolute anchors for the last frame's visible image blocks;
+    /// the event loop syncs kitty layers from this after each draw.
+    image_anchors: Vec<kitty::ImageAnchor>,
     born: Instant,
 }
 
@@ -376,12 +398,26 @@ impl App {
             pending_drag: None,
             vision,
             model_supports_images,
+            inline_images: false,
+            image_anchors: Vec::new(),
             born: Instant::now(),
         }
     }
 
     pub fn push_user(&mut self, text: &str) {
         self.transcript.push(TranscriptItem::User(text.to_string()));
+    }
+
+    /// Set inline-image mode from terminal capability (called by the TUI at
+    /// startup). Off renders a labeled text placeholder instead of layers.
+    pub fn set_inline_images(&mut self, on: bool) {
+        self.inline_images = on;
+    }
+
+    /// Terminal-absolute image anchors from the most recent render; the
+    /// event loop passes them to the graphics layer after each draw.
+    pub fn image_anchors(&self) -> &[kitty::ImageAnchor] {
+        &self.image_anchors
     }
 
     /// Mark the start of a turn (called when a message is dispatched).
@@ -445,6 +481,7 @@ impl App {
                     status: ToolStatus::Queued,
                     output: String::new(),
                     diff: None,
+                    image: None,
                     expanded: false,
                     started: Instant::now(),
                     finished: None,
@@ -461,10 +498,12 @@ impl App {
                 output,
                 ok,
                 diff,
+                image,
             } => {
                 if let Some(card) = self.tool_card_mut(id) {
                     card.output = output;
                     card.diff = diff;
+                    card.image = image.map(Box::new);
                     card.status = if ok { ToolStatus::Ok } else { ToolStatus::Err };
                     card.finished = Some(Instant::now());
                 }
@@ -1688,13 +1727,14 @@ impl App {
         self.chat_area = main_area;
         self.input_area = chunks[2];
         let chat_width = main_area.width.saturating_sub(2);
-        let (lines, _owners) = self.chat_lines(chat_width);
+        let (lines, owners) = self.chat_lines(chat_width);
         let lines = apply_selection(lines, chat_width, self.selection);
         let scroll = self.chat_scroll(&lines, main_area);
         self.view_scroll = scroll;
         let inner_height = main_area.height.saturating_sub(2);
         let total_visual = visual_line_count(&lines, chat_width);
         if main_area.width < 20 || main_area.height < 3 {
+            self.image_anchors = Vec::new();
             let msg = ratatui::widgets::Paragraph::new("terminal too small")
                 .style(theme::error_text())
                 .block(
@@ -1705,6 +1745,7 @@ impl App {
                 );
             frame.render_widget(msg, main_area);
         } else {
+            self.image_anchors = self.image_anchors_for(&lines, &owners, main_area, scroll);
             widgets::draw_chat(frame, main_area, lines, scroll, total_visual, inner_height);
         }
         if let Some(side) = side_area {
@@ -1735,6 +1776,11 @@ impl App {
         let candidates = self.palette_candidates();
         if !candidates.is_empty() {
             widgets::draw_command_palette(frame, main_area, &candidates, self.palette_sel);
+        }
+        // Modals and the palette cover the chat: hide image layers instead of
+        // floating them above the overlay.
+        if !candidates.is_empty() || self.dialog.is_some() || self.preview.is_some() {
+            self.image_anchors = Vec::new();
         }
         widgets::draw_input(
             frame,
@@ -1780,6 +1826,130 @@ impl App {
         } else {
             self.scroll.min(self.max_scroll)
         }
+    }
+
+    /// Cell rect an image's placeholder occupies at the given pane width —
+    /// the single source of truth shared by the row reservation (chat_lines)
+    /// and the anchor scan, so both always agree.
+    fn image_cell_rect(&self, image: &ToolImage, width: u16) -> (u16, u16) {
+        let (cell_w, cell_h) = kitty::cell_size();
+        kitty::cell_rect(image.width, image.height, cell_w, cell_h, width)
+    }
+
+    /// Terminal-absolute anchors for every image block fully inside the chat
+    /// viewport. An image block is a label row followed by blank rows owned
+    /// by the same card; the scan walks the owner map and keeps blank runs
+    /// whose preceding row is that card's label. Blocks cut by a viewport
+    /// edge get no anchor — the layer is deleted, never bled over a border.
+    fn image_anchors_for(
+        &self,
+        lines: &[Line<'static>],
+        owners: &[Option<u64>],
+        main_area: Rect,
+        scroll: u16,
+    ) -> Vec<kitty::ImageAnchor> {
+        let prefix = Self::image_label_prefix();
+        let mut anchors = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let Some(card_id) = owners[i] else {
+                i += 1;
+                continue;
+            };
+            if !is_blank_line(&lines[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < lines.len() && owners[i] == Some(card_id) && is_blank_line(&lines[i]) {
+                i += 1;
+            }
+            let labelled = start > 0
+                && owners[start - 1] == Some(card_id)
+                && line_text(&lines[start - 1]).starts_with(&prefix);
+            if labelled {
+                anchors.extend(self.anchor_for_block(
+                    card_id,
+                    start,
+                    (i - start) as u16,
+                    main_area,
+                    scroll,
+                ));
+            }
+        }
+        anchors
+    }
+
+    /// Anchor for one image block when fully visible. Screen row is derived
+    /// from the transcript index minus the viewport scroll (lines are
+    /// pre-wrapped, so one logical row == one visual row == one screen row).
+    fn anchor_for_block(
+        &self,
+        card_id: u64,
+        line_idx: usize,
+        rows: u16,
+        main_area: Rect,
+        scroll: u16,
+    ) -> Option<kitty::ImageAnchor> {
+        let image = self.transcript.iter().rev().find_map(|item| match item {
+            TranscriptItem::Tool(card) if card.id == card_id => card.image.as_deref(),
+            _ => None,
+        })?;
+        let inner_width = main_area.width.saturating_sub(2);
+        let (cols, _) = self.image_cell_rect(image, inner_width);
+        let top = main_area.y + 1;
+        let inner_height = main_area.height.saturating_sub(2);
+        let screen_row = top + (line_idx as u16).saturating_sub(scroll);
+        if screen_row < top || screen_row.saturating_add(rows) > top + inner_height {
+            return None;
+        }
+        Some(kitty::ImageAnchor {
+            card_id,
+            row: screen_row,
+            col: main_area.x + 1,
+            cols,
+            rows,
+        })
+    }
+
+    /// Prefix marking an image block's label row. The anchor scan uses it to
+    /// tell image blocks apart from incidental blank rows inside cards.
+    fn image_label_prefix() -> String {
+        format!("  {} ", glyphs::image())
+    }
+
+    /// One-line label above an inline image: glyph + tool label + dimensions.
+    /// Truncated to the pane width so it never wraps — a block is always
+    /// exactly one label row + N blank rows.
+    fn image_label_line(image: &ToolImage, width: u16) -> Line<'static> {
+        let text = truncate_chars(
+            &format!(
+                "{}{} ({}×{})",
+                Self::image_label_prefix(),
+                image.label,
+                image.width,
+                image.height
+            ),
+            width as usize,
+        );
+        Line::from(Span::styled(text, theme::tool_text()))
+    }
+
+    /// Single-line stand-in for terminals without graphics support: no rows
+    /// reserved, nothing for the layer sync to anchor. Truncated to the pane
+    /// width like the inline label — image rows never wrap.
+    fn image_fallback_line(image: &ToolImage, width: u16) -> Line<'static> {
+        let text = truncate_chars(
+            &format!(
+                "{}{} ({}×{}) — terminal has no inline image support",
+                Self::image_label_prefix(),
+                image.label,
+                image.width,
+                image.height
+            ),
+            width as usize,
+        );
+        Line::from(Span::styled(text, theme::reasoning_text()))
     }
 
     /// Transcript rows plus a parallel map of "which tool card owns this
@@ -1843,6 +2013,26 @@ impl App {
                 TranscriptItem::Tool(card) => {
                     for line in self.card_lines(card, width) {
                         rows.push(TranscriptRow::owned(line, card.id));
+                    }
+                    if let Some(image) = &card.image {
+                        if self.inline_images {
+                            // Label row + the blank rows the terminal's image
+                            // layer will occupy. The anchor scan finds this
+                            // block by its label prefix (see image_anchors_for).
+                            let (_, block_rows) = self.image_cell_rect(image, width);
+                            rows.push(TranscriptRow::owned(
+                                Self::image_label_line(image, width),
+                                card.id,
+                            ));
+                            for _ in 0..block_rows {
+                                rows.push(TranscriptRow::owned(Line::from(""), card.id));
+                            }
+                        } else {
+                            rows.push(TranscriptRow::owned(
+                                Self::image_fallback_line(image, width),
+                                card.id,
+                            ));
+                        }
                     }
                 }
                 TranscriptItem::Error(text) => {
@@ -2455,6 +2645,19 @@ fn selection_text(lines: &[Line<'static>], width: u16, selection: TextSelection)
         .join("\n")
 }
 
+/// Full text of a line (spans concatenated) — the transcript's plain view.
+fn line_text(line: &Line<'static>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+/// A row with no visible text — the blank placeholder rows under images.
+fn is_blank_line(line: &Line<'static>) -> bool {
+    line.spans.iter().all(|span| span.content.is_empty())
+}
+
 fn line_cell_text(line: &Line<'static>, from: usize, to: usize) -> String {
     let mut out = String::new();
     let mut cell = 0usize;
@@ -2796,6 +2999,7 @@ mod tests {
             status: ToolStatus::Ok,
             output: "test result: ok. 1 passed".to_string(),
             diff: None,
+            image: None,
             expanded: false,
             started: Instant::now(),
             finished: Some(Instant::now()),
@@ -2820,6 +3024,112 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    /// App with one image-carrying tool card, for placeholder/anchor tests.
+    fn image_app(w: u32, h: u32) -> App {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Tool(ToolCard {
+            id: 42,
+            tool: "view_image".to_string(),
+            summary: "x.png".to_string(),
+            status: ToolStatus::Ok,
+            output: "ok".to_string(),
+            diff: None,
+            image: Some(Box::new(ToolImage {
+                png: vec![0; 8],
+                width: w,
+                height: h,
+                label: "view_image: /tmp/x.png".to_string(),
+            })),
+            expanded: false,
+            started: Instant::now(),
+            finished: Some(Instant::now()),
+        }));
+        app
+    }
+
+    /// Inline mode reserves one label row + N blank rows (sized from terminal
+    /// cell metrics) per image card, all owned by the card.
+    #[test]
+    fn image_cards_reserve_label_and_blank_rows_when_inline_enabled() {
+        let mut app = image_app(160, 120);
+        app.inline_images = true;
+        let (lines, owners) = app.chat_lines(60);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        let label_idx = texts
+            .iter()
+            .position(|t| t.contains("view_image: /tmp/x.png"))
+            .expect("label row");
+        assert!(texts[label_idx].contains("160×120"));
+        let (cell_w, cell_h) = kitty::cell_size();
+        let (_, block_rows) = kitty::cell_rect(160, 120, cell_w, cell_h, 60);
+        assert!(block_rows >= 1);
+        for off in 1..=block_rows {
+            assert_eq!(owners[label_idx + off as usize], Some(42));
+            assert!(is_blank_line(&lines[label_idx + off as usize]));
+        }
+    }
+
+    /// Without inline support the card gets one dim label line — no reserved
+    /// blank rows, nothing for the layer sync to anchor.
+    #[test]
+    fn image_fallback_line_when_inline_disabled() {
+        let mut app = image_app(160, 120);
+        app.inline_images = false;
+        let (lines, owners) = app.chat_lines(100);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        let idx = texts
+            .iter()
+            .position(|t| t.contains("view_image: /tmp/x.png"))
+            .expect("fallback line");
+        assert!(texts[idx].contains("no inline image support"));
+        assert!(texts[idx].contains("160×120"));
+        let owned_blanks = owners
+            .iter()
+            .zip(lines.iter())
+            .filter(|(owner, line)| owner.is_some() && is_blank_line(line))
+            .count();
+        assert_eq!(owned_blanks, 0, "fallback reserves no rows");
+    }
+
+    /// A fully visible image block yields one terminal-absolute anchor with
+    /// the card id and the reserved block geometry.
+    #[test]
+    fn anchor_scan_reports_visible_image_block() {
+        let mut app = image_app(80, 48);
+        app.inline_images = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+        }
+        let anchors = app.image_anchors();
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].card_id, 42);
+        let (cell_w, cell_h) = kitty::cell_size();
+        let (cols, rows) = kitty::cell_rect(80, 48, cell_w, cell_h, 50);
+        assert_eq!(anchors[0].cols, cols);
+        assert_eq!(anchors[0].rows, rows);
+        // Chat pane starts below the header; the block sits below the card's
+        // own rows, so it can't be on the very first content row.
+        assert!(anchors[0].row >= 4);
+    }
+
+    /// With the command palette open over the chat, image anchors are cleared
+    /// so layers never float above the overlay.
+    #[test]
+    fn anchors_hide_while_the_command_palette_is_open() {
+        let mut app = image_app(80, 48);
+        app.inline_images = true;
+        app.input = "/".to_string();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+        }
+        assert!(app.image_anchors().is_empty());
     }
 
     /// Thinking paragraphs keep their gutter on every wrapped row: wrapped
@@ -3524,13 +3834,6 @@ mod tests {
         app
     }
 
-    fn line_text(line: &Line<'static>) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
-
     #[test]
     fn mouse_drag_highlights_and_collects_transcript_text() {
         let mut app = mouse_app("mouse-drag");
@@ -3598,6 +3901,7 @@ mod tests {
             status: ToolStatus::Ok,
             output: "hi".to_string(),
             diff: None,
+            image: None,
             expanded: false,
             started: Instant::now(),
             finished: Some(Instant::now()),

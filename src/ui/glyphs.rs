@@ -140,6 +140,11 @@ pub fn gear() -> &'static str {
     pick("⚙", "[tool]")
 }
 
+/// Framed-picture glyph for inline image label rows.
+pub fn image() -> &'static str {
+    pick("🖼", "[img]")
+}
+
 /// Git-branch glyph for the status bar.
 pub fn branch() -> &'static str {
     pick("⎇", "branch:")
