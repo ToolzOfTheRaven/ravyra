@@ -15,9 +15,80 @@ pub mod tor;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use std::sync::{Mutex, OnceLock};
 use url::Url;
 
 use super::ToolContext;
+
+/// Snapshot of the embedded Tor client's observable state for the UI.
+#[derive(Clone, Debug, Default)]
+pub struct TorStatus {
+    /// Whether the shared Tor client has finished bootstrapping.
+    pub bootstrapped: bool,
+    /// Human-readable bootstrap/lifecycle state.
+    pub bootstrap_state: String,
+    /// Last internet action attempted (search/fetch/download).
+    pub last_action: String,
+    /// Last target (query or URL) seen by the internet tool.
+    pub last_target: String,
+    /// Last result summary (ok/error).
+    pub last_result: String,
+    /// Total internet requests attempted this process.
+    pub requests: u64,
+}
+
+fn status_cell() -> &'static Mutex<TorStatus> {
+    static STATUS: OnceLock<Mutex<TorStatus>> = OnceLock::new();
+    STATUS.get_or_init(|| {
+        Mutex::new(TorStatus {
+            bootstrap_state: "not started".to_string(),
+            ..TorStatus::default()
+        })
+    })
+}
+
+/// Returns the current Tor/internet status snapshot for the UI side panel.
+pub fn tor_status() -> TorStatus {
+    status_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn update_status(mut f: impl FnMut(&mut TorStatus)) {
+    let mut guard = status_cell().lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard);
+}
+
+pub(crate) fn set_bootstrap_state(state: impl Into<String>, bootstrapped: bool) {
+    let state = state.into();
+    update_status(move |s| {
+        s.bootstrap_state = state.clone();
+        s.bootstrapped = bootstrapped;
+    });
+}
+
+fn note_request(action: &str, target: &str) {
+    update_status(|s| {
+        s.requests += 1;
+        s.last_action = action.to_string();
+        s.last_target = target.to_string();
+        s.last_result = "in progress".to_string();
+    });
+}
+
+fn note_result(result: &Result<Value>) {
+    update_status(|s| {
+        s.last_result = match result {
+            Ok(_) => "ok".to_string(),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.chars().count() > 80 {
+                    format!("error: {}…", msg.chars().take(79).collect::<String>())
+                } else {
+                    format!("error: {msg}")
+                }
+            }
+        };
+    });
+}
 
 /// Runs one `internet` tool call: validates the action, ensures the shared
 /// Tor client exists, then dispatches to the action handler.
@@ -29,13 +100,28 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
     if !matches!(action, "search" | "fetch" | "download") {
         bail!("unknown internet action '{action}' — use one of: search, fetch, download");
     }
-    let client = tor::shared_client(&ctx.config.home).await?;
-    match action {
+    let target = match action {
+        "search" => call.get("query").and_then(Value::as_str).unwrap_or("").to_string(),
+        "fetch" | "download" => call.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+        _ => String::new(),
+    };
+    note_request(action, &target);
+    let client = match tor::shared_client(&ctx.config.home).await {
+        Ok(c) => c,
+        Err(e) => {
+            set_bootstrap_state(format!("error: {e}"), false);
+            note_result(&Err(anyhow::anyhow!("{e}")));
+            return Err(e);
+        }
+    };
+    let result = match action {
         "search" => run_search(&client, call).await,
         "fetch" => run_fetch(&client, call).await,
         "download" => run_download(&client, ctx, call).await,
         _ => unreachable!("action validated above"),
-    }
+    };
+    note_result(&result);
+    result
 }
 
 async fn run_search(

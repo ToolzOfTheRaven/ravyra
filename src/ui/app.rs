@@ -1656,30 +1656,38 @@ impl App {
         ])
         .split(area);
 
-        let model_label = truncate_chars(&self.model, 24);
-        let thinking_label = self.thinking.as_deref().unwrap_or("off");
+        // Side panel on the right when there is enough width; model/context/Tor
+        // info moved there. Chat keeps the remaining space.
+        let side_width = if chunks[1].width >= 84 { 32u16 } else if chunks[1].width >= 68 { 28u16 } else { 0u16 };
+        let (main_area, side_area) = if side_width > 0 && chunks[1].height >= 10 {
+            let cols = Layout::horizontal([
+                Constraint::Min(32),
+                Constraint::Length(side_width),
+            ])
+            .split(chunks[1]);
+            (cols[0], Some(cols[1]))
+        } else {
+            (chunks[1], None)
+        };
+
+        let workdir_label = truncate_chars(&self.workdir.display().to_string(), 48);
         widgets::draw_header(
             frame,
             chunks[0],
             &widgets::HeaderInfo {
-                model: &model_label,
-                thinking: thinking_label,
-                context_pct: self.context_percent(),
-                session_tokens: self.session_tokens,
-                context_window: self.context_window,
-                vision: self.vision.label(),
+                workdir: &workdir_label,
             },
         );
-        self.chat_area = chunks[1];
+        self.chat_area = main_area;
         self.input_area = chunks[2];
-        let chat_width = chunks[1].width.saturating_sub(2);
+        let chat_width = main_area.width.saturating_sub(2);
         let (lines, _owners) = self.chat_lines(chat_width);
         let lines = apply_selection(lines, chat_width, self.selection);
-        let scroll = self.chat_scroll(&lines, chunks[1]);
+        let scroll = self.chat_scroll(&lines, main_area);
         self.view_scroll = scroll;
-        let inner_height = chunks[1].height.saturating_sub(2);
+        let inner_height = main_area.height.saturating_sub(2);
         let total_visual = visual_line_count(&lines, chat_width);
-        if chunks[1].width < 20 || chunks[1].height < 3 {
+        if main_area.width < 20 || main_area.height < 3 {
             let msg = ratatui::widgets::Paragraph::new("terminal too small")
                 .style(theme::error_text())
                 .block(
@@ -1688,16 +1696,37 @@ impl App {
                         .border_type(ratatui::widgets::BorderType::Rounded)
                         .border_style(theme::chat_border()),
                 );
-            frame.render_widget(msg, chunks[1]);
+            frame.render_widget(msg, main_area);
         } else {
-            widgets::draw_chat(frame, chunks[1], lines, scroll, total_visual, inner_height);
+            widgets::draw_chat(frame, main_area, lines, scroll, total_visual, inner_height);
+        }
+        if let Some(side) = side_area {
+            let tor = crate::tools::internet::tor_status();
+            widgets::draw_side_panel(
+                frame,
+                side,
+                &widgets::SidePanelInfo {
+                    model: &self.model,
+                    thinking: self.thinking.as_deref().unwrap_or("off"),
+                    vision: self.vision.label(),
+                    context_pct: self.context_percent(),
+                    session_tokens: self.session_tokens,
+                    context_window: self.context_window,
+                    tor_bootstrapped: tor.bootstrapped,
+                    tor_state: &tor.bootstrap_state,
+                    tor_last_action: &tor.last_action,
+                    tor_last_target: &tor.last_target,
+                    tor_last_result: &tor.last_result,
+                    tor_requests: tor.requests,
+                },
+            );
         }
         if !self.auto_scroll && self.new_output {
-            widgets::draw_follow_pill(frame, chunks[1]);
+            widgets::draw_follow_pill(frame, main_area);
         }
         let candidates = self.palette_candidates();
         if !candidates.is_empty() {
-            widgets::draw_command_palette(frame, chunks[1], &candidates, self.palette_sel);
+            widgets::draw_command_palette(frame, main_area, &candidates, self.palette_sel);
         }
         widgets::draw_input(
             frame,
@@ -1712,10 +1741,10 @@ impl App {
         );
         widgets::draw_status(frame, chunks[3], self.status_line(chunks[3].width));
         if let Some(dialog) = &mut self.dialog {
-            dialog.draw(frame, chunks[1]);
+            dialog.draw(frame, main_area);
         }
         if let Some(overlay) = &self.preview {
-            overlay.draw(frame, chunks[1]);
+            overlay.draw(frame, main_area);
         }
     }
 
@@ -2868,7 +2897,9 @@ mod tests {
         let joined = render_rows(&mut seeded_app()).join("\n");
 
         assert!(joined.contains("PIXY v"), "header identity missing");
-        assert!(joined.contains("ctx"), "header context readout missing");
+        // Model/context info moved to the side panel (wide layout).
+        assert!(joined.contains("Context"), "side panel context missing");
+        assert!(joined.contains("Tor route"), "side panel tor route missing");
         assert!(joined.contains("conversation"), "chat pane title missing");
         assert!(joined.contains("[USER]"), "user label missing");
         assert!(joined.contains("[Pixy]"), "pixy label missing");
