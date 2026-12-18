@@ -576,7 +576,7 @@ mod tests {
         next_field(&mut form, 1);
         typed(&mut form, "neon rain");
         next_field(&mut form, 1);
-        typed(&mut form, "flirty");
+        typed(&mut form, "calm and dry");
         next_field(&mut form, 1);
         typed(&mut form, "gothic");
         let action = form.handle_key(KeyCode::Enter);
@@ -587,7 +587,7 @@ mod tests {
         assert_eq!(settings.pixy.gender.as_deref(), Some("male"));
         assert_eq!(settings.pixy.location.as_deref(), Some("Berlin"));
         assert_eq!(settings.pixy.interests.as_deref(), Some("neon rain"));
-        assert_eq!(settings.pixy.behavior.as_deref(), Some("flirty"));
+        assert_eq!(settings.pixy.behavior.as_deref(), Some("calm and dry"));
         assert_eq!(settings.pixy.appearance.as_deref(), Some("gothic"));
         assert!(settings.pixy_setup_done);
     }

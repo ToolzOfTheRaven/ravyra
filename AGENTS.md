@@ -204,7 +204,7 @@ is ~1050, the tool layer is ~780 across `src/tools/`.
   injected into the system prompt) + rule in `prompt.rs` if behavior needs
   explaining. Follow the Tool Ergonomics section below.
 
-Current tools: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (embedded Arti Tor: search/fetch/download; the only network-capable tool).
+Current tools: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (embedded Arti Tor: search/fetch/download; the only network-capable tool, with one standing exception: `git push` is always allowed directly via `bash`).
 
 ## Tool Ergonomics (core-tool design rules)
 
@@ -547,7 +547,9 @@ aspirational.
   exposes `search`/`fetch`/`download` actions over hand-rolled HTTP/1.1 on
   Tor `DataStream`s (no external tor service, no curl). The system prompt and
   tool description state the policy: bash/other tools must not make network
-  requests. A live smoke test needs real Tor bootstrap and is `#[ignore]`d.
+  requests — the one standing exception is `git push`, which is always allowed
+  directly via bash. A live smoke test needs real Tor bootstrap and is
+  `#[ignore]`d.
 - Read-state for the write/edit guards lives in `ToolContext`, in memory only:
   it resets every agent run and on session restore, and keys on canonicalized
   paths. A file changed by another process between read and edit is not
@@ -557,8 +559,10 @@ aspirational.
   timestamped entry. The most recent 20 facts (each capped at 500 chars on
   load) are injected into the system prompt at session start (`src/memory.rs`),
   but there is no recall/search tool over older entries yet.
-- Persona lives in `prompt.rs`. It is intentionally flirty/uncensored; keep the
-  agent-engineering rules below the persona text intact when editing.
+- Persona lives in `prompt.rs`. Its tone, appearance and boundaries come
+  entirely from the user-configured profiles in `settings.yaml` (the defaults
+  are neutral — nothing explicit is hardcoded); keep the agent-engineering
+  rules below the persona text intact when editing.
 
 ## Known gaps / roadmap ideas
 
