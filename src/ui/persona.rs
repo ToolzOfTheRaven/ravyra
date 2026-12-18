@@ -1,4 +1,5 @@
-//! First-launch onboarding form: a friendly two-page modal. Page 1 collects
+//! Persona form: a friendly two-page modal, used by the first-launch gate in
+// `tui.rs` and the `/persona` dialog in the TUI. Page 1 collects Page 1 collects
 //! the user profile (name, age, gender, location, occupation, interests),
 //! page 2 collects Pixy's own persona (age, gender, location, interests,
 //! behavior, appearance). The state machine (`handle_key`) is pure and
@@ -30,7 +31,7 @@ const GENDER_OPTIONS: [&str; 6] = [
 
 /// What the surrounding event loop should do after a key press.
 #[derive(Debug, PartialEq)]
-pub enum FormAction {
+pub enum PersonaFormAction {
     /// Keep showing the form.
     Continue,
     /// The user submitted: the profile is complete and ready to save.
@@ -60,21 +61,25 @@ struct Field {
     value: FieldValue,
 }
 
-/// State of the first-launch profile form: page 1 = user fields, page 2 =
+/// State of the persona profile form: page 1 = user fields, page 2 =
 /// pixy persona fields, all in one flat list.
 #[derive(Debug)]
-pub struct OnboardingForm {
+pub struct PersonaForm {
     fields: Vec<Field>,
     focus: usize,
     /// Transient message shown when a submit was rejected (e.g. empty name).
     error: Option<String>,
 }
 
-impl OnboardingForm {
+impl PersonaForm {
     /// Build the form, prefilled from whatever is already stored.
     pub fn new(settings: &Settings) -> Self {
         let text = |value: Option<&str>, max_len: usize, digits_only: bool| {
-            FieldValue::Text(TextField::with_digits(value.unwrap_or(""), max_len, digits_only))
+            FieldValue::Text(TextField::with_digits(
+                value.unwrap_or(""),
+                max_len,
+                digits_only,
+            ))
         };
         let gender_selected = |value: Option<&str>| {
             value
@@ -184,14 +189,14 @@ impl OnboardingForm {
     /// Apply one key press; returns what the event loop should do next.
     ///
     /// Navigation does not clear validation errors; only an edit does (H4).
-    pub fn handle_key(&mut self, code: KeyCode) -> FormAction {
+    pub fn handle_key(&mut self, code: KeyCode) -> PersonaFormAction {
         let before = self.form_signature();
         let action = match code {
-            KeyCode::Esc => FormAction::Skipped,
+            KeyCode::Esc => PersonaFormAction::Skipped,
             KeyCode::Tab | KeyCode::Down | KeyCode::Enter => self.advance(),
             KeyCode::BackTab | KeyCode::Up => {
                 self.focus = self.focus.saturating_sub(1);
-                FormAction::Continue
+                PersonaFormAction::Continue
             }
             KeyCode::Left => self.move_or_cycle(-1),
             KeyCode::Right => self.move_or_cycle(1),
@@ -199,33 +204,33 @@ impl OnboardingForm {
                 if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
                     tf.set_cursor(0);
                 }
-                FormAction::Continue
+                PersonaFormAction::Continue
             }
             KeyCode::End => {
                 if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
                     tf.set_cursor(usize::MAX);
                 }
-                FormAction::Continue
+                PersonaFormAction::Continue
             }
             KeyCode::Backspace => {
                 if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
                     tf.backspace();
                 }
-                FormAction::Continue
+                PersonaFormAction::Continue
             }
             KeyCode::Delete => {
                 if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
                     tf.delete();
                 }
-                FormAction::Continue
+                PersonaFormAction::Continue
             }
             KeyCode::Char(c) => {
                 if let FieldValue::Text(tf) = &mut self.fields[self.focus].value {
                     tf.insert(c);
                 }
-                FormAction::Continue
+                PersonaFormAction::Continue
             }
-            _ => FormAction::Continue,
+            _ => PersonaFormAction::Continue,
         };
         if self.form_signature() != before {
             self.error = None;
@@ -246,7 +251,7 @@ impl OnboardingForm {
     }
 
     /// Left/Right: move the cursor inside text fields, cycle choice fields.
-    fn move_or_cycle(&mut self, delta: isize) -> FormAction {
+    fn move_or_cycle(&mut self, delta: isize) -> PersonaFormAction {
         match &mut self.fields[self.focus].value {
             FieldValue::Text(tf) => tf.move_cursor(delta),
             FieldValue::Choice { options, selected } => {
@@ -254,31 +259,31 @@ impl OnboardingForm {
                 *selected = (*selected as isize + delta).rem_euclid(len) as usize;
             }
         }
-        FormAction::Continue
+        PersonaFormAction::Continue
     }
 
     /// Move to the next field; crossing the last user field advances to the
     /// pixy page, and submitting happens on the last pixy field. A blank
     /// name blocks submission with an error instead of silently discarding it.
-    fn advance(&mut self) -> FormAction {
+    fn advance(&mut self) -> PersonaFormAction {
         let last_of_page = match self.page() {
             0 => USER_FIELD_COUNT - 1,
             _ => self.fields.len() - 1,
         };
         if self.focus < last_of_page {
             self.focus += 1;
-            return FormAction::Continue;
+            return PersonaFormAction::Continue;
         }
         if self.page() == 0 {
             self.focus = USER_FIELD_COUNT;
-            return FormAction::Continue;
+            return PersonaFormAction::Continue;
         }
         match self.build_settings() {
-            Some(settings) => FormAction::Submitted(Box::new(settings)),
+            Some(settings) => PersonaFormAction::Submitted(Box::new(settings)),
             None => {
                 self.focus = 0;
                 self.error = Some("pixy needs at least a name~".to_string());
-                FormAction::Continue
+                PersonaFormAction::Continue
             }
         }
     }
@@ -326,9 +331,9 @@ impl OnboardingForm {
     }
 }
 
-/// Draw the onboarding modal centered over `area`; only the focused page's
+/// Draw the persona modal centered over `area`; only the focused page's
 /// fields are rendered, with a page indicator in the title.
-pub fn draw(frame: &mut Frame, area: Rect, form: &OnboardingForm) {
+pub fn draw(frame: &mut Frame, area: Rect, form: &PersonaForm) {
     let range = form.page_range();
     let height = (range.len() as u16 + 6).min(area.height); // fields + blank + error + hint + help + borders
     let width = area.width.clamp(56, 72).min(area.width);
@@ -442,7 +447,7 @@ fn field_line(field: &Field, focused: bool) -> Line<'static> {
 mod tests {
     use super::*;
 
-    fn typed(form: &mut OnboardingForm, text: &str) {
+    fn typed(form: &mut PersonaForm, text: &str) {
         for c in text.chars() {
             form.handle_key(KeyCode::Char(c));
         }
@@ -452,7 +457,7 @@ mod tests {
     fn draw_renders_without_panicking() {
         use ratatui::backend::TestBackend;
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test backend");
-        let mut form = OnboardingForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Settings::default());
         typed(&mut form, "Alex");
         form.handle_key(KeyCode::Tab); // move focus so all fields render
         terminal
@@ -466,7 +471,7 @@ mod tests {
     }
 
     /// Move focus forward `n` fields (Enter/Tab both advance).
-    fn next_field(form: &mut OnboardingForm, n: usize) {
+    fn next_field(form: &mut PersonaForm, n: usize) {
         for _ in 0..n {
             form.handle_key(KeyCode::Tab);
         }
@@ -474,13 +479,13 @@ mod tests {
 
     #[test]
     fn esc_skips_without_saving() {
-        let mut form = OnboardingForm::new(&Settings::default());
-        assert_eq!(form.handle_key(KeyCode::Esc), FormAction::Skipped);
+        let mut form = PersonaForm::new(&Settings::default());
+        assert_eq!(form.handle_key(KeyCode::Esc), PersonaFormAction::Skipped);
     }
 
     #[test]
     fn blank_name_blocks_submit_with_error() {
-        let mut form = OnboardingForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Settings::default());
         // Tab past every field triggers a submit attempt on the last one.
         next_field(&mut form, 12);
         assert_eq!(form.focus, 0);
@@ -489,24 +494,24 @@ mod tests {
 
     #[test]
     fn tab_on_last_user_field_crosses_to_pixy_page() {
-        let mut form = OnboardingForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Settings::default());
         next_field(&mut form, 5); // focus = last user field (interests)
         let action = form.handle_key(KeyCode::Tab);
-        assert_eq!(action, FormAction::Continue);
+        assert_eq!(action, PersonaFormAction::Continue);
         assert_eq!(form.focus, USER_FIELD_COUNT);
         assert_eq!(form.page(), 1);
     }
 
     #[test]
     fn age_field_rejects_letters_and_caps_length() {
-        let mut form = OnboardingForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Settings::default());
         next_field(&mut form, 1); // focus = age
         typed(&mut form, "3ab0");
         let FieldValue::Text(tf) = &form.fields[1].value else {
             panic!("age must be a text field");
         };
         assert_eq!(tf.value(), "30"); // letters rejected, 3-char cap
-                                       // The cap really holds: fill to 3 digits, one more is rejected.
+                                      // The cap really holds: fill to 3 digits, one more is rejected.
         typed(&mut form, "789");
         let FieldValue::Text(tf) = &form.fields[1].value else {
             panic!("age must be a text field");
@@ -516,7 +521,7 @@ mod tests {
 
     #[test]
     fn gender_choice_cycles_and_wraps() {
-        let mut form = OnboardingForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Settings::default());
         next_field(&mut form, 2); // focus = gender
         form.handle_key(KeyCode::Right);
         form.handle_key(KeyCode::Right);
@@ -536,7 +541,7 @@ mod tests {
 
     #[test]
     fn full_submit_builds_settings() {
-        let mut form = OnboardingForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Settings::default());
         typed(&mut form, "Alex");
         next_field(&mut form, 1);
         typed(&mut form, "30");
@@ -550,7 +555,7 @@ mod tests {
         typed(&mut form, "synthwave");
         // Tab across the untouched pixy page and submit on its last field.
         let action = next_and_submit(&mut form);
-        let FormAction::Submitted(settings) = action else {
+        let PersonaFormAction::Submitted(settings) = action else {
             panic!("expected submission, got {action:?}");
         };
         assert_eq!(settings.user_name.as_deref(), Some("Alex"));
@@ -565,7 +570,7 @@ mod tests {
 
     #[test]
     fn pixy_fields_build_into_profile() {
-        let mut form = OnboardingForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Settings::default());
         typed(&mut form, "Alex");
         next_field(&mut form, 6); // onto the pixy page
         typed(&mut form, "22"); // age
@@ -580,7 +585,7 @@ mod tests {
         next_field(&mut form, 1);
         typed(&mut form, "gothic");
         let action = form.handle_key(KeyCode::Enter);
-        let FormAction::Submitted(settings) = action else {
+        let PersonaFormAction::Submitted(settings) = action else {
             panic!("expected submission, got {action:?}");
         };
         assert_eq!(settings.pixy.age, Some(22));
@@ -594,10 +599,10 @@ mod tests {
 
     #[test]
     fn gender_skip_stores_none() {
-        let mut form = OnboardingForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Settings::default());
         typed(&mut form, "Jo");
         let action = next_and_submit(&mut form);
-        let FormAction::Submitted(settings) = action else {
+        let PersonaFormAction::Submitted(settings) = action else {
             panic!("expected submission");
         };
         assert_eq!(settings.user_gender, None);
@@ -617,7 +622,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let form = OnboardingForm::new(&existing);
+        let form = PersonaForm::new(&existing);
         let FieldValue::Text(tf) = &form.fields[0].value else {
             panic!("name must be a text field");
         };
@@ -638,7 +643,7 @@ mod tests {
     }
 
     /// Tab through all remaining fields from the current position and submit.
-    fn next_and_submit(form: &mut OnboardingForm) -> FormAction {
+    fn next_and_submit(form: &mut PersonaForm) -> PersonaFormAction {
         let remaining = form.fields.len() - form.focus - 1;
         next_field(form, remaining);
         form.handle_key(KeyCode::Enter)
