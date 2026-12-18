@@ -1747,10 +1747,20 @@ fn string_or_fail(params: &Value, key: &str, action: &str) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// A store over a *unique* temp dir. Keying it by pid alone (as this did)
+    /// made every test share one state file, so parallel tests raced: one
+    /// test's `remove_file`/save could clobber another's canvas mid-assertion.
+    /// A per-test counter keeps each store's state isolated.
     fn store() -> DrawingStore {
-        let dir = std::env::temp_dir().join(format!("pixy-draw-test-{}", std::process::id()));
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pixy-draw-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("state-{}.json", std::process::id()));
+        let path = dir.join("state.json");
         let _ = std::fs::remove_file(&path);
         DrawingStore::new(path, dir)
     }
