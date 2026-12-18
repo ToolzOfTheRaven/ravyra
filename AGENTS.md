@@ -28,7 +28,7 @@ cargo build            # debug build (must stay warning-free-ish; see Convention
 cargo build --release  # release binary at target/release/pixy
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal is restored)
-cargo test             # 196 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, plan.rs, compaction.rs, tools/, ui/)
+cargo test             # 342 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, plan.rs, compaction.rs, tools/, ui/)
 cargo fmt              # rustfmt is available
 cargo clippy           # clippy is available
 ```
@@ -138,6 +138,8 @@ src/
     bash.rs   bash tool: persistent cwd, combined bounded output, timeout,
               run_in_background handles
     jobs.rs   jobs tool: list/poll/kill/prune background jobs
+    view_image.rs view_image tool: decode PNG/JPEG/GIF/WebP, downscale to a
+                max edge, attach as a vision input (image-capable models only)
   agent.rs      agent loop (one-shot buffered + streaming worker for TUI),
                 session init, tool result feedback, compaction trigger,
                 no artificial tool-round cap
@@ -211,7 +213,13 @@ is ~1050, the tool layer is ~780 across `src/tools/`.
   injected into the system prompt) + rule in `prompt.rs` if behavior needs
   explaining. Follow the Tool Ergonomics section below.
 
-Current tools: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (embedded Arti Tor: search/fetch/download; the only network-capable tool, with one standing exception: `git push` is always allowed directly via `bash`).
+Current tools: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (embedded Arti Tor: search/fetch/download; the only network-capable tool, with one standing exception: `git push` is always allowed directly via `bash`), `draw_picture`, `view_image`.
+
+`view_image` is the one conditionally advertised tool: `tool_schemas(config)` only
+appends its schema when `config.model_supports_images` is set, so a text-only model
+never sees a tool whose payload would be dropped before reaching the model. The
+dispatch arm still exists and fails loudly with the setting that would enable it,
+so a stale or hand-written call is explained rather than silently ignored.
 
 ## Tool Ergonomics (core-tool design rules)
 
@@ -298,6 +306,14 @@ no more, and (iii) failures carry the remedy, so recovery takes one step.
 - **jobs** — list/poll/kill/prune background jobs; a finished job reports its exit
   code instead of an empty observation; missing *or* unknown ids fail with the
   live ids as remedy; output tails bounded like bash output.
+- **view_image** — decodes a PNG/JPEG/GIF/WebP from the workdir and attaches it as
+  a vision input through the same `image` payload channel `draw_picture::view`
+  uses (stripped from the text result by `take_tool_image`, so base64 never
+  reaches the transcript or a tool card). Format is sniffed from the bytes, not
+  the extension; oversized images are downscaled to a 1568px max edge (overridable
+  64–1568) and the receipt names both the source and output size so a dropped
+  detail is visible. Files above 8MB are refused with a downscale remedy, and the
+  tool is only advertised to image-capable models (see "Current tools" above).
 
 Dispatch-level guards shared by all file tools: an empty or missing
 `file_path` is rejected explicitly (it would otherwise resolve to the

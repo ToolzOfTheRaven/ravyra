@@ -11,6 +11,7 @@ pub mod edit;
 pub mod internet;
 pub mod jobs;
 pub mod read;
+pub mod view_image;
 pub mod write;
 
 use anyhow::{Context, Result};
@@ -197,6 +198,16 @@ impl ToolContext {
     pub fn has_read(&self, path: &Path) -> bool {
         self.reads.contains(&canonical_or_self(path))
     }
+
+    /// True when the configured model can actually receive image input.
+    ///
+    /// Resolved once at startup (and re-resolved on every model switch) into
+    /// `config.model_supports_images`, which is the single vision rule from
+    /// `models::resolve_image_support`. Tools that return an image payload
+    /// gate on this so a text-only model never sees a tool it cannot use.
+    pub fn image_support(&self) -> bool {
+        self.config.model_supports_images
+    }
 }
 
 /// Canonicalize for stable read-state keys; fall back to the plain path when
@@ -341,6 +352,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "remember",
     "internet",
     "draw_picture",
+    "view_image",
 ];
 
 /// Dispatch a parsed tool call to its implementation.
@@ -357,6 +369,7 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "remember" => remember(ctx, call),
         "internet" => internet::run_internet(ctx, call).await,
         "draw_picture" => draw_picture::run(ctx, call),
+        "view_image" => view_image::run(ctx, call),
         // P3/P8: a typo'd or hallucinated tool name must carry the full valid
         // list plus the closest match, so recovery is one step, not a guess.
         other => anyhow::bail!(
@@ -385,8 +398,8 @@ fn near_miss_hint(given: &str) -> String {
 /// Description-as-interface (paper §5.1): each entry states purpose, routing
 /// (when to use it vs. its siblings), invariants, and recovery paths, so the
 /// model can route correctly without trial and error.
-pub fn tool_schemas() -> Value {
-    json!([
+pub fn tool_schemas(config: &Config) -> Value {
+    let mut schemas = json!([
         {
             "tool": "read",
             "description": "Read a text file as 1-based `cat -n` guttered output. Use for any file you may write or edit — write/edit fail on files not read this session. Missing files fail with a remedy (check with `ls`, create with `write`); directories and binaries fail with a bash remedy instead of garbage. Output is capped at 2000 lines or 50KB; truncation markers name the exact offset to continue from.",
@@ -454,7 +467,18 @@ pub fn tool_schemas() -> Value {
             }
         },
         draw_picture::schema()
-    ])
+    ]);
+    // Only advertised to image-capable models (P6: the tool surface should show
+    // the boundary). A text-only model would otherwise spend a turn on a tool
+    // whose payload is dropped before it reaches the model; the dispatch arm
+    // still explains the setting if a call arrives anyway.
+    if config.model_supports_images {
+        schemas
+            .as_array_mut()
+            .expect("tool schemas are a JSON array")
+            .push(view_image::schema());
+    }
+    schemas
 }
 
 /// Remove and return a generated image payload from a tool result.

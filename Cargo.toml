@@ -28,3 +28,4 @@ webpki-roots = "0.26"
 flate2 = "1"
 url = "2"
 regex = "1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

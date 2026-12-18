@@ -98,7 +98,7 @@ fn system_message(config: &Config) -> Value {
         "content": format!(
             "{}\n\nAvailable tools:\n{}{}{}",
             system_prompt(&config.settings),
-            tools::tool_schemas(),
+            tools::tool_schemas(config),
             memory_note(config),
             image_capability_note(config)
         ),
