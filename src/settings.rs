@@ -197,7 +197,7 @@ mod tests {
                 gender: Some("female".to_string()),
                 location: Some("Berlin".to_string()),
                 interests: Some("retro hardware".to_string()),
-                behavior: Some("flirty and uncensored".to_string()),
+                behavior: Some("calm and dry".to_string()),
                 appearance: Some("chubby gothic girl, black hair, eyeliner".to_string()),
             },
             pixy_setup_done: true,
