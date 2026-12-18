@@ -19,6 +19,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io
 pulldown-cmark = "0.12"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 unicode-width = "0.2"
+libc = "0.2"
 # Embedded Tor client (internet tool) — no external tor service needed.
 arti-client = { version = "0.49", features = ["onion-service-client"] }
 tor-rtcompat = { version = "0.49", features = ["tokio"] }

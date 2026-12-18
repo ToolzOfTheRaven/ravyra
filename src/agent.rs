@@ -24,7 +24,7 @@ use crate::prompt::system_prompt;
 use crate::session::Session;
 use crate::tools;
 use crate::tools::ToolContext;
-use crate::ui::app::{ToolDiff, UiEvent};
+use crate::ui::app::{ToolDiff, ToolImage, UiEvent};
 
 /// Commands the TUI sends to the background agent worker.
 pub enum WorkerCommand {
@@ -589,6 +589,12 @@ impl Worker {
                 .as_ref()
                 .ok()
                 .and_then(|_| build_diff(&call, pre_content));
+            // Extract the inline-display payload BEFORE the model message
+            // consumes the base64 `image` key below.
+            let image = result
+                .as_ref()
+                .ok()
+                .and_then(|value| tool_image_payload(&tool, value));
             let _ = self.events.send(UiEvent::ToolOutput {
                 id,
                 output: if ok {
@@ -598,6 +604,7 @@ impl Worker {
                 },
                 ok,
                 diff,
+                image,
             });
 
             let result_json =
@@ -1129,6 +1136,50 @@ fn image_mime_type(path: &Path, bytes: &[u8]) -> &'static str {
 /// removed from the JSON *before* the text is formatted, so it can never be
 /// persisted as text or shown in a tool card. Without vision the message is
 /// plain text and says why the image was omitted (P3: a legible boundary).
+/// Extract the inline-display payload from a tool result before the model
+/// message consumes the base64 `image` key. Only image-attaching tools
+/// (view_image, draw_picture view) produce one. Dimensions come from the
+/// PNG IHDR — attached bytes are always PNG — with the tool's details as
+/// fallback for hand-built results.
+fn tool_image_payload(tool: &str, result: &Value) -> Option<ToolImage> {
+    let b64 = result.get("image")?.as_str()?;
+    let png = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    if png.len() < 24 {
+        return None;
+    }
+    let (width, height) = png_dimensions(&png).or_else(|| {
+        let details = &result["details"];
+        Some((
+            details["width"].as_u64()? as u32,
+            details["height"].as_u64()? as u32,
+        ))
+    })?;
+    let label = match result["details"]["path"].as_str() {
+        Some(path) => format!("{tool}: {path}"),
+        None => tool.to_string(),
+    };
+    Some(ToolImage {
+        png,
+        width,
+        height,
+        label,
+    })
+}
+
+/// PNG IHDR dimensions: big-endian u32 width/height at byte offsets 16/20,
+/// behind the 8-byte PNG signature. Returns None for non-PNG or truncated
+/// input.
+fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if png.len() < 24 || png[0..8] != PNG_SIG {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes([png[16], png[17], png[18], png[19]]),
+        u32::from_be_bytes([png[20], png[21], png[22], png[23]]),
+    ))
+}
+
 fn tool_result_message(mut result: Value, supports_images: bool) -> Value {
     let image = tools::take_tool_image(&mut result);
     let mut text = format!("TOOL_RESULT: {result}");
@@ -1712,5 +1763,32 @@ mod tests {
             text.contains("not image-capable"),
             "omission is stated: {text}"
         );
+    }
+
+    /// The worker extracts the inline-display payload before the model
+    /// message consumes the base64 `image` key (tool_image_payload).
+    #[test]
+    fn tool_image_payload_extracts_png_and_dimensions() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 13]); // IHDR chunk length
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&3u32.to_be_bytes());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+
+        let result = json!({"ok": true, "image": b64, "details": {"path": "/tmp/x.png"}});
+        let img = tool_image_payload("view_image", &result).expect("payload");
+        assert_eq!((img.width, img.height), (2, 3));
+        assert_eq!(img.png, png);
+        assert_eq!(img.label, "view_image: /tmp/x.png");
+
+        // No image key -> no payload.
+        assert!(tool_image_payload("bash", &json!({"ok": true})).is_none());
+        // Truncated/garbage image -> no payload.
+        assert!(tool_image_payload("view_image", &json!({"image": "aGk="})).is_none());
+        // Non-PNG bytes of sufficient length -> no payload.
+        let junk =
+            base64::engine::general_purpose::STANDARD.encode(b"notapng_notapng_notapng_notapng");
+        assert!(tool_image_payload("view_image", &json!({"image": junk})).is_none());
     }
 }

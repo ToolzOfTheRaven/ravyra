@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod glyphs;
+pub mod kitty;
 pub mod markdown;
 pub mod persona;
 pub mod preview;
