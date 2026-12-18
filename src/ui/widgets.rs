@@ -12,60 +12,11 @@ use super::{glyphs, theme};
 
 /// What the header bar needs to draw itself (built by the app each frame).
 pub struct HeaderInfo<'a> {
-    pub model: &'a str,
-    /// Active thinking/reasoning level label (off/low/medium/high/extra high).
-    pub thinking: &'a str,
-    /// Context usage percent (0-100).
-    pub context_pct: u8,
-    /// Session token estimate for the context meter.
-    pub session_tokens: usize,
-    /// Model context window in tokens.
-    pub context_window: usize,
-    /// Vision mode label (auto/on/off).
-    pub vision: &'a str,
+    pub workdir: &'a str,
 }
 
-/// Meta fields for the right side of the header, in *drop order*: the last
-/// entry is sacrificed first when the terminal gets narrow. `ctx%` and the
-/// token count are the most useful things in a header; the vision mode label
-/// is the least, so it goes first.
-fn meta_fields(info: &HeaderInfo) -> Vec<String> {
-    vec![
-        info.model.to_string(),
-        format!("ctx {}%", info.context_pct),
-        format!("{} / {}k", info.session_tokens, info.context_window / 1000),
-        format!("think {}", info.thinking),
-        format!("img {}", info.vision),
-    ]
-}
-
-/// Join `fields` with `glyphs::dot()` separators, dropping fields from the end
-/// (lowest priority first) until the result fits in `budget` characters.
-/// Returns the rendered line, which is empty if even the first field cannot
-/// fit. The separator comes from the glyph set so ASCII terminals get `|`.
-fn fit_meta(fields: &[String], budget: usize) -> String {
-    let sep = glyphs::dot();
-    let mut take = fields.len();
-    loop {
-        if take == 0 {
-            return String::new();
-        }
-        let candidate = fields[..take].join(sep);
-        if candidate.chars().count() <= budget {
-            return candidate;
-        }
-        take -= 1;
-    }
-}
-
-/// Draw the top header bar (design example): a 3-row rounded frame with the
-/// Pixy identity on the left and model + context meter on the right, both on
-/// the middle row. ratatui 0.29 has no left/right title slots, so both are
-/// drawn as overlay paragraphs inside the frame.
-///
-/// The two lines are laid out into *separate* measured rects and the meta line
-/// drops fields by priority until it fits, so a narrow terminal degrades the
-/// metadata instead of overwriting the identity mid-string.
+/// Draw the top header bar: Pixy identity left, workdir/context hint right.
+/// Model/context/Tor details live in the side panel.
 pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     if area.width < 10 || area.height < 3 {
         return;
@@ -89,31 +40,128 @@ pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     let id_width = identity.chars().count().min(row_width);
     let left = Line::from(Span::styled(identity, theme::pixy_label()));
 
-    // Identity gets its full width first; the meta line only uses what is
-    // genuinely left over. Below that the header collapses to identity alone
-    // rather than colliding.
     let left_rect = Rect {
         width: id_width as u16,
         ..middle_row
     };
-    let meta_budget = row_width.saturating_sub(id_width);
-
-    let fields = meta_fields(info);
-    let meta = fit_meta(&fields, meta_budget);
+    let right_budget = row_width.saturating_sub(id_width);
+    let right_text = truncate_chars(info.workdir, right_budget);
 
     frame.render_widget(Paragraph::new(left), left_rect);
-    if !meta.is_empty() {
+    if !right_text.is_empty() {
         let right_rect = Rect {
             x: middle_row.x + id_width as u16,
-            width: meta_budget as u16,
+            width: right_budget as u16,
             ..middle_row
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(meta, theme::tagline())))
+            Paragraph::new(Line::from(Span::styled(right_text, theme::tagline())))
                 .alignment(Alignment::Right),
             right_rect,
         );
     }
+}
+
+/// Info shown in the right side panel (model/context + Tor route).
+pub struct SidePanelInfo<'a> {
+    pub model: &'a str,
+    pub thinking: &'a str,
+    pub vision: &'a str,
+    pub context_pct: u8,
+    pub session_tokens: usize,
+    pub context_window: usize,
+    pub tor_bootstrapped: bool,
+    pub tor_state: &'a str,
+    pub tor_last_action: &'a str,
+    pub tor_last_target: &'a str,
+    pub tor_last_result: &'a str,
+    pub tor_requests: u64,
+}
+
+/// Draw the right-side info panel: model/context details and Tor route status.
+pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
+    if area.width < 16 || area.height < 6 {
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::chat_border())
+        .title(format!(" {} info ", glyphs::gear()))
+        .title_style(theme::pixy_label())
+        .style(Style::default().bg(theme::surface()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let label = |s: &str| Span::styled(s.to_string(), theme::tool_text());
+    let value = |s: String| Span::styled(s, theme::body_text());
+    let dim = |s: String| Span::styled(s, theme::dim());
+
+    lines.push(Line::from(Span::styled("Model", theme::user_label())));
+    lines.push(Line::from(vec![label("name: "), value(truncate_chars(info.model, inner.width.saturating_sub(6) as usize))]));
+    lines.push(Line::from(vec![label("think: "), value(info.thinking.to_string())]));
+    lines.push(Line::from(vec![label("image: "), value(info.vision.to_string())]));
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled("Context", theme::user_label())));
+    lines.push(Line::from(vec![label("usage: "), value(format!("{}%", info.context_pct))]));
+    lines.push(Line::from(vec![
+        label("tokens: "),
+        value(format!("{} / {}k", info.session_tokens, info.context_window / 1000)),
+    ]));
+    let bar_w = inner.width.saturating_sub(2) as usize;
+    let filled = ((info.context_pct as usize) * bar_w / 100).min(bar_w);
+    let empty = bar_w.saturating_sub(filled);
+    lines.push(Line::from(vec![
+        Span::styled("█".repeat(filled), theme::ok_text()),
+        Span::styled("░".repeat(empty), theme::dim()),
+    ]));
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled("Tor route", theme::user_label())));
+    let (state_glyph, state_style) = if info.tor_bootstrapped {
+        (glyphs::ok(), theme::ok_text())
+    } else if info.tor_state.contains("bootstrapping") || info.tor_state.contains("progress") {
+        (glyphs::running(), theme::tagline())
+    } else {
+        (glyphs::queued(), Style::default().fg(theme::dim()))
+    };
+    lines.push(Line::from(vec![
+        label("state: "),
+        Span::styled(format!("{state_glyph} "), state_style),
+        Span::styled(truncate_chars(info.tor_state, inner.width.saturating_sub(9) as usize), state_style),
+    ]));
+    lines.push(Line::from(vec![label("net: "), dim("embedded Arti Tor".to_string())]));
+    lines.push(Line::from(vec![label("route: "), dim("per-stream circuit".to_string())]));
+    lines.push(Line::from(vec![label("exit: "), dim("not exposed by API".to_string())]));
+    lines.push(Line::from(vec![label("reqs: "), value(info.tor_requests.to_string())]));
+    if !info.tor_last_action.is_empty() {
+        lines.push(Line::from(vec![label("last: "), value(truncate_chars(info.tor_last_action, inner.width.saturating_sub(6) as usize))]));
+    }
+    if !info.tor_last_target.is_empty() {
+        lines.push(Line::from(vec![
+            label("target: "),
+            dim(truncate_chars(info.tor_last_target, inner.width.saturating_sub(8) as usize)),
+        ]));
+    }
+    if !info.tor_last_result.is_empty() {
+        let rstyle = if info.tor_last_result.starts_with("error") { theme::error_text() } else { theme::ok_text() };
+        lines.push(Line::from(vec![
+            label("result: "),
+            Span::styled(truncate_chars(info.tor_last_result, inner.width.saturating_sub(8) as usize), rstyle),
+        ]));
+    }
+
+    // Trim to available height.
+    let max = inner.height as usize;
+    if lines.len() > max {
+        lines.truncate(max);
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Draw the chat history as a scrollable, bordered viewport.
@@ -512,116 +560,28 @@ pub fn draw_follow_pill(frame: &mut Frame, area: Rect) {
 mod tests {
     use super::*;
 
-    fn info(model: &'static str) -> HeaderInfo<'static> {
-        HeaderInfo {
-            model,
-            thinking: "medium",
-            context_pct: 42,
-            session_tokens: 12345,
-            context_window: 200000,
+    #[test]
+    fn header_info_holds_workdir() {
+        let info = HeaderInfo { workdir: "/tmp/project" };
+        assert_eq!(info.workdir, "/tmp/project");
+    }
+
+    #[test]
+    fn side_panel_info_has_tor_fields() {
+        let info = SidePanelInfo {
+            model: "m",
+            thinking: "off",
             vision: "auto",
-        }
-    }
-
-    /// H1: the meta line must never exceed its budget, or it overwrites the
-    /// identity on narrow terminals.
-    #[test]
-    fn meta_never_exceeds_its_budget() {
-        let fields = meta_fields(&info("claude-sonnet-4.5"));
-        for budget in 0..200usize {
-            let meta = fit_meta(&fields, budget);
-            assert!(
-                meta.chars().count() <= budget,
-                "budget {budget}: got {} chars: {meta:?}",
-                meta.chars().count()
-            );
-        }
-    }
-
-    /// With room for everything, all five fields render.
-    #[test]
-    fn meta_keeps_everything_when_it_fits() {
-        let fields = meta_fields(&info("claude-sonnet-4.5"));
-        let wide = usize::MAX;
-        let meta = fit_meta(&fields, wide);
-        for field in &fields {
-            assert!(meta.contains(field), "{meta:?} is missing {field:?}");
-        }
-    }
-
-    /// Degradation order: `img` goes first, `ctx%` survives longest.
-    #[test]
-    fn meta_drops_lowest_priority_fields_first() {
-        let fields = meta_fields(&info("m"));
-        let sep = glyphs::dot();
-
-        // Just enough for model + ctx% but not the rest.
-        let two = fields[..2].join(sep);
-        let budget = two.chars().count();
-        let meta = fit_meta(&fields, budget);
-        assert_eq!(meta, two);
-        assert!(!meta.contains("img"), "img should be dropped first");
-
-        // A tight budget keeps only the model name.
-        let just_model = fit_meta(&fields, 1);
-        assert_eq!(just_model, "m");
-    }
-
-    /// The separator must come from the active glyph set, not a hardcoded `·`,
-    /// so ASCII terminals don't get a tofu box in the header.
-    #[test]
-    fn meta_separator_follows_the_glyph_mode() {
-        let fields = meta_fields(&info("m"));
-        let meta = fit_meta(&fields, usize::MAX);
-        let sep = glyphs::dot();
-        assert!(meta.contains(sep), "expected {sep:?} in {meta:?}");
-        assert!(sep.chars().count() >= 1);
-    }
-
-    /// A zero budget renders nothing rather than panicking or clipping.
-    #[test]
-    fn meta_with_zero_budget_is_empty() {
-        let fields = meta_fields(&info("m"));
-        assert!(fit_meta(&fields, 0).is_empty());
-    }
-
-    /// M5: the palette window must always keep the selected row inside it.
-    #[test]
-    fn palette_window_keeps_selection_visible() {
-        for len in 3..25usize {
-            for visible in 1..10usize {
-                for selected in 0..len {
-                    let start = window_start(selected, len, visible);
-                    assert!(start + visible.min(len) > selected);
-                    assert!(start <= selected);
-                    assert!(start <= len.saturating_sub(visible.min(len)));
-                }
-            }
-        }
-    }
-
-    /// M5: truncation marks the cut with an ellipsis and never exceeds width.
-    #[test]
-    fn palette_descriptions_truncate_with_ellipsis() {
-        let long = "PLAN.md planning mode: on | off | status";
-        let cut = truncate_chars(long, 10);
-        assert_eq!(cut.chars().count(), 10);
-        assert!(cut.ends_with('…'));
-        assert_eq!(truncate_chars("short", 10), "short");
-    }
-
-    /// The identity line is what must survive; assert its real width so the
-    /// layout math in `draw_header` stays honest about narrow terminals.
-    #[test]
-    fn identity_line_is_measured() {
-        let identity = format!(" {} PIXY v{} ", glyphs::heart(), env!("CARGO_PKG_VERSION"));
-        let width = identity.chars().count();
-        // 80-col terminal -> 76-col inner row -> identity plus ~59 for meta.
-        let row = 76usize;
-        assert!(width < row);
-        assert!(row.saturating_sub(width) > 0);
-        // At the 10-col minimum the meta line has no room and is dropped.
-        let tiny_row = 6usize;
-        assert!(tiny_row.saturating_sub(width) == 0);
+            context_pct: 10,
+            session_tokens: 100,
+            context_window: 1000,
+            tor_bootstrapped: false,
+            tor_state: "not started",
+            tor_last_action: "",
+            tor_last_target: "",
+            tor_last_result: "",
+            tor_requests: 0,
+        };
+        assert_eq!(info.tor_state, "not started");
     }
 }

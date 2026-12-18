@@ -155,10 +155,6 @@ pub fn down() -> &'static str {
     pick("↓", "v")
 }
 
-/// Middle dot separator used in the status bar.
-pub fn dot() -> &'static str {
-    pick("·", "|")
-}
 
 /// Queued-message glyph (hourglass) for the status bar.
 pub fn queued_msg() -> &'static str {

@@ -34,6 +34,7 @@ pub async fn shared_client(home: &Path) -> Result<Arc<TorClient<PreferredRuntime
 /// Creates the client with pixy-owned state/cache dirs and waits until
 /// bootstrap finishes.
 async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> {
+    super::set_bootstrap_state("bootstrapping (downloading consensus)…", false);
     let state_dir = home.join("tor-state");
     let cache_dir = home.join("tor-cache");
     std::fs::create_dir_all(&state_dir).context("creating the Tor state directory")?;
@@ -41,8 +42,10 @@ async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> {
     let config = TorClientConfigBuilder::from_directories(&state_dir, &cache_dir)
         .build()
         .map_err(|e| anyhow!("building the Tor client configuration: {e}"))?;
-    TorClient::create_bootstrapped(config).await.context(
+    let client = TorClient::create_bootstrapped(config).await.context(
         "bootstrapping the embedded Tor client — the first run downloads the \
              network consensus and can take up to a minute; retry if this was a timeout",
-    )
+    )?;
+    super::set_bootstrap_state("bootstrapped (embedded Arti)", true);
+    Ok(client)
 }
