@@ -210,6 +210,12 @@ pub async fn worker(
         next_tool_id: 1,
     };
 
+    // The session is seeded with the system prompt at startup, so the meter
+    // must not wait for the first user turn to report a non-zero size.
+    let _ = worker.events.send(UiEvent::ContextUsage {
+        tokens: count_tokens(&worker.request_messages()),
+    });
+
     while let Some(command) = commands.recv().await {
         match command {
             WorkerCommand::Message(text) => {
@@ -225,10 +231,18 @@ pub async fn worker(
                 }
             }
             WorkerCommand::SetModel(cfg) => match worker.apply_model_config(cfg).await {
-                Ok((cfg, supports_images)) => {
-                    let _ = worker
-                        .events
-                        .send(UiEvent::ModelChanged(cfg.clone(), supports_images));
+                Ok((cfg, supports_images, context_window)) => {
+                    let _ = worker.events.send(UiEvent::ModelChanged(
+                        cfg.clone(),
+                        supports_images,
+                        context_window,
+                    ));
+                    // The system prompt is re-seeded for the new model (and
+                    // its capability note can change), so the meter must be
+                    // refreshed even before the next user turn.
+                    let _ = worker.events.send(UiEvent::ContextUsage {
+                        tokens: count_tokens(&worker.request_messages()),
+                    });
                     let _ = worker.events.send(UiEvent::Note(format!(
                         "model config saved: {}",
                         cfg.summary()
@@ -248,6 +262,11 @@ pub async fn worker(
                     "planning mode OFF".to_string()
                 };
                 let _ = worker.events.send(UiEvent::Note(note));
+                // The reminder counts toward the request payload. Update the
+                // meter at the moment the mode changes, not on the next turn.
+                let _ = worker.events.send(UiEvent::ContextUsage {
+                    tokens: count_tokens(&worker.request_messages()),
+                });
             }
             WorkerCommand::RestoreSession(session) => worker.restore_session(session),
             WorkerCommand::ListModels => match worker.client.fetch_models().await {
@@ -298,7 +317,7 @@ impl Worker {
         self.cancel.store(false, Ordering::Relaxed);
     }
 
-    async fn apply_model_config(&mut self, cfg: ModelConfig) -> Result<(ModelConfig, bool)> {
+    async fn apply_model_config(&mut self, cfg: ModelConfig) -> Result<(ModelConfig, bool, usize)> {
         // Persist in config/home and update runtime client + tool context config.
         self.tools.config.apply_model_config(&cfg)?;
         self.client.set_model_config(&cfg);
@@ -325,9 +344,21 @@ impl Worker {
         {
             self.session.messages[0] = system_message(&self.tools.config);
         }
+        // The window is a property of the active model/endpoint, not of the
+        // worker: refetch it after the client has been switched and rebuild the
+        // compaction policy before the next turn. `resolve_context_window`
+        // re-applies any PIXY_CONTEXT_WINDOW override.
+        let context_window =
+            compaction::resolve_context_window(self.client.fetch_context_window().await);
+        self.policy = CompactionPolicy::for_window(context_window);
+        // Exhaustion was decided against the old policy. A different window
+        // (or even a changed system prompt) can make compaction viable again,
+        // so give the session a fresh gate under the new policy.
+        self.compaction_gate = CompactionGate::default();
         Ok((
             self.client.model_config(),
             self.tools.config.model_supports_images,
+            context_window,
         ))
     }
 
@@ -344,6 +375,10 @@ impl Worker {
             .insert(0, system_message(&self.tools.config));
         let note = format!("session restored: {}", session.id());
         self.session = session;
+        // The exhaustion gate belongs to one session. Carrying it into a
+        // restored (possibly much smaller) transcript would silently disable
+        // compaction there for the rest of the worker's lifetime.
+        self.compaction_gate = CompactionGate::default();
         // Reset per-session state, but keep the startup Tor connection: it is
         // owned by the agent, not by any one session.
         let tor = self.tools.take_tor();
@@ -355,6 +390,13 @@ impl Worker {
         // lifetime. The TUI correlates tool events by id and may still hold
         // timers from before the restore; restarting at 1 could re-issue one.
         let _ = self.events.send(UiEvent::Note(note));
+        // The restored transcript has a freshly seeded system prompt (and a
+        // plan reminder when plan mode is on) that the UI cannot see. Report
+        // the real request size immediately instead of waiting for the first
+        // turn's ContextUsage and briefly showing a too-low number.
+        let _ = self.events.send(UiEvent::ContextUsage {
+            tokens: count_tokens(&self.request_messages()),
+        });
     }
 
     fn cancel_turn(&self) {
@@ -430,12 +472,20 @@ impl Worker {
                 let _ = self.events.send(UiEvent::Cancelled);
                 return Ok(());
             }
+            // The plan reminder is injected into the request but never stored
+            // in the session. Measure that transient part once so the compaction
+            // trigger, the exhaustion check and the UI meter all use the same
+            // token count as the payload actually sent to the model.
+            let planned_request = self.request_messages();
+            let transient_tokens =
+                count_tokens(&planned_request).saturating_sub(count_tokens(&self.session.messages));
             if let Some(outcome) = compact_if_needed(
                 &self.client,
                 &self.cancel,
                 self.policy,
                 &mut self.session,
                 &mut self.compaction_gate,
+                transient_tokens,
             )
             .await
             {
@@ -454,12 +504,9 @@ impl Worker {
             }
             let stream_events = self.events.clone();
             let cancel = self.cancel.clone();
+            // Rebuild after compaction so the payload (and the meter) reflect
+            // the rewritten session rather than the pre-compaction snapshot.
             let request_messages = self.request_messages();
-            // Report the size of this call's payload, including the transient
-            // plan reminder. Note (Review Bug 5): the compaction trigger counts
-            // `session.messages`, which does not contain the reminder, so in
-            // plan mode the meter can read slightly higher than the number the
-            // trigger uses.
             let _ = self.events.send(UiEvent::ContextUsage {
                 tokens: count_tokens(&request_messages),
             });
@@ -573,7 +620,7 @@ async fn conversation_loop(
     let mut empty_visible_replies = 0usize;
     let mut gate = CompactionGate::default();
     loop {
-        compact_if_needed(client, &never, policy, session, &mut gate).await;
+        compact_if_needed(client, &never, policy, session, &mut gate, 0).await;
         let turn = client.chat(&session.messages, &never).await?;
 
         let Some(call) = turn.tool_call else {
@@ -624,12 +671,18 @@ async fn compact_if_needed(
     policy: Option<CompactionPolicy>,
     session: &mut Session,
     gate: &mut CompactionGate,
+    transient_tokens: usize,
 ) -> Option<CompactionOutcome> {
     let policy = policy?;
     if gate.exhausted {
         return None;
     }
-    if !policy.should_compact(count_tokens(&session.messages)) {
+    // `transient_tokens` covers messages injected into the request but not
+    // persisted (currently only the plan reminder). Include them in both the
+    // trigger and the post-compaction exhaustion check so neither disagrees
+    // with the context meter or the payload sent to the server.
+    let used = count_tokens(&session.messages).saturating_add(transient_tokens);
+    if !policy.should_compact(used) {
         return None;
     }
     // Owned copy so the transcript path and the mutable message list can be
@@ -651,7 +704,10 @@ async fn compact_if_needed(
     )
     .await;
     match outcome {
-        Ok(outcome) => Some(settle_compaction(policy, &session.messages, gate, outcome)),
+        Ok(outcome) => {
+            let after = count_tokens(&session.messages).saturating_add(transient_tokens);
+            Some(settle_compaction(policy, after, gate, outcome))
+        }
         Err(error) => {
             eprintln!("compaction skipped (pipeline error): {error:#}");
             None
@@ -667,11 +723,11 @@ async fn compact_if_needed(
 /// to display; `gate.exhausted` is true once the session is declared full.
 fn settle_compaction(
     policy: CompactionPolicy,
-    messages: &[Value],
+    used_tokens: usize,
     gate: &mut CompactionGate,
     outcome: CompactionOutcome,
 ) -> CompactionOutcome {
-    if !policy.should_compact(count_tokens(messages)) {
+    if !policy.should_compact(used_tokens) {
         return outcome;
     }
     if gate.give_up() {
@@ -1318,6 +1374,78 @@ mod tests {
         assert!(!content.contains("Durable memory"));
     }
 
+    #[tokio::test]
+    async fn toggling_plan_mode_refreshes_the_context_meter() {
+        let (config, _dir) = temp_config();
+        let (commands, cmd_rx) = mpsc::unbounded_channel();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(worker(
+            LlmClient::new(config.clone()),
+            ToolContext::new(config.clone()),
+            init_session(&config).unwrap(),
+            32_768,
+            cmd_rx,
+            events,
+        ));
+        commands.send(WorkerCommand::SetPlanMode(true)).unwrap();
+        commands.send(WorkerCommand::Shutdown).unwrap();
+        handle.await.unwrap();
+
+        let mut usages = Vec::new();
+        while let Ok(event) = received.try_recv() {
+            if let UiEvent::ContextUsage { tokens } = event {
+                usages.push(tokens);
+            }
+        }
+        assert_eq!(usages.len(), 2, "startup and plan-toggle measurements");
+        assert!(
+            usages[1] > usages[0],
+            "the reminder is part of the next request: {:?}",
+            usages
+        );
+    }
+
+    #[test]
+    fn restoring_a_session_resets_the_compaction_gate_and_reports_usage() {
+        let (config, _dir) = temp_config();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: {
+                let mut gate = CompactionGate::default();
+                gate.give_up();
+                gate
+            },
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+        };
+        assert!(worker.compaction_gate.exhausted, "gate starts exhausted");
+
+        let mut restored = Session::new(&config).unwrap();
+        restored.push("user", "hello again").unwrap();
+        worker.restore_session(restored);
+
+        assert!(
+            !worker.compaction_gate.exhausted,
+            "a different session must compact normally"
+        );
+        assert!(
+            received
+                .try_recv()
+                .is_ok_and(|event| matches!(event, UiEvent::Note(_))),
+            "restore note is still sent"
+        );
+        assert!(
+            matches!(received.try_recv(), Ok(UiEvent::ContextUsage { tokens }) if tokens > 0),
+            "the UI gets the real size of the restored request"
+        );
+    }
+
     /// Review Bug 1: a compaction that leaves usage at the trigger line must
     /// close the gate, so the tool loop stops paying for summarizer calls that
     /// free nothing. Before, the trigger re-fired every round, forever.
@@ -1361,7 +1489,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let settled = settle_compaction(policy, &session.messages, &mut gate, outcome);
+            let settled =
+                settle_compaction(policy, count_tokens(&session.messages), &mut gate, outcome);
             assert!(
                 settled
                     .note
@@ -1371,10 +1500,9 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "exactly one summarizer call, not one per round"
+        assert!(
+            calls.load(Ordering::SeqCst) <= 1,
+            "at most one summarizer call, not one per round (zero when there is no new history to summarise)"
         );
         assert!(gate.exhausted, "the gate is closed");
         assert_eq!(
@@ -1393,7 +1521,7 @@ mod tests {
         let below = vec![json!({"role": "user", "content": "small"})];
         let outcome = settle_compaction(
             policy,
-            &below,
+            count_tokens(&below),
             &mut gate,
             CompactionOutcome {
                 tokens_freed: 5_000,

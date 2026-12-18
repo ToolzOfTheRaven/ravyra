@@ -58,7 +58,7 @@ pub enum UiEvent {
     ContextUsage { tokens: usize },
     /// Active model configuration changed; the bool is the freshly resolved
     /// image-support flag (probe-aware, resolved worker-side).
-    ModelChanged(ModelConfig, bool),
+    ModelChanged(ModelConfig, bool, usize),
     /// A note to show in the transcript.
     Note(String),
     /// An error occurred.
@@ -504,12 +504,16 @@ impl App {
                     glyphs::gear()
                 )));
             }
-            UiEvent::ModelChanged(cfg, supports_images) => {
+            UiEvent::ModelChanged(cfg, supports_images, context_window) => {
                 self.model = cfg.model.clone();
                 self.base_url = Some(cfg.base_url.clone());
                 self.thinking = Some(cfg.thinking.label().to_string());
                 self.vision = cfg.vision;
                 self.model_supports_images = supports_images;
+                // A different model can report a different context window.
+                // Keep the meter's denominator in step with the worker's new
+                // compaction policy instead of showing last model's budget.
+                self.context_window = context_window.max(1);
             }
             UiEvent::Note(text) => {
                 self.transcript.push(TranscriptItem::Note(text));
@@ -3799,6 +3803,20 @@ mod tests {
         assert!(render_rows(&mut app)
             .join("\n")
             .contains("no saved sessions"));
+    }
+
+    #[test]
+    fn model_change_refreshes_the_context_window_denominator() {
+        let mut app = seeded_app();
+        app.apply_event(UiEvent::ModelChanged(
+            ModelConfig::new("http://127.0.0.1:8080/v1", "small-model", ThinkingMode::Off),
+            false,
+            65_536,
+        ));
+        assert_eq!(app.context_window, 65_536);
+
+        app.apply_event(UiEvent::ContextUsage { tokens: 32_768 });
+        assert_eq!(app.context_percent(), 50, "percent uses the new window");
     }
 
     /// The context meter must track the worker's measurement, not the stream.

@@ -176,27 +176,16 @@ impl LlmClient {
                 let line = buffer[..pos].trim().to_string();
                 buffer.drain(..=pos);
                 if let Some(delta) = parse_sse_delta(&line) {
-                    if !delta.reasoning.is_empty() {
-                        if !reasoning_open {
-                            reasoning_open = true;
-                            let tag = "<thinking>";
-                            on_delta(tag);
-                            full.push_str(tag);
-                        }
-                        on_delta(&delta.reasoning);
-                        full.push_str(&delta.reasoning);
-                    }
-                    if !delta.content.is_empty() {
-                        if reasoning_open {
-                            reasoning_open = false;
-                            let tag = "</thinking>";
-                            on_delta(tag);
-                            full.push_str(tag);
-                        }
-                        on_delta(&delta.content);
-                        full.push_str(&delta.content);
-                    }
+                    absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
                 }
+            }
+        }
+        // A server may close the stream without a final newline. Dropping the
+        // tail of the buffer would lose the last content chunk from both the
+        // visible reply and the persisted context.
+        if !buffer.trim().is_empty() {
+            if let Some(delta) = parse_sse_delta(buffer.trim()) {
+                absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
             }
         }
         if reasoning_open {
@@ -310,13 +299,17 @@ fn parse_model_supports_images(body: &Value, model: &str) -> Option<bool> {
 
 /// Pull the context length out of a `/models` response body. Looks up the
 /// configured model in `data[]` and tries the field names seen across
-/// OpenAI-compatible servers (vLLM, llama.cpp, LM Studio).
+/// OpenAI-compatible servers (vLLM, llama.cpp, LM Studio). If the configured
+/// id is absent, a lone advertised model is assumed to be the one in use —
+/// borrowing a context window from an unrelated entry is worse than falling
+/// back to the conservative default.
 fn parse_context_window(body: &Value, model: &str) -> Option<usize> {
     let data = body["data"].as_array()?;
-    let entry = data
-        .iter()
-        .find(|m| m["id"].as_str() == Some(model))
-        .or_else(|| data.first())?;
+    let entry = match data.iter().find(|m| m["id"].as_str() == Some(model)) {
+        Some(entry) => entry,
+        None if data.len() == 1 => data.first()?,
+        None => return None,
+    };
     [
         "/context_length",
         "/max_model_len",
@@ -335,6 +328,35 @@ fn parse_context_window(body: &Value, model: &str) -> Option<usize> {
 struct SseDelta {
     content: String,
     reasoning: String,
+}
+
+/// Fold one parsed delta into the accumulated reply and the stream callback.
+fn absorb_sse_delta<F: FnMut(&str)>(
+    delta: SseDelta,
+    full: &mut String,
+    reasoning_open: &mut bool,
+    on_delta: &mut F,
+) {
+    if !delta.reasoning.is_empty() {
+        if !*reasoning_open {
+            *reasoning_open = true;
+            let tag = "<thinking>";
+            on_delta(tag);
+            full.push_str(tag);
+        }
+        on_delta(&delta.reasoning);
+        full.push_str(&delta.reasoning);
+    }
+    if !delta.content.is_empty() {
+        if *reasoning_open {
+            *reasoning_open = false;
+            let tag = "</thinking>";
+            on_delta(tag);
+            full.push_str(tag);
+        }
+        on_delta(&delta.content);
+        full.push_str(&delta.content);
+    }
 }
 
 /// Parse one SSE line, returning content/reasoning deltas if present.
@@ -936,9 +958,9 @@ fn json_object_in(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_tool_call, human_size, json_object_in, parse_context_window,
+        absorb_sse_delta, extract_tool_call, human_size, json_object_in, parse_context_window,
         salvage_live_tool_call, split_tool_block, text_without_tool_call, tool_args_summary_of,
-        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN,
+        Config, LlmClient, SseDelta, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
     use serde_json::json;
 
@@ -1300,9 +1322,35 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_first_model_and_llama_cpp_fields() {
+    fn falls_back_only_when_one_model_and_llama_cpp_fields() {
         let body = json!({"data": [{"id": "x", "meta": {"n_ctx": 131072}}]});
         assert_eq!(parse_context_window(&body, "missing"), Some(131_072));
+    }
+
+    #[test]
+    fn does_not_borrow_a_context_window_from_an_unrelated_model() {
+        let body = json!({"data": [{"id": "other", "context_length": 8192},
+                                   {"id": "third", "context_length": 131072}]});
+        assert_eq!(parse_context_window(&body, "missing"), None);
+    }
+
+    #[test]
+    fn sse_delta_folds_reasoning_and_content_into_one_reply() {
+        let mut full = String::new();
+        let mut reasoning_open = false;
+        let mut streamed = String::new();
+        absorb_sse_delta(
+            SseDelta {
+                content: "answer".to_string(),
+                reasoning: "thought".to_string(),
+            },
+            &mut full,
+            &mut reasoning_open,
+            &mut |piece: &str| streamed.push_str(piece),
+        );
+        assert_eq!(full, "<thinking>thought</thinking>answer");
+        assert_eq!(streamed, full);
+        assert!(!reasoning_open);
     }
 
     #[test]

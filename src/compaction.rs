@@ -65,12 +65,19 @@ const FALLBACK_CONTEXT_WINDOW: usize = 32_768;
 /// loops: `PIXY_CONTEXT_WINDOW` override, else the server-reported value,
 /// else the conservative fallback. Garbage env values are ignored.
 pub fn resolve_context_window(server_reported: Option<usize>) -> usize {
-    std::env::var("PIXY_CONTEXT_WINDOW")
-        .ok()
-        .and_then(|value| value.parse::<f64>().ok())
-        .map(|value| value as usize)
-        .or(server_reported)
+    parse_context_window_override(std::env::var("PIXY_CONTEXT_WINDOW").ok())
+        .or_else(|| server_reported.filter(|value| *value > 0))
         .unwrap_or(FALLBACK_CONTEXT_WINDOW)
+}
+
+/// Parse `PIXY_CONTEXT_WINDOW`. Negative, zero, fractional and overflowing
+/// values are garbage, not a 0/1-token window: `as usize` used to turn `-1`
+/// and `NaN` into 0, which silently disabled compaction and pinned the meter
+/// at 100%. Tested directly so no test has to mutate the process environment.
+fn parse_context_window_override(raw: Option<String>) -> Option<usize> {
+    let value = raw?;
+    let parsed = value.trim().parse::<usize>().ok()?;
+    (parsed > 0).then_some(parsed)
 }
 
 /// Estimate tokens in a text span (chars/4, rounded up).
@@ -100,13 +107,18 @@ fn message_content_tokens(content: Option<&Value>) -> usize {
                 }
             }
             Some("image_url") => {
-                let payload_len = part
+                // Only a small inline data URL is cheap. A normal HTTP URL is
+                // short as a string but still costs a full image in the model
+                // window; a missing/non-string URL must not silently become a
+                // 2-token placeholder either.
+                let tmp = part
                     .get("image_url")
                     .and_then(|url| url.get("url"))
-                    .and_then(Value::as_str)
-                    .map(str::len)
-                    .unwrap_or(0);
-                if payload_len <= IMAGE_BASE64_TEXT_CHARS {
+                    .and_then(Value::as_str);
+                let tiny_inline = tmp.is_some_and(|url| {
+                    url.starts_with("data:") && url.chars().count() <= IMAGE_BASE64_TEXT_CHARS
+                });
+                if tiny_inline {
                     text_tokens += estimate_tokens("[image]");
                 } else {
                     images += 1;
@@ -132,9 +144,12 @@ fn message_tokens(message: &Value) -> usize {
 /// Derived compaction budgets for one context window (doc §5.4, §5.8).
 ///
 /// `trigger_hi` fires compaction *before* the usable budget is threatened
-/// (worst-case margin included); `release_lo` is the hysteresis floor — if
-/// usage is still above it *after* a compaction, the harness is in structural
-/// overload and no summary can fix it.
+/// (worst-case margin included). `release_lo` is retained as the half-budget
+/// planning split, not as the post-compaction gate: realistic fixed cost
+/// (system prompt + summary + tail) legitimately lands above it, so using it
+/// to close the gate disabled compaction on almost every run. The gate uses
+/// `trigger_hi`, the line that actually decides whether another round would
+/// make progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionPolicy {
     pub window: usize,
@@ -142,7 +157,8 @@ pub struct CompactionPolicy {
     pub usable_budget: usize,
     /// T_hi — trigger line.
     pub trigger_hi: usize,
-    /// T_lo — release / overload line.
+    /// T_lo — half-budget diagnostic split (not the gate threshold; see the
+    /// struct docs).
     pub release_lo: usize,
     /// Token cap for the verbatim recent tail kept after compaction.
     pub tail_budget: usize,
@@ -536,58 +552,68 @@ where
     let history = &body[..body.len().saturating_sub(tail.len())];
 
     // 4. L2: contract-verified summary; one retry with a larger budget,
-    //    then a mechanical fallback (R8).
-    let previous = sticky_sections_from(&last_summary_text(messages));
+    //    then a mechanical fallback (R8). With no new history there is nothing
+    //    to summarise: carry the previous summary forward verbatim rather than
+    //    paying for two summarizer calls that can only add tokens.
+    let previous_text = last_summary_text(messages);
+    let previous = sticky_sections_from(&previous_text);
     let mut summary_text = None;
+    let mut llm_summary = false;
+    let tombstone_note = format!("{tombstoned} tokens tombstoned");
     let note;
-    match attempt_summary(
-        history,
-        previous.as_deref(),
-        policy.summary_budget,
-        &mut summarize,
-    )
-    .await
-    {
-        Ok(text) => {
-            summary_text = Some(text);
-            note = format!("llm summary, {tombstoned} tombstones");
+    if history.is_empty() {
+        if previous_text.is_empty() {
+            note = format!("no new history to summarise; verbatim tail only, {tombstone_note}");
+        } else {
+            let carried = previous_text
+                .strip_prefix(SUMMARY_PREFIX)
+                .unwrap_or(&previous_text)
+                .to_string();
+            summary_text = Some(carried);
+            note = format!("carried previous summary (no new history), {tombstone_note}");
         }
-        Err(first) => {
-            match attempt_summary(
-                history,
-                previous.as_deref(),
-                policy.summary_budget * 2,
-                &mut summarize,
-            )
-            .await
-            {
-                Ok(text) => {
-                    summary_text = Some(text);
-                    note = format!("llm summary (retry), {tombstoned} tombstones");
-                }
-                Err(second) => {
-                    note = format!("fallback after summary failure ({first}; retry: {second}), {tombstoned} tombstones");
+    } else {
+        match attempt_summary(
+            history,
+            previous.as_deref(),
+            policy.summary_budget,
+            &mut summarize,
+        )
+        .await
+        {
+            Ok(text) => {
+                summary_text = Some(text);
+                llm_summary = true;
+                note = format!("llm summary, {tombstone_note}");
+            }
+            Err(first) => {
+                match attempt_summary(
+                    history,
+                    previous.as_deref(),
+                    policy.summary_budget * 2,
+                    &mut summarize,
+                )
+                .await
+                {
+                    Ok(text) => {
+                        summary_text = Some(text);
+                        llm_summary = true;
+                        note = format!("llm summary (retry), {tombstone_note}");
+                    }
+                    Err(second) => {
+                        note = format!("fallback after summary failure ({first}; retry: {second}), {tombstone_note}");
+                    }
                 }
             }
         }
     }
-    let llm_summary = summary_text.is_some();
-    let summary_text = summary_text.or_else(|| Some(fallback_summary_text(history, &tail)));
+    let summary_text = summary_text.or_else(|| {
+        (!history.is_empty()).then(|| fallback_summary_text(history, previous.as_deref()))
+    });
 
     // 5. Apply: system + summary message + verbatim tail; journal the event.
     let freed_before = count_tokens(messages);
-    let mut new_messages = system;
-    if let Some(text) = &summary_text {
-        new_messages.push(json!({ "role": "user", "content": format!("{SUMMARY_PREFIX}{text}") }));
-    }
-    // Review Bug 6: the tail may still contain the *previous* summary message.
-    // Keeping it would put two overlapping `[CONTEXT SUMMARY]` blocks in the
-    // session, so drop any summary message from the tail — the new one
-    // supersedes it and the sticky sections were carried forward verbatim.
-    new_messages.extend(
-        tail.into_iter()
-            .filter(|message| !is_summary_message(message)),
-    );
+    let new_messages = apply_compacted_messages(system, summary_text, tail);
     let fixed_tokens = new_messages
         .iter()
         .filter(|message| message["role"] == json!("system") || is_summary_message(message))
@@ -606,7 +632,13 @@ where
         .map(|diagnostic| format!("{note} — {diagnostic}"))
         .unwrap_or(note);
 
-    journal_event(transcript, &archive_path, tokens_freed, llm_summary, &note)?;
+    // Journaling is observability, not correctness. The in-memory session has
+    // already been compacted (and archived) by this point: returning `Err`
+    // here used to make the caller report "compaction skipped" and skip gate
+    // settlement even though the context was actually rewritten.
+    if let Err(error) = journal_event(transcript, &archive_path, tokens_freed, llm_summary, &note) {
+        eprintln!("compaction journal write failed: {error:#}");
+    }
     Ok(CompactionOutcome { tokens_freed, note })
 }
 
@@ -619,6 +651,50 @@ fn is_summary_message(message: &Value) -> bool {
     message["content"]
         .as_str()
         .is_some_and(|content| content.starts_with(SUMMARY_PREFIX))
+}
+
+/// Assemble the compacted transcript: static system prompt, one summary, then
+/// the safe verbatim tail.
+///
+/// The old summary is dropped (its sticky sections were carried forward), and
+/// an orphaned tool result at the cut boundary is dropped too. When the tail
+/// starts with a plain user turn, the summary is merged into that message so
+/// the model does not receive two consecutive user turns — some compatible
+/// servers reject that shape, and the summary itself stays recognisable via
+/// its `[CONTEXT SUMMARY]` prefix.
+fn apply_compacted_messages(
+    system: Vec<Value>,
+    summary_text: Option<String>,
+    tail: Vec<Value>,
+) -> Vec<Value> {
+    let mut tail: Vec<Value> = tail
+        .into_iter()
+        .filter(|message| !is_summary_message(message))
+        .collect();
+    while tail.first().is_some_and(is_tool_result) {
+        tail.remove(0);
+    }
+
+    let mut kept = system;
+    if let Some(text) = summary_text {
+        let summary = format!("{SUMMARY_PREFIX}{text}");
+        let merge_into_tail_user = tail
+            .first()
+            .is_some_and(|message| message["role"] == json!("user"))
+            && tail[0]["content"].is_string();
+        if merge_into_tail_user {
+            let first = tail.remove(0);
+            let existing = first["content"].as_str().unwrap_or_default();
+            kept.push(json!({
+                "role": "user",
+                "content": format!("{summary}\n\n{existing}"),
+            }));
+        } else {
+            kept.push(json!({ "role": "user", "content": summary }));
+        }
+    }
+    kept.extend(tail);
+    kept
 }
 
 /// Try one summarizer call + mechanical contract check (doc §5.6).
@@ -655,7 +731,7 @@ fn last_summary_text(messages: &[Value]) -> String {
 
 /// Deterministic fallback summary (R8): the summarizer is down, but the task
 /// must continue. State the situation honestly instead of faking an LLM text.
-fn fallback_summary_text(history: &[Value], tail: &[Value]) -> String {
+fn fallback_summary_text(history: &[Value], sticky: Option<&str>) -> String {
     // Review Bug 3: tool results are also `role: "user"` in this harness, so
     // the first user message may be a tool result or a tombstone. Using it as
     // the objective would make the fallback summary's most important section
@@ -678,19 +754,37 @@ fn fallback_summary_text(history: &[Value], tail: &[Value]) -> String {
     // line would do (Review 2.3).
     let full_first_line = first_user.lines().next().unwrap_or("(unknown)");
     let mut first_line: String = full_first_line.chars().take(117).collect();
-    if full_first_line.chars().count() > 120 {
+    if full_first_line.chars().count() > 117 {
         first_line.push_str("...");
     }
+    // The summarizer is down, but sticky DECISIONS/ERRORS/USER FACTS are the
+    // sections most expensive to lose. Carry them forward mechanically rather
+    // than replacing them with "none carried" on every fallback.
+    let sticky = sticky.unwrap_or("");
+    let carried = |number: usize, header: &str, default: &str| {
+        section_text(sticky, number, header)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(default)
+            .to_string()
+    };
+    let decisions = carried(4, SUMMARY_SECTIONS[3], "none carried");
+    let lessons = carried(
+        5,
+        SUMMARY_SECTIONS[4],
+        "the LLM summarizer failed; compaction fell back to pruning.",
+    );
+    let facts = carried(6, SUMMARY_SECTIONS[5], "none carried");
     format!(
         "1. OBJECTIVE: {first_line}\n\
          2. ENVIRONMENT: (auto-compaction fallback — summarizer unavailable)\n\
          3. STATE: {n} earlier turns were pruned; their full text is archived.\n\
-         4. DECISIONS: none carried\n\
-         5. ERRORS & LESSONS: the LLM summarizer failed; compaction fell back to pruning.\n\
-         6. USER FACTS: none carried\n\
+         4. DECISIONS: {decisions}\n\
+         5. ERRORS & LESSONS: {lessons}\n\
+         6. USER FACTS: {facts}\n\
          7. NEXT STEP: continue from the messages below.\n\
          8. OPEN QUESTIONS: none",
-        n = history.len().saturating_sub(tail.len())
+        n = history.len()
     )
 }
 
@@ -803,6 +897,30 @@ mod tests {
     }
 
     #[test]
+    fn context_window_override_accepts_only_positive_integers() {
+        assert_eq!(
+            parse_context_window_override(Some(" 65536 ".to_string())),
+            Some(65_536)
+        );
+        for garbage in [
+            "",
+            "0",
+            "-1",
+            "1.5",
+            "NaN",
+            "inf",
+            "999999999999999999999999999999999999",
+        ] {
+            assert_eq!(
+                parse_context_window_override(Some(garbage.to_string())),
+                None,
+                "{garbage} must be ignored"
+            );
+        }
+        assert_eq!(parse_context_window_override(None), None);
+    }
+
+    #[test]
     fn estimate_tokens_rounds_up() {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("abcd"), 1);
@@ -864,6 +982,58 @@ mod tests {
         );
     }
 
+    /// A short HTTP URL is still a whole image in the model's window; a
+    /// missing or malformed URL must not be treated as a tiny placeholder.
+    #[test]
+    fn non_inline_image_urls_are_charged_the_vision_constant() {
+        for image in [
+            json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}),
+            json!({"type": "image_url", "image_url": {}}),
+            json!({"type": "image_url", "image_url": {"url": 7}}),
+        ] {
+            let content = json!([image]);
+            assert_eq!(
+                message_content_tokens(Some(&content)),
+                IMAGE_TOKENS,
+                "every real/unknown image costs a full image: {content}"
+            );
+        }
+    }
+
+    /// The fallback's STATE line must count the turns actually being
+    /// summarised, not `history.len() - tail.len()` (which undercounted when
+    /// the tail was longer than the pruned prefix).
+    #[test]
+    fn fallback_summary_counts_the_pruned_history() {
+        let history = vec![
+            json!({"role": "user", "content": "first task"}),
+            json!({"role": "assistant", "content": "working"}),
+            json!({"role": "user", "content": "continue"}),
+        ];
+        let summary = fallback_summary_text(&history, None);
+        assert!(
+            summary.contains("3 earlier turns were pruned"),
+            "history length is the pruned count: {summary}"
+        );
+    }
+
+    /// When the summarizer is unavailable, the mechanical fallback must still
+    /// carry the sticky sections verbatim instead of writing "none carried".
+    #[test]
+    fn fallback_summary_carries_sticky_sections() {
+        let history = vec![json!({"role": "user", "content": "new task"})];
+        let sticky = concat!(
+            "4. DECISIONS: keep the old design\n",
+            "5. ERRORS & LESSONS: fmt failed once\n",
+            "6. USER FACTS: terse answers\n",
+        );
+        let summary = fallback_summary_text(&history, Some(sticky));
+        assert!(summary.contains("4. DECISIONS: keep the old design"));
+        assert!(summary.contains("5. ERRORS & LESSONS: fmt failed once"));
+        assert!(summary.contains("6. USER FACTS: terse answers"));
+        assert!(check_summary_contract(&summary).is_ok());
+    }
+
     /// Review 2.3: the fallback summary must not panic on a long multibyte
     /// first line — byte offset 117 lands mid-character in both cases here.
     #[test]
@@ -877,9 +1047,13 @@ mod tests {
             "kurz".to_string(),
         ] {
             let history = vec![json!({"role": "user", "content": line})];
-            let summary = fallback_summary_text(&history, &[]);
+            let summary = fallback_summary_text(&history, None);
             assert!(check_summary_contract(&summary).is_ok(), "line of {line:?}");
         }
+        // 118–120 chars used to be clipped without any truncation marker.
+        let clipped =
+            fallback_summary_text(&[json!({"role": "user", "content": "x".repeat(118)})], None);
+        assert!(clipped.contains("..."), "clipped text is marked: {clipped}");
     }
 
     /// Review 2.4: two archives claimed in the same second get distinct names
@@ -1303,6 +1477,76 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// With no new turns to condense, compaction must carry the existing
+    /// summary forward instead of paying for summarizer calls that only add
+    /// tokens — and must not drop the only summary in the session.
+    #[tokio::test]
+    async fn pipeline_carries_the_previous_summary_when_there_is_no_new_history() {
+        let dir = scratch_dir("carry-summary");
+        let transcript = dir.join("session-x.jsonl");
+        let old = format!("{SUMMARY_PREFIX}{}", valid_summary());
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": old.clone()}),
+            json!({"role": "assistant", "content": "still working"}),
+        ];
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        let calls = std::cell::Cell::new(0usize);
+        let outcome = compact_session(
+            &mut SessionView {
+                transcript_path: &transcript,
+                messages: &mut messages,
+            },
+            &policy,
+            |_prompt: String| {
+                calls.set(calls.get() + 1);
+                async { Ok(valid_summary()) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls.get(), 0, "no summarizer call without new history");
+        assert!(outcome.note.contains("carried previous summary"));
+        let summaries: Vec<&str> = messages
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .filter(|c| c.starts_with(SUMMARY_PREFIX))
+            .collect();
+        assert_eq!(summaries.len(), 1, "exactly one summary survives");
+        assert_eq!(summaries[0], old);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A journal write is observability, not part of the compaction contract.
+    /// Failing it after the session was rewritten must not surface as
+    /// "compaction skipped" and must not undo the rewrite.
+    #[tokio::test]
+    async fn journal_write_failure_does_not_undo_compaction() {
+        let dir = scratch_dir("journal-fail");
+        let transcript = dir.join("session-x.jsonl");
+        std::fs::create_dir_all(dir.join("compactions.jsonl")).unwrap();
+        let mut messages = padded_conversation(30);
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        let outcome = compact_session(
+            &mut SessionView {
+                transcript_path: &transcript,
+                messages: &mut messages,
+            },
+            &policy,
+            |_prompt: String| async { Ok(valid_summary()) },
+        )
+        .await
+        .expect("journal failure is logged, not fatal");
+
+        assert!(outcome.tokens_freed > 0);
+        assert!(
+            messages.iter().any(is_summary_message),
+            "the rewritten session survives a journal failure"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn pipeline_retries_once_on_contract_violation() {
         let dir = scratch_dir("retry");
@@ -1358,7 +1602,7 @@ mod tests {
             json!({"role": "user", "content": "the real task: fix the build"}),
         ];
         tombstone_stale_tool_results(&mut history, 0);
-        let summary = fallback_summary_text(&history, &[]);
+        let summary = fallback_summary_text(&history, None);
         assert!(
             summary.contains("1. OBJECTIVE: the real task: fix the build"),
             "objective is the first real user turn: {summary}"
@@ -1373,7 +1617,7 @@ mod tests {
     #[test]
     fn fallback_objective_is_unknown_when_only_tool_results_exist() {
         let history = vec![tool_result_message(&"x".repeat(2_000))];
-        let summary = fallback_summary_text(&history, &[]);
+        let summary = fallback_summary_text(&history, None);
         assert!(summary.contains("1. OBJECTIVE: (unknown)"), "{summary}");
     }
 
@@ -1428,6 +1672,30 @@ mod tests {
             "the stale summary is gone"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A summary is injected as a user message. If the verbatim tail also
+    /// starts with a user turn, merge them so the model never sees two
+    /// consecutive user messages after compaction.
+    #[test]
+    fn compaction_merges_the_summary_into_a_user_starting_tail() {
+        let system = vec![json!({"role": "system", "content": "sys"})];
+        let tail = vec![
+            json!({"role": "user", "content": "new question"}),
+            json!({"role": "assistant", "content": "answer"}),
+        ];
+        let compacted = apply_compacted_messages(system, Some(valid_summary()), tail);
+        let roles: Vec<&str> = compacted
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or("?"))
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant"]);
+        let merged = compacted[1]["content"].as_str().unwrap();
+        assert!(
+            merged.starts_with(SUMMARY_PREFIX),
+            "summary stays detectable"
+        );
+        assert!(merged.contains("new question"), "tail turn is preserved");
     }
 
     #[test]
