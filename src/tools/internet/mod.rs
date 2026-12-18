@@ -5,6 +5,7 @@
 //! an `action` (`search` / `fetch` / `download`) plus action-specific
 //! arguments; the wire protocol lives in [`http`].
 
+pub mod connectivity;
 pub mod dom;
 pub mod download;
 pub mod html;
@@ -12,6 +13,8 @@ pub mod http;
 pub mod page;
 pub mod search;
 pub mod tor;
+
+pub use connectivity::internet_available;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -23,6 +26,9 @@ use super::ToolContext;
 /// Snapshot of the embedded Tor client's observable state for the UI.
 #[derive(Clone, Debug, Default)]
 pub struct TorStatus {
+    /// True when the startup probe found no internet: Tor is never started and
+    /// the side panel shows Offline Mode instead of the Tor route details.
+    pub offline: bool,
     /// Whether the shared Tor client has finished bootstrapping.
     pub bootstrapped: bool,
     /// Human-readable bootstrap/lifecycle state.
@@ -37,6 +43,10 @@ pub struct TorStatus {
     pub requests: u64,
 }
 
+/// Serializes the few tests that mutate the process-wide status snapshot.
+#[cfg(test)]
+pub(crate) static STATUS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn status_cell() -> &'static Mutex<TorStatus> {
     static STATUS: OnceLock<Mutex<TorStatus>> = OnceLock::new();
     STATUS.get_or_init(|| {
@@ -49,7 +59,10 @@ fn status_cell() -> &'static Mutex<TorStatus> {
 
 /// Returns the current Tor/internet status snapshot for the UI side panel.
 pub fn tor_status() -> TorStatus {
-    status_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    status_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 fn update_status(mut f: impl FnMut(&mut TorStatus)) {
@@ -60,8 +73,25 @@ fn update_status(mut f: impl FnMut(&mut TorStatus)) {
 pub(crate) fn set_bootstrap_state(state: impl Into<String>, bootstrapped: bool) {
     let state = state.into();
     update_status(move |s| {
+        // Any bootstrap state means we are online, so a previous Offline Mode
+        // from an earlier probe must not linger in the side panel.
+        s.offline = false;
         s.bootstrap_state = state.clone();
         s.bootstrapped = bootstrapped;
+    });
+}
+
+/// Record that the startup probe found no internet: skip Tor entirely and
+/// let the UI show Offline Mode. No stale request stats are shown.
+pub(crate) fn set_offline() {
+    update_status(|s| {
+        s.offline = true;
+        s.bootstrapped = false;
+        s.bootstrap_state = "Offline Mode — no internet connection".to_string();
+        s.last_action.clear();
+        s.last_target.clear();
+        s.last_result.clear();
+        s.requests = 0;
     });
 }
 
@@ -90,8 +120,8 @@ fn note_result(result: &Result<Value>) {
     });
 }
 
-/// Runs one `internet` tool call: validates the action, ensures the shared
-/// Tor client exists, then dispatches to the action handler.
+/// Runs one `internet` tool call: validates the action, takes the shared Tor
+/// client established at agent startup, then dispatches to the action handler.
 pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let action = call
         .get("action")
@@ -101,15 +131,22 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
         bail!("unknown internet action '{action}' — use one of: search, fetch, download");
     }
     let target = match action {
-        "search" => call.get("query").and_then(Value::as_str).unwrap_or("").to_string(),
-        "fetch" | "download" => call.get("url").and_then(Value::as_str).unwrap_or("").to_string(),
+        "search" => call
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "fetch" | "download" => call
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         _ => String::new(),
     };
     note_request(action, &target);
-    let client = match tor::shared_client(&ctx.config.home).await {
+    let client = match ctx.tor_client() {
         Ok(c) => c,
         Err(e) => {
-            set_bootstrap_state(format!("error: {e}"), false);
             note_result(&Err(anyhow::anyhow!("{e}")));
             return Err(e);
         }
@@ -251,6 +288,31 @@ mod tests {
         assert!(err.contains("unsupported URL scheme"));
     }
 
+    #[test]
+    fn tor_status_tracks_startup_offline_and_shutdown() {
+        let _guard = STATUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_offline();
+        let status = tor_status();
+        assert!(status.offline);
+        assert!(!status.bootstrapped);
+        assert_eq!(
+            status.bootstrap_state,
+            "Offline Mode — no internet connection"
+        );
+        assert_eq!(status.requests, 0);
+
+        set_bootstrap_state("bootstrapped (embedded Arti)", true);
+        let status = tor_status();
+        assert!(!status.offline);
+        assert!(status.bootstrapped);
+        assert!(status.bootstrap_state.contains("bootstrapped"));
+
+        tor::mark_closed();
+        let status = tor_status();
+        assert!(!status.bootstrapped);
+        assert_eq!(status.bootstrap_state, "closed (agent shutdown)");
+    }
+
     /// Live smoke test: real Tor bootstrap + real HTTPS fetch. Ignored by
     /// default because it needs network access and can take a minute+.
     #[tokio::test]
@@ -258,7 +320,7 @@ mod tests {
     async fn live_tor_fetch_smoke() {
         let home = std::env::temp_dir().join("pixy-tor-smoke");
         std::fs::create_dir_all(&home).unwrap();
-        let client = tor::shared_client(&home).await.expect("bootstrap tor");
+        let client = tor::bootstrap(&home).await.expect("bootstrap tor");
         let url = Url::parse("https://example.com/").unwrap();
         let report = page::fetch_page(&client, url, 60, 512 * 1024)
             .await

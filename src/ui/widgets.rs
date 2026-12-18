@@ -70,6 +70,8 @@ pub struct SidePanelInfo<'a> {
     pub context_pct: u8,
     pub session_tokens: usize,
     pub context_window: usize,
+    /// Startup probe found no internet: show Offline Mode instead of Tor.
+    pub offline: bool,
     pub tor_bootstrapped: bool,
     pub tor_state: &'a str,
     pub tor_last_action: &'a str,
@@ -78,7 +80,8 @@ pub struct SidePanelInfo<'a> {
     pub tor_requests: u64,
 }
 
-/// Draw the right-side info panel: model/context details and Tor route status.
+/// Draw the right-side info panel: model/context details and connection status
+/// (the Tor route, or Offline Mode when the startup probe found no internet).
 pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
     if area.width < 16 || area.height < 6 {
         return;
@@ -102,16 +105,35 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
     let dim = |s: String| Span::styled(s, theme::dim());
 
     lines.push(Line::from(Span::styled("Model", theme::user_label())));
-    lines.push(Line::from(vec![label("name: "), value(truncate_chars(info.model, inner.width.saturating_sub(6) as usize))]));
-    lines.push(Line::from(vec![label("think: "), value(info.thinking.to_string())]));
-    lines.push(Line::from(vec![label("image: "), value(info.vision.to_string())]));
+    lines.push(Line::from(vec![
+        label("name: "),
+        value(truncate_chars(
+            info.model,
+            inner.width.saturating_sub(6) as usize,
+        )),
+    ]));
+    lines.push(Line::from(vec![
+        label("think: "),
+        value(info.thinking.to_string()),
+    ]));
+    lines.push(Line::from(vec![
+        label("image: "),
+        value(info.vision.to_string()),
+    ]));
     lines.push(Line::from(""));
 
     lines.push(Line::from(Span::styled("Context", theme::user_label())));
-    lines.push(Line::from(vec![label("usage: "), value(format!("{}%", info.context_pct))]));
+    lines.push(Line::from(vec![
+        label("usage: "),
+        value(format!("{}%", info.context_pct)),
+    ]));
     lines.push(Line::from(vec![
         label("tokens: "),
-        value(format!("{} / {}k", info.session_tokens, info.context_window / 1000)),
+        value(format!(
+            "{} / {}k",
+            info.session_tokens,
+            info.context_window / 1000
+        )),
     ]));
     let bar_w = inner.width.saturating_sub(2) as usize;
     let filled = ((info.context_pct as usize) * bar_w / 100).min(bar_w);
@@ -122,38 +144,85 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
     ]));
     lines.push(Line::from(""));
 
-    lines.push(Line::from(Span::styled("Tor route", theme::user_label())));
-    let (state_glyph, state_style) = if info.tor_bootstrapped {
-        (glyphs::ok(), theme::ok_text())
-    } else if info.tor_state.contains("bootstrapping") || info.tor_state.contains("progress") {
-        (glyphs::running(), theme::tagline())
+    if info.offline {
+        lines.push(Line::from(Span::styled("Connection", theme::user_label())));
+        lines.push(Line::from(vec![
+            label("mode: "),
+            Span::styled("Offline Mode", theme::error_text()),
+        ]));
+        lines.push(Line::from(vec![
+            label("net: "),
+            dim("no internet connection detected".to_string()),
+        ]));
+        lines.push(Line::from(vec![
+            label("tor: "),
+            dim("disabled".to_string()),
+        ]));
     } else {
-        (glyphs::queued(), Style::default().fg(theme::dim()))
-    };
-    lines.push(Line::from(vec![
-        label("state: "),
-        Span::styled(format!("{state_glyph} "), state_style),
-        Span::styled(truncate_chars(info.tor_state, inner.width.saturating_sub(9) as usize), state_style),
-    ]));
-    lines.push(Line::from(vec![label("net: "), dim("embedded Arti Tor".to_string())]));
-    lines.push(Line::from(vec![label("route: "), dim("per-stream circuit".to_string())]));
-    lines.push(Line::from(vec![label("exit: "), dim("not exposed by API".to_string())]));
-    lines.push(Line::from(vec![label("reqs: "), value(info.tor_requests.to_string())]));
-    if !info.tor_last_action.is_empty() {
-        lines.push(Line::from(vec![label("last: "), value(truncate_chars(info.tor_last_action, inner.width.saturating_sub(6) as usize))]));
-    }
-    if !info.tor_last_target.is_empty() {
+        lines.push(Line::from(Span::styled("Tor route", theme::user_label())));
+        let (state_glyph, state_style) = if info.tor_bootstrapped {
+            (glyphs::ok(), theme::ok_text())
+        } else if info.tor_state.contains("bootstrapping") || info.tor_state.contains("progress") {
+            (glyphs::running(), theme::tagline())
+        } else {
+            (glyphs::queued(), Style::default().fg(theme::dim()))
+        };
         lines.push(Line::from(vec![
-            label("target: "),
-            dim(truncate_chars(info.tor_last_target, inner.width.saturating_sub(8) as usize)),
+            label("state: "),
+            Span::styled(format!("{state_glyph} "), state_style),
+            Span::styled(
+                truncate_chars(info.tor_state, inner.width.saturating_sub(9) as usize),
+                state_style,
+            ),
         ]));
-    }
-    if !info.tor_last_result.is_empty() {
-        let rstyle = if info.tor_last_result.starts_with("error") { theme::error_text() } else { theme::ok_text() };
         lines.push(Line::from(vec![
-            label("result: "),
-            Span::styled(truncate_chars(info.tor_last_result, inner.width.saturating_sub(8) as usize), rstyle),
+            label("net: "),
+            dim("embedded Arti Tor".to_string()),
         ]));
+        lines.push(Line::from(vec![
+            label("route: "),
+            dim("per-stream circuit".to_string()),
+        ]));
+        lines.push(Line::from(vec![
+            label("exit: "),
+            dim("not exposed by API".to_string()),
+        ]));
+        lines.push(Line::from(vec![
+            label("reqs: "),
+            value(info.tor_requests.to_string()),
+        ]));
+        if !info.tor_last_action.is_empty() {
+            lines.push(Line::from(vec![
+                label("last: "),
+                value(truncate_chars(
+                    info.tor_last_action,
+                    inner.width.saturating_sub(6) as usize,
+                )),
+            ]));
+        }
+        if !info.tor_last_target.is_empty() {
+            lines.push(Line::from(vec![
+                label("target: "),
+                dim(truncate_chars(
+                    info.tor_last_target,
+                    inner.width.saturating_sub(8) as usize,
+                )),
+            ]));
+        }
+        if !info.tor_last_result.is_empty() {
+            let rstyle = if info.tor_last_result.starts_with("error") {
+                theme::error_text()
+            } else {
+                theme::ok_text()
+            };
+            lines.push(Line::from(vec![
+                label("result: "),
+                Span::styled(
+                    truncate_chars(info.tor_last_result, inner.width.saturating_sub(8) as usize),
+                    rstyle,
+                ),
+            ]));
+        }
     }
 
     // Trim to available height.
@@ -562,26 +631,87 @@ mod tests {
 
     #[test]
     fn header_info_holds_workdir() {
-        let info = HeaderInfo { workdir: "/tmp/project" };
+        let info = HeaderInfo {
+            workdir: "/tmp/project",
+        };
         assert_eq!(info.workdir, "/tmp/project");
     }
 
-    #[test]
-    fn side_panel_info_has_tor_fields() {
-        let info = SidePanelInfo {
+    fn sample_info(offline: bool) -> SidePanelInfo<'static> {
+        SidePanelInfo {
             model: "m",
             thinking: "off",
             vision: "auto",
             context_pct: 10,
             session_tokens: 100,
             context_window: 1000,
+            offline,
             tor_bootstrapped: false,
             tor_state: "not started",
             tor_last_action: "",
             tor_last_target: "",
             tor_last_result: "",
             tor_requests: 0,
-        };
+        }
+    }
+
+    fn side_panel_text(info: &SidePanelInfo) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).expect("test backend");
+        terminal
+            .draw(|frame| draw_side_panel(frame, frame.area(), info))
+            .expect("draw side panel");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn side_panel_info_has_tor_fields() {
+        let info = sample_info(false);
         assert_eq!(info.tor_state, "not started");
+    }
+
+    #[test]
+    fn side_panel_shows_tor_route_when_online() {
+        let text = side_panel_text(&sample_info(false));
+        assert!(text.contains("Tor route"), "missing Tor route: {text}");
+        assert!(
+            text.contains("embedded Arti Tor"),
+            "missing Tor net: {text}"
+        );
+        assert!(
+            !text.contains("Offline Mode"),
+            "offline label leaked: {text}"
+        );
+    }
+
+    #[test]
+    fn side_panel_shows_offline_mode_instead_of_tor_details() {
+        let mut info = sample_info(true);
+        info.tor_last_action = "fetch";
+        info.tor_requests = 3;
+        let text = side_panel_text(&info);
+        assert!(
+            text.contains("Offline Mode"),
+            "missing offline label: {text}"
+        );
+        assert!(
+            text.contains("Connection"),
+            "missing connection section: {text}"
+        );
+        assert!(!text.contains("Tor route"), "Tor section leaked: {text}");
+        assert!(
+            !text.contains("embedded Arti Tor"),
+            "Tor net leaked: {text}"
+        );
+        assert!(
+            !text.contains("fetch"),
+            "stale request stats leaked: {text}"
+        );
     }
 }

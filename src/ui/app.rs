@@ -1658,13 +1658,16 @@ impl App {
 
         // Side panel on the right when there is enough width; model/context/Tor
         // info moved there. Chat keeps the remaining space.
-        let side_width = if chunks[1].width >= 84 { 32u16 } else if chunks[1].width >= 68 { 28u16 } else { 0u16 };
+        let side_width = if chunks[1].width >= 84 {
+            32u16
+        } else if chunks[1].width >= 68 {
+            28u16
+        } else {
+            0u16
+        };
         let (main_area, side_area) = if side_width > 0 && chunks[1].height >= 10 {
-            let cols = Layout::horizontal([
-                Constraint::Min(32),
-                Constraint::Length(side_width),
-            ])
-            .split(chunks[1]);
+            let cols = Layout::horizontal([Constraint::Min(32), Constraint::Length(side_width)])
+                .split(chunks[1]);
             (cols[0], Some(cols[1]))
         } else {
             (chunks[1], None)
@@ -1712,6 +1715,7 @@ impl App {
                     context_pct: self.context_percent(),
                     session_tokens: self.session_tokens,
                     context_window: self.context_window,
+                    offline: tor.offline,
                     tor_bootstrapped: tor.bootstrapped,
                     tor_state: &tor.bootstrap_state,
                     tor_last_action: &tor.last_action,
@@ -2894,6 +2898,12 @@ mod tests {
 
     #[test]
     fn chrome_renders_header_labels_and_tool_card() {
+        // The side panel polls the global Tor status; pin it so a parallel
+        // Offline Mode test cannot change which connection section is drawn.
+        let _guard = crate::tools::internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::tools::internet::set_bootstrap_state("bootstrapped (embedded Arti)", true);
         let joined = render_rows(&mut seeded_app()).join("\n");
 
         assert!(joined.contains("PIXY v"), "header identity missing");
