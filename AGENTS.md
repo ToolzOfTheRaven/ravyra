@@ -127,8 +127,9 @@ src/
                 system-prompt injection at session start
   tools/
     mod.rs    registry: dispatch() match, ToolContext (config + in-session
-              read-state + persistent cwd + bg jobs), tool_schemas(), shared
-              render_guttered()/truncate_output() helpers, remember tool
+              read-state + persistent cwd + bg jobs + startup Tor client),
+              tool_schemas(), shared render_guttered()/truncate_output()
+              helpers, remember tool
     read.rs   read tool: cat -n gutter, offset/limit pagination, marked
               truncation, directory/binary errors with remedies
     write.rs  write tool: read-before-overwrite guard, receipt-not-echo
@@ -550,14 +551,19 @@ aspirational.
   local single-user harness; don't add confirmation dialogs without asking
   the user. The working directory persists across calls (a trailing `pwd`
   capture adopts the shell's final cwd); env vars and exit codes do not.
-- `internet` is the only network-capable tool. It embeds an Arti Tor client
-  (bootstrapped lazily on first use; state/cache under `~/.pixy/tor-*`) and
-  exposes `search`/`fetch`/`download` actions over hand-rolled HTTP/1.1 on
-  Tor `DataStream`s (no external tor service, no curl). The system prompt and
-  tool description state the policy: bash/other tools must not make network
-  requests — the one standing exception is `git push`, which is always allowed
-  directly via bash. A live smoke test needs real Tor bootstrap and is
-  `#[ignore]`d.
+- `internet` is the only network-capable tool. Startup first probes general
+  internet reachability (short parallel TCP connects to public resolvers); if
+  offline, Tor is skipped, the side panel shows **Offline Mode**, and `internet`
+  calls fail with a reconnect/restart remedy. If online, an Arti Tor client is
+  bootstrapped once in both modes (bootstrap failure aborts startup); the one
+  client is owned by `ToolContext`, reused by every `internet` call, and dropped
+  at agent shutdown via `ToolContext::shutdown` (state/cache under
+  `~/.pixy/tor-*`). It exposes `search`/`fetch`/`download` actions over
+  hand-rolled HTTP/1.1 on Tor `DataStream`s (no external tor service, no curl).
+  The system prompt and tool description state the policy: bash/other tools
+  must not make network requests — the one standing exception is `git push`,
+  which is always allowed directly via bash. A live smoke test needs real Tor
+  bootstrap and is `#[ignore]`d.
 - Read-state for the write/edit guards lives in `ToolContext`, in memory only:
   it resets every agent run and on session restore, and keys on canonicalized
   paths. A file changed by another process between read and edit is not

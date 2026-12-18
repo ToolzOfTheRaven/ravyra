@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::Config;
 
@@ -74,6 +75,9 @@ pub struct ToolContext {
     /// Background jobs started this session, keyed by job id.
     pub jobs: std::collections::HashMap<String, JobRecord>,
     next_job_id: u32,
+    /// The process-wide Tor connection established at startup and shared by
+    /// every `internet` call (dropped at agent shutdown).
+    tor: Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>,
 }
 
 impl ToolContext {
@@ -85,7 +89,39 @@ impl ToolContext {
             cwd,
             jobs: std::collections::HashMap::new(),
             next_job_id: 1,
+            tor: None,
         }
+    }
+
+    /// Install the Tor client established at agent startup.
+    pub(crate) fn set_tor(
+        &mut self,
+        client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
+    ) {
+        self.tor = Some(client);
+    }
+
+    /// Clone the shared Tor client for one `internet` call.
+    pub(crate) fn tor_client(
+        &self,
+    ) -> Result<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>> {
+        if internet::tor_status().offline {
+            anyhow::bail!(
+                "Offline Mode — no internet connection was detected at startup, \
+                 so Tor is disabled; reconnect and restart pixy to use internet tools"
+            );
+        }
+        self.tor.clone().context(
+            "Tor connection is not established — it is created at agent startup; \
+             restart pixy to reconnect",
+        )
+    }
+
+    /// Remove the Tor client so it is dropped at agent shutdown.
+    pub(crate) fn take_tor(
+        &mut self,
+    ) -> Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>> {
+        self.tor.take()
     }
 
     /// Allocate the next background-job id ("job-1", "job-2", …).
@@ -140,6 +176,15 @@ impl ToolContext {
             let _ = std::fs::remove_file(&job.out_path);
         }
         self.jobs.clear();
+    }
+
+    /// Reap child processes and close the Tor connection at agent shutdown.
+    /// Idempotent, so every exit path can call it safely.
+    pub fn shutdown(&mut self) {
+        self.shutdown_jobs();
+        if self.take_tor().is_some() {
+            internet::tor::mark_closed();
+        }
     }
 
     /// True when a `read` call succeeded on this path during this session.
@@ -375,7 +420,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "tool": "internet",
-            "description": "THE ONLY TOOL ALLOWED TO USE THE INTERNET. All network access goes through pixy's embedded Arti Tor client (no external Tor service). Other tools (especially bash) must NOT make network requests — the one standing exception is `git push`, which is always allowed directly via bash. Actions: (1) search — web search via a Tor engine cascade (DDG/brave/startpage/bing); args: query (string, required), crawl (bool, default false, fetches readable text from top 2 results). (2) fetch — grab a page over Tor and return readable markdown plus grouped asset links (images/video/audio/archives/documents/links); args: url (string, required), timeout (seconds, default 60), max_bytes (default 2000000), max_links_per_bucket (default 25). (3) download — download a file over Tor to the working directory; args: url (string, required), filename (optional plain name, default derived from URL), timeout (seconds, default 120), max_bytes (default 104857600). Use https:// URLs (http:// only for .onion). On failure the error names the cause and a remedy; Tor bootstrap on first use can take ~1 minute.",
+            "description": "THE ONLY TOOL ALLOWED TO USE THE INTERNET. All network access goes through pixy's embedded Arti Tor client (no external Tor service). Other tools (especially bash) must NOT make network requests — the one standing exception is `git push`, which is always allowed directly via bash. Actions: (1) search — web search via a Tor engine cascade (DDG/brave/startpage/bing); args: query (string, required), crawl (bool, default false, fetches readable text from top 2 results). (2) fetch — grab a page over Tor and return readable markdown plus grouped asset links (images/video/audio/archives/documents/links); args: url (string, required), timeout (seconds, default 60), max_bytes (default 2000000), max_links_per_bucket (default 25). (3) download — download a file over Tor to the working directory; args: url (string, required), filename (optional plain name, default derived from URL), timeout (seconds, default 120), max_bytes (default 104857600). Use https:// URLs (http:// only for .onion). On failure the error names the cause and a remedy; the Tor connection is established at agent startup, so internet tools are ready to use immediately.",
             "parameters": {
                 "action": "string, required — one of: search, fetch, download",
                 "query": "string, for search — the search query",
@@ -532,6 +577,41 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tor_client_requires_the_startup_connection() {
+        let _guard = internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        internet::set_bootstrap_state("not started", false);
+        let (mut ctx, dir) = test_tool_context();
+        let error = match ctx.tor_client() {
+            Ok(_) => panic!("a fresh context must not have a Tor connection"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Tor connection is not established"));
+        // Shutdown is idempotent even when no connection was installed.
+        ctx.shutdown();
+        ctx.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tor_client_reports_offline_mode_with_a_retry_remedy() {
+        let _guard = internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        internet::set_offline();
+        let (ctx, dir) = test_tool_context();
+        let error = match ctx.tor_client() {
+            Ok(_) => panic!("offline mode must not have a Tor connection"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Offline Mode"));
+        assert!(error.contains("restart pixy"));
+        std::fs::remove_dir_all(dir).unwrap();
+        internet::set_bootstrap_state("not started", false);
+    }
 
     /// Review 1.2: rewriting an existing executable must not strip its
     /// executable bit — `rename` replaces the inode, so the temp file has to

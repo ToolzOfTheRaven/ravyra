@@ -47,19 +47,31 @@ pub enum WorkerCommand {
 }
 
 /// Run one conversation: single message (one-shot) or interactive TUI.
+///
+/// The very first check is whether the machine can reach the internet. When
+/// offline we skip Tor entirely (the side panel shows Offline Mode) and every
+/// tool except `internet` still works. When online, one Tor client is
+/// bootstrapped here, owned by the tool context until shutdown; a bootstrap
+/// failure aborts startup.
 pub async fn run(config: Config) -> Result<()> {
+    let mut ctx = tools::ToolContext::new(config.clone());
+    if tools::internet::internet_available().await {
+        ctx.set_tor(tools::internet::tor::bootstrap(&config.home).await?);
+    } else {
+        tools::internet::set_offline();
+        eprintln!("pixy: no internet connection detected — Offline Mode (Tor disabled)");
+    }
     match config.initial_message.clone() {
-        Some(message) => one_shot(config, message).await,
-        None => crate::tui::run_tui(config).await,
+        Some(message) => one_shot(config, ctx, message).await,
+        None => crate::tui::run_tui(config, ctx).await,
     }
 }
 
 /// Buffered single-shot mode: print the final answer and exit.
-async fn one_shot(config: Config, message: String) -> Result<()> {
+async fn one_shot(config: Config, mut ctx: ToolContext, message: String) -> Result<()> {
     let client = LlmClient::new(config.clone());
     let mut session = init_session(&config)?;
     session.push("user", &message)?;
-    let mut ctx = tools::ToolContext::new(config.clone());
     // Best-effort probe so one-shot and TUI share the same capability/context behavior.
     let vision_probe = match config.vision {
         VisionMode::Auto => client.fetch_model_supports_images().await,
@@ -72,8 +84,9 @@ async fn one_shot(config: Config, message: String) -> Result<()> {
     let policy = CompactionPolicy::for_window(context_window);
     let result = conversation_loop(&client, &mut ctx, &mut session, policy).await;
     // Review 2.1: one-shot mode is scripted/CI-facing, so leaked children are
-    // especially bad — reap on every exit path, including errors.
-    ctx.shutdown_jobs();
+    // especially bad — reap on every exit path, including errors. The shared
+    // Tor connection is closed here too.
+    ctx.shutdown();
     result
 }
 
@@ -179,7 +192,7 @@ struct Worker {
 /// Background agent task: owns the session, streams events to the TUI.
 pub async fn worker(
     client: LlmClient,
-    config: Config,
+    tools: ToolContext,
     session: Session,
     context_window: usize,
     mut commands: mpsc::UnboundedReceiver<WorkerCommand>,
@@ -187,7 +200,7 @@ pub async fn worker(
 ) {
     let mut worker = Worker {
         client,
-        tools: ToolContext::new(config),
+        tools,
         session,
         policy: CompactionPolicy::for_window(context_window),
         plan_mode: false,
@@ -271,14 +284,13 @@ pub async fn worker(
                 }
             },
             WorkerCommand::Cancel => worker.cancel_turn(),
-            WorkerCommand::Shutdown => {
-                // Review 2.1: reap every background job before exiting, or the
-                // children outlive the harness reparented to init.
-                worker.tools.shutdown_jobs();
-                break;
-            }
+            WorkerCommand::Shutdown => break,
         }
     }
+    // Review 2.1: reap every background job before exiting, or the children
+    // outlive the harness reparented to init. Drop the shared Tor connection
+    // here too — agent shutdown closes the one established at startup.
+    worker.tools.shutdown();
 }
 
 impl Worker {
@@ -332,7 +344,13 @@ impl Worker {
             .insert(0, system_message(&self.tools.config));
         let note = format!("session restored: {}", session.id());
         self.session = session;
+        // Reset per-session state, but keep the startup Tor connection: it is
+        // owned by the agent, not by any one session.
+        let tor = self.tools.take_tor();
         self.tools = ToolContext::new(self.tools.config.clone());
+        if let Some(tor) = tor {
+            self.tools.set_tor(tor);
+        }
         // Review (Low): keep tool ids monotonic for the whole worker
         // lifetime. The TUI correlates tool events by id and may still hold
         // timers from before the restore; restarting at 1 could re-issue one.

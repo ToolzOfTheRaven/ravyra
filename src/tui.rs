@@ -20,6 +20,7 @@ use crate::compaction;
 use crate::config::Config;
 use crate::llm::LlmClient;
 use crate::settings::Settings;
+use crate::tools::ToolContext;
 use crate::ui::app::{App, InputAction};
 use crate::ui::persona::{self, PersonaForm, PersonaFormAction};
 
@@ -29,12 +30,12 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Enter the alternate screen, run the TUI, restore the terminal.
-pub async fn run_tui(config: Config) -> Result<()> {
+pub async fn run_tui(config: Config, tools: ToolContext) -> Result<()> {
     install_panic_hook();
     let mut terminal = setup_terminal()?;
     let mut config = config;
     ensure_user_profile(&mut terminal, &mut config)?;
-    let result = event_loop(&mut terminal, config).await;
+    let result = event_loop(&mut terminal, config, tools).await;
     restore_terminal();
     result
 }
@@ -123,6 +124,7 @@ fn install_panic_hook() {
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     config: Config,
+    tools: ToolContext,
 ) -> Result<()> {
     let client = LlmClient::new(config.clone());
     let session = agent::init_session(&config)?;
@@ -150,7 +152,7 @@ async fn event_loop(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let worker = tokio::spawn(agent::worker(
         client,
-        config.clone(),
+        tools,
         session,
         context_window,
         cmd_rx,
