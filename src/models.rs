@@ -4,6 +4,7 @@
 //! Only local/OpenAI-compatible endpoints are supported by the harness.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,9 @@ pub const MODELS_FILE: &str = "models.yaml";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VisionMode {
-    /// Probe model metadata from /models; fall back to unknown (allow with warning).
+    /// Probe model metadata from /models. When the server exposes no usable
+    /// capability metadata, image input is treated as unsupported and the
+    /// fallback is reported (see `resolve_image_support`).
     #[default]
     Auto,
     /// Treat model as image-capable.
@@ -48,12 +51,31 @@ impl VisionMode {
 /// and an optional server probe result. This is the single vision rule used
 /// everywhere: explicit On/Off always wins; Auto trusts the most recent
 /// probe and falls back to unsupported when nothing has been probed yet.
+///
+/// Denying on an unknown probe is deliberate — attaching an image the server
+/// would reject is worse than not offering vision at all. But the fallback is
+/// silent and confusing ("why is there no image tool?"), so the unknown case
+/// is reported once per process on stderr. Set `vision: on` to force it.
 pub fn resolve_image_support(vision: VisionMode, probe: Option<bool>) -> bool {
     match vision {
         VisionMode::On => true,
         VisionMode::Off => false,
-        VisionMode::Auto => probe.unwrap_or(false),
+        VisionMode::Auto => {
+            if probe.is_none() && warn_unknown_vision() {
+                eprintln!(
+                    "pixy: vision auto-detect found no capability metadata for this model — image input is off. Set `vision: on` in models.yaml to force it."
+                );
+            }
+            probe.unwrap_or(false)
+        }
     }
+}
+
+/// Report the unknown-vision fallback exactly once per process: every call
+/// site re-resolves this flag, and a warning per turn would be noise.
+fn warn_unknown_vision() -> bool {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    !WARNED.swap(true, Ordering::Relaxed)
 }
 
 /// Thinking/reasoning effort for models that support it.

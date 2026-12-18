@@ -155,7 +155,6 @@ pub fn down() -> &'static str {
     pick("↓", "v")
 }
 
-
 /// Queued-message glyph (hourglass) for the status bar.
 pub fn queued_msg() -> &'static str {
     pick("◷", "queue:")
