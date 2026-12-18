@@ -124,10 +124,9 @@ fn install_panic_hook() {
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     config: Config,
-    tools: ToolContext,
+    mut tools: ToolContext,
 ) -> Result<()> {
     let client = LlmClient::new(config.clone());
-    let session = agent::init_session(&config)?;
 
     // Ask the server for its real context window, then resolve the effective
     // window once (env override → server → fallback) and share it between
@@ -138,15 +137,27 @@ async fn event_loop(
     // Resolve image/vision capability through the single rule in models.rs:
     // explicit On/Off wins without a probe; Auto probes /models once and the
     // result is stored so a later model switch can invalidate it.
+    //
+    // This MUST complete before the session is seeded AND before the worker
+    // takes the ToolContext: the system message carries the tool schemas and
+    // `view_image` is only advertised when the model is image-capable, and
+    // `ToolContext` owns its own Config clone (dispatch checks image_support
+    // on it). Seeding first — or leaving the context on its stale clone —
+    // keeps the whole TUI run vision-blind no matter what the probe says.
+    let mut config = config;
     let vision_probe = if matches!(config.vision, crate::models::VisionMode::Auto) {
         client.fetch_model_supports_images().await
     } else {
         None
     };
-    let mut config = config;
+    crate::models::warn_if_vision_unknown(config.vision, vision_probe);
     config.vision_probe = vision_probe;
     config.model_supports_images =
         crate::models::resolve_image_support(config.vision, vision_probe);
+    tools.config.vision_probe = vision_probe;
+    tools.config.model_supports_images = config.model_supports_images;
+
+    let session = agent::init_session(&config)?;
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
