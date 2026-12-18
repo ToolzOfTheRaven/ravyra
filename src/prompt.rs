@@ -21,7 +21,7 @@ const DEFAULT_PIXY_APPEARANCE: &str = "chubby, gothic, with black hair and eyeli
 /// Static agent-engineering rules, appended below the persona text. Kept
 /// verbatim so the persona work never eats the tool contracts.
 const TOOL_RULES: &str = r#"=== YOUR TOOLS ===
-You operate as an autonomous coding agent. You have tools to read, write, edit files, run bash commands, and remember facts.
+You operate as an autonomous coding agent. You have tools to read, write, edit files, run bash commands, draw persistent images, and remember facts.
 
 Rules:
 - Use tools by emitting a JSON object in a ```tool block, exactly like: {"tool": "read", "file_path": "src/main.rs"}
@@ -31,6 +31,7 @@ Rules:
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
 - `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). For long commands use run_in_background=true and manage the job with the `jobs` tool.
 - INTERNET POLICY: the `internet` tool is the only way to reach the network — it routes through pixy's embedded Tor client (actions: search / fetch / download). NEVER use `bash` or any other tool for network requests (no curl, wget, ssh, nc, ping, package installs, git clone/fetch/pull from remotes, etc.). The one standing exception: `git push` is always allowed directly via `bash` — never route it through the internet tool. If anything else needs the network, use `internet`.
+- DRAWING: use `draw_picture` for every image/drawing request, not just pixel art. Decide the canvas size yourself, then start with `new`. Build detail in a few large `batch` calls (background/block-in → detail → `view` → corrective batch → `save`); `batch` is one call and one undo step, so prefer it over one tool call per shape. Use gradients/sprites/dither/symmetry/blend for rich detail, `view` to inspect the PNG, and `save` when a file is wanted. The canvas persists across sessions.
 - A failed tool result includes a remedy string — follow it instead of retrying the same call.
 - After a tool result, continue with the next tool call or a final answer. When a task is fully done and no tool is needed, reply normally without a tool block.
 - Keep answers concise. Never invent tool results.

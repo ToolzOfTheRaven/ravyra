@@ -595,10 +595,10 @@ impl Worker {
 
             let result_json =
                 result.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
-            self.session.push_message(json!({
-                "role": "user",
-                "content": format!("TOOL_RESULT: {result_json}"),
-            }))?;
+            self.session.push_message(tool_result_message(
+                result_json,
+                self.tools.config.model_supports_images,
+            ))?;
 
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -652,10 +652,10 @@ async fn conversation_loop(
             Ok(value) => value,
             Err(error) => json!({"ok": false, "error": error.to_string()}),
         };
-        session.push_message(json!({
-            "role": "user",
-            "content": format!("TOOL_RESULT: {result}"),
-        }))?;
+        session.push_message(tool_result_message(
+            result,
+            ctx.config.model_supports_images,
+        ))?;
     }
 }
 
@@ -1099,6 +1099,31 @@ fn image_mime_type(path: &Path) -> &'static str {
         "bmp" => "image/bmp",
         _ => "application/octet-stream",
     }
+}
+
+/// Build the `TOOL_RESULT` user message, attaching a tool-generated PNG as an
+/// `image_url` part when the model is image-capable.
+///
+/// The image is a base64 payload returned by `draw_picture::view`; it is
+/// removed from the JSON *before* the text is formatted, so it can never be
+/// persisted as text or shown in a tool card. Without vision the message is
+/// plain text and says why the image was omitted (P3: a legible boundary).
+fn tool_result_message(mut result: Value, supports_images: bool) -> Value {
+    let image = tools::take_tool_image(&mut result);
+    let mut text = format!("TOOL_RESULT: {result}");
+    if let Some(base64) = image {
+        if supports_images {
+            return json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{base64}")}}
+                ],
+            });
+        }
+        text.push_str("\n(image omitted: the current model is not image-capable)");
+    }
+    json!({"role": "user", "content": text})
 }
 
 /// Compact one-screen summary of a tool result for the card body.
@@ -1548,6 +1573,48 @@ mod tests {
         assert!(capped.contains("[... diff preview truncated at 64 KiB ...]"));
         let head = capped.split("\n[... diff").next().unwrap();
         assert!(head.len() <= DIFF_CONTENT_CAP);
-        assert!(head.len() % 2 == 0); // no split multi-byte char
+        assert!(head.len().is_multiple_of(2)); // no split multi-byte char
+    }
+
+    /// A tool result carrying an image becomes a multimodal user message when
+    /// the model is image-capable — and the base64 never leaks into the text.
+    #[test]
+    fn tool_result_with_image_becomes_a_multimodal_message() {
+        let result = json!({
+            "ok": true,
+            "output": "canvas 16x16",
+            "details": {"action": "view"},
+            "image": "QUJD"
+        });
+        let message = tool_result_message(result, true);
+        let parts = message["content"]
+            .as_array()
+            .expect("multimodal content array");
+        assert_eq!(parts[0]["type"], "text");
+        assert!(parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("TOOL_RESULT: "));
+        assert!(
+            !parts[0]["text"].as_str().unwrap().contains("QUJD"),
+            "no base64 in text"
+        );
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    }
+
+    /// Without vision the image is dropped and the omission is stated, so the
+    /// model knows to use `save` instead (legible boundary, paper P6).
+    #[test]
+    fn tool_result_without_vision_drops_the_image_and_says_so() {
+        let result = json!({"ok": true, "output": "done", "image": "QUJD"});
+        let message = tool_result_message(result, false);
+        let text = message["content"].as_str().expect("plain text content");
+        assert!(text.contains("done"));
+        assert!(!text.contains("QUJD"), "base64 dropped");
+        assert!(
+            text.contains("not image-capable"),
+            "omission is stated: {text}"
+        );
     }
 }

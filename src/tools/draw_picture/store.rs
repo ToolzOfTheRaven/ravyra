@@ -1,0 +1,1918 @@
+//! Action dispatcher and persistent state for `draw_picture`.
+//!
+//! One [`DrawingStore`] is owned by `ToolContext` and loaded from
+//! `~/.pixy/draw-picture-state.json` on first use, so the painting survives
+//! sessions exactly like the original pi extension. Every mutating action is
+//! one undo step; `batch` collapses many actions into a single step so the
+//! model can build a detailed picture in a few tool calls.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use base64::Engine;
+use serde_json::{json, Value};
+
+use super::color::{clamp, format_color_full, parse_color, BlendMode, Rect, Rgba, Symmetry};
+use super::raster::{
+    adjust_region, blur_region, copy_region, draw_text, drop_shadow, encode_rle, flip_canvas,
+    outline_region, paint_dither, paint_gradient, paint_noise, region_histogram,
+    render_ascii_preview, render_png, replace_color, rotate_arbitrary, rotate_canvas, Canvas,
+    Histogram, PngResult, DEFAULT_BACKGROUND, MAX_DIMENSION, MIN_DIMENSION,
+};
+
+/// Result of one draw action: text for the model plus an optional PNG.
+#[derive(Debug)]
+pub struct DrawOutput {
+    pub text: String,
+    pub details: Value,
+    pub image: Option<Vec<u8>>,
+}
+
+impl DrawOutput {
+    fn text(text: impl Into<String>, details: Value) -> Self {
+        Self {
+            text: text.into(),
+            details,
+            image: None,
+        }
+    }
+}
+
+const UNDO_LIMIT: usize = 16;
+const UNDO_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const PREVIEW_COLS: usize = 72;
+const MAX_BATCH_OPS: usize = 500;
+
+const ACTIONS: &[&str] = &[
+    "new",
+    "pixel",
+    "pixels",
+    "rect",
+    "line",
+    "polyline",
+    "curve",
+    "circle",
+    "ellipse",
+    "polygon",
+    "fill",
+    "gradient",
+    "dither",
+    "noise",
+    "sprite",
+    "text",
+    "outline",
+    "shadow",
+    "blur",
+    "adjust",
+    "copy",
+    "flip",
+    "rotate",
+    "replace",
+    "symmetry",
+    "palette",
+    "palette_preset",
+    "palette_show",
+    "palette_clear",
+    "inspect",
+    "status",
+    "view",
+    "save",
+    "clear",
+    "undo",
+    "redo",
+    "batch",
+];
+
+const MUTATING_ACTIONS: &[&str] = &[
+    "pixel",
+    "pixels",
+    "rect",
+    "line",
+    "polyline",
+    "curve",
+    "circle",
+    "ellipse",
+    "polygon",
+    "fill",
+    "gradient",
+    "dither",
+    "noise",
+    "sprite",
+    "text",
+    "outline",
+    "shadow",
+    "blur",
+    "adjust",
+    "copy",
+    "flip",
+    "rotate",
+    "replace",
+    "symmetry",
+    "palette",
+    "palette_preset",
+    "palette_clear",
+    "clear",
+    "new",
+    "undo",
+    "redo",
+];
+
+const BATCH_FORBIDDEN: &[&str] = &[
+    "batch",
+    "undo",
+    "redo",
+    "view",
+    "save",
+    "status",
+    "inspect",
+    "palette_show",
+];
+
+/// Persistent painting studio.
+pub struct DrawingStore {
+    pub canvas: Option<Canvas>,
+    background: Rgba,
+    operations: u64,
+    undo: Vec<Canvas>,
+    redo: Vec<Canvas>,
+    state_path: PathBuf,
+    workdir: PathBuf,
+    in_batch: bool,
+}
+
+impl DrawingStore {
+    /// Create an empty store whose state will be written to `state_path`.
+    pub fn new(state_path: PathBuf, workdir: PathBuf) -> Self {
+        Self {
+            canvas: None,
+            background: DEFAULT_BACKGROUND,
+            operations: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            state_path,
+            workdir,
+            in_batch: false,
+        }
+    }
+
+    /// Load persisted state, returning `None` when missing or corrupt.
+    pub fn load(state_path: PathBuf, workdir: PathBuf) -> Option<Self> {
+        let text = std::fs::read_to_string(&state_path).ok()?;
+        let state: Value = serde_json::from_str(&text).ok()?;
+        if state["version"].as_i64() != Some(1) {
+            return None;
+        }
+        let width = usize::try_from(state["width"].as_i64()?).ok()?;
+        let height = usize::try_from(state["height"].as_i64()?).ok()?;
+        let background = rgba_from_value(&state["background"])?;
+        let mut store = Self::new(state_path, workdir);
+        store.background = background;
+        store.operations = state["operations"].as_u64().unwrap_or(0);
+        store.canvas = match state["encoding"].as_str()? {
+            "raw" => {
+                let b64 = state["data"].as_str()?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+                Some(Canvas::from_raw(width, height, background, &bytes).ok()?)
+            }
+            _ => {
+                let flat: Vec<u64> = serde_json::from_value(state["data"].clone()).ok()?;
+                Some(Canvas::from_rle(width, height, background, &flat).ok()?)
+            }
+        };
+        if let Some(palette) = state["palette"].as_object() {
+            for (name, value) in palette {
+                if let Some(raw) = value.as_str().and_then(parse_color) {
+                    store.canvas_mut().palette.insert(name.clone(), raw);
+                }
+            }
+        }
+        if let Some(mode) = state["symmetry"]
+            .as_str()
+            .and_then(|s| Symmetry::parse(s).ok())
+        {
+            store.canvas_mut().symmetry = mode;
+        }
+        Some(store)
+    }
+
+    fn canvas_mut(&mut self) -> &mut Canvas {
+        self.canvas.as_mut().expect("canvas checked by caller")
+    }
+
+    /// Validate and run one action, returning an error result instead of
+    /// aborting the agent loop (P3: errors are prompts for the next call).
+    pub fn run(&mut self, params: &Value) -> Result<DrawOutput> {
+        let action = params["action"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("'action' is required — one of: {}", ACTIONS.join(", ")))?;
+        if !ACTIONS.contains(&action) {
+            anyhow::bail!(
+                "unknown action '{action}' — expected one of: {}",
+                ACTIONS.join(", ")
+            );
+        }
+        if action == "batch" {
+            return self.act_batch(params);
+        }
+
+        let mutating = MUTATING_ACTIONS.contains(&action);
+        let record_undo = mutating && !matches!(action, "new" | "undo" | "redo");
+        if record_undo {
+            self.push_undo();
+        }
+        let undo_len = self.undo.len();
+        let redo_len = self.redo.len();
+        let before_canvas = self.canvas.as_ref().map(Canvas::clone_with_settings);
+        let before_background = self.background;
+
+        match self.dispatch(params) {
+            Ok(output) => {
+                if mutating {
+                    self.operations += 1;
+                    self.persist()?;
+                }
+                Ok(output)
+            }
+            Err(error) => {
+                // Roll back a partially applied action: the state the model
+                // sees after an error must be the state before the attempt.
+                // Without this, a failed sprite/text op could leave half its
+                // pixels painted while promising an undo step that never happened.
+                self.canvas = before_canvas;
+                self.background = before_background;
+                self.undo.truncate(undo_len);
+                self.redo.truncate(redo_len);
+                Err(error)
+            }
+        }
+    }
+
+    fn dispatch(&mut self, params: &Value) -> Result<DrawOutput> {
+        match action_str(params)? {
+            "new" => self.act_new(params),
+            "pixel" => self.act_pixel(params),
+            "pixels" => self.act_pixels(params),
+            "rect" => self.act_rect(params),
+            "line" => self.act_line(params),
+            "polyline" => self.act_polyline(params),
+            "curve" => self.act_curve(params),
+            "circle" => self.act_circle(params),
+            "ellipse" => self.act_ellipse(params),
+            "polygon" => self.act_polygon(params),
+            "fill" => self.act_fill(params),
+            "gradient" => self.act_gradient(params),
+            "dither" => self.act_dither(params),
+            "noise" => self.act_noise(params),
+            "sprite" => self.act_sprite(params),
+            "text" => self.act_text(params),
+            "outline" => self.act_outline(params),
+            "shadow" => self.act_shadow(params),
+            "blur" => self.act_blur(params),
+            "adjust" => self.act_adjust(params),
+            "copy" => self.act_copy(params),
+            "flip" => self.act_flip(params),
+            "rotate" => self.act_rotate(params),
+            "replace" => self.act_replace(params),
+            "symmetry" => self.act_symmetry(params),
+            "palette" => self.act_palette(params),
+            "palette_preset" => self.act_palette_preset(params),
+            "palette_show" => self.act_palette_show(),
+            "palette_clear" => self.act_palette_clear(params),
+            "inspect" => self.act_inspect(params),
+            "status" => self.act_status(),
+            "view" => self.act_view(params),
+            "save" => self.act_save(params),
+            "clear" => self.act_clear(),
+            "undo" => self.act_undo(),
+            "redo" => self.act_redo(),
+            "batch" => anyhow::bail!("batch cannot contain another batch"),
+            other => anyhow::bail!("unknown action '{other}'"),
+        }
+    }
+
+    // --- undo / redo / batch ------------------------------------------------
+
+    fn push_undo(&mut self) {
+        if let Some(canvas) = &self.canvas {
+            self.undo.push(canvas.clone_with_settings());
+            self.redo.clear();
+            self.trim_undo();
+        }
+    }
+
+    fn trim_undo(&mut self) {
+        while self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        let mut bytes: usize = self.undo.iter().map(|c| c.data.len()).sum();
+        while !self.undo.is_empty() && bytes > UNDO_BUDGET_BYTES {
+            bytes -= self.undo.remove(0).data.len();
+        }
+    }
+
+    fn act_batch(&mut self, params: &Value) -> Result<DrawOutput> {
+        let ops = params["ops"]
+            .as_array()
+            .filter(|ops| !ops.is_empty())
+            .ok_or_else(|| {
+                anyhow!("action 'batch' needs 'ops': a non-empty array of draw actions")
+            })?;
+        if ops.len() > MAX_BATCH_OPS {
+            anyhow::bail!(
+                "batch is limited to {MAX_BATCH_OPS} ops (got {}) — split it into several batches",
+                ops.len()
+            );
+        }
+        if self.in_batch {
+            anyhow::bail!("batch cannot contain another batch");
+        }
+        for (index, op) in ops.iter().enumerate() {
+            let name = op["action"].as_str().unwrap_or("");
+            if !ACTIONS.contains(&name) {
+                anyhow::bail!(
+                    "batch op {} has unknown action '{}' — expected one of: {}",
+                    index + 1,
+                    name,
+                    ACTIONS.join(", ")
+                );
+            }
+            if BATCH_FORBIDDEN.contains(&name) {
+                anyhow::bail!(
+                    "batch op {}: '{name}' cannot run inside a batch (batch/undo/redo/view/save/status/inspect/palette_show are not paintable)",
+                    index + 1
+                );
+            }
+        }
+
+        let before = self.canvas.as_ref().map(Canvas::clone_with_settings);
+        let before_background = self.background;
+        let before_operations = self.operations;
+        let before_undo = self.undo.clone();
+        let before_redo = self.redo.clone();
+        let mut notes: Vec<String> = Vec::new();
+        let mut completed = 0usize;
+        self.in_batch = true;
+        for op in ops {
+            let output = self.dispatch(op).map_err(|error| {
+                // Restore the pre-batch state on any failure: a batch is one
+                // atomic undo step, never a half-applied picture.
+                self.canvas = before.clone();
+                self.background = before_background;
+                self.operations = before_operations;
+                self.undo = before_undo.clone();
+                self.redo = before_redo.clone();
+                self.in_batch = false;
+                anyhow!(
+                    "batch rolled back at op {}/{} ({}): {error}",
+                    completed + 1,
+                    ops.len(),
+                    action_str(op).unwrap_or("?")
+                )
+            })?;
+            notes.push(output.text.lines().next().unwrap_or("").to_string());
+            completed += 1;
+        }
+        self.in_batch = false;
+        if let Some(canvas) = before {
+            self.undo.push(canvas);
+            self.trim_undo();
+        }
+        self.redo.clear();
+        self.operations = before_operations + 1;
+        self.persist()?;
+
+        let shown = if notes.len() > 40 {
+            let mut trimmed: Vec<String> = notes[..40].to_vec();
+            trimmed.push(format!("… +{} more ops", notes.len() - 40));
+            trimmed
+        } else {
+            notes
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "batch: {completed} op(s) applied in one undo step\n{}",
+                shown.join("\n")
+            ),
+            json!({"action": "batch", "ops": completed, "undoDepth": self.undo.len()}),
+        ))
+    }
+
+    // --- parameter helpers --------------------------------------------------
+
+    fn ensure_canvas(&self) -> Result<&Canvas> {
+        self.canvas.as_ref().ok_or_else(|| {
+            anyhow!(
+                "no canvas yet — start with action 'new' and choose width/height (and optional background) that fit the image you want to create"
+            )
+        })
+    }
+
+    fn ensure_canvas_mut(&mut self) -> Result<&mut Canvas> {
+        self.canvas.as_mut().ok_or_else(|| {
+            anyhow!(
+                "no canvas yet — start with action 'new' and choose width/height (and optional background) that fit the image you want to create"
+            )
+        })
+    }
+
+    /// Apply per-call paint settings, then hand out the canvas.
+    fn begin_paint(&mut self, params: &Value) -> Result<&mut Canvas> {
+        let blend = BlendMode::parse(params.get("blend"))?;
+        let raw_opacity = optional_number(params, "opacity", 1.0)?;
+        let opacity = clamp(
+            if raw_opacity > 1.0 {
+                raw_opacity / 100.0
+            } else {
+                raw_opacity
+            },
+            0.0,
+            1.0,
+        );
+        let antialias = params["antialias"].as_bool().unwrap_or(true);
+        let canvas = self.ensure_canvas_mut()?;
+        canvas.blend = blend;
+        canvas.opacity = opacity;
+        canvas.antialias = antialias;
+        Ok(canvas)
+    }
+
+    /// Parameter helpers are free functions so they can be called while the
+    /// canvas is mutably borrowed by `begin_paint` (P4: validate before paint,
+    /// but without fighting the borrow checker).
+    fn number_or_fail(
+        params: &Value,
+        key: &str,
+        action: &str,
+        min: Option<f64>,
+        max: Option<f64>,
+    ) -> Result<i32> {
+        let value = params[key]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| anyhow!("action '{action}' needs a number for '{key}'"))?;
+        let number = value.round() as i32;
+        if let Some(min) = min {
+            if (number as f64) < min {
+                anyhow::bail!("'{key}' must be >= {} (got {number})", min as i32);
+            }
+        }
+        if let Some(max) = max {
+            if (number as f64) > max {
+                anyhow::bail!("'{key}' must be <= {} (got {number})", max as i32);
+            }
+        }
+        Ok(number)
+    }
+
+    fn color_or_fail(
+        canvas: &Canvas,
+        params: &Value,
+        key: &str,
+        fallback: Option<Rgba>,
+    ) -> Result<Rgba> {
+        let action = action_str(params).unwrap_or("?");
+        let Some(raw) = params[key].as_str() else {
+            return fallback.ok_or_else(|| {
+                anyhow!("action '{action}' needs '{key}' (hex like #ff00aa, a color name, or a palette key)")
+            });
+        };
+        canvas.resolve_color(raw)
+    }
+
+    fn optional_color(canvas: &Canvas, params: &Value, key: &str) -> Result<Option<Rgba>> {
+        match params[key].as_str() {
+            Some(raw) => Ok(Some(canvas.resolve_color(raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Region from x/y/w/h, defaulting to the whole canvas.
+    fn rect_or_canvas(canvas: &Canvas, params: &Value) -> Result<Rect> {
+        let x = optional_number(params, "x", 0.0)? as i32;
+        let y = optional_number(params, "y", 0.0)? as i32;
+        let w = match params.get("w") {
+            None => canvas.width as i32 - x,
+            Some(_) => optional_number(params, "w", 0.0)? as i32,
+        };
+        let h = match params.get("h") {
+            None => canvas.height as i32 - y,
+            Some(_) => optional_number(params, "h", 0.0)? as i32,
+        };
+        if w <= 0 || h <= 0 {
+            anyhow::bail!("region width and height must be positive (got {w}x{h})");
+        }
+        Ok(super::color::clamp_rect(
+            Rect { x, y, w, h },
+            canvas.width,
+            canvas.height,
+        ))
+    }
+
+    fn required_rect(canvas: &Canvas, params: &Value) -> Result<Rect> {
+        let action = action_str(params).unwrap_or("?");
+        let x = Self::number_or_fail(params, "x", action, None, None)?;
+        let y = Self::number_or_fail(params, "y", action, None, None)?;
+        let w = Self::number_or_fail(params, "w", action, Some(1.0), None)?;
+        let h = Self::number_or_fail(params, "h", action, Some(1.0), None)?;
+        if x < 0 || y < 0 || x + w > canvas.width as i32 || y + h > canvas.height as i32 {
+            anyhow::bail!(
+                "region ({x},{y}) {w}x{h} does not fit the {}x{} canvas",
+                canvas.width,
+                canvas.height
+            );
+        }
+        Ok(Rect { x, y, w, h })
+    }
+
+    fn points_or_fail(params: &Value, minimum: usize) -> Result<Vec<Point>> {
+        let action = action_str(params).unwrap_or("?");
+        let raw = params["points"].as_array().ok_or_else(|| {
+            anyhow!("action '{action}' needs 'points': at least {minimum} [x, y] pairs")
+        })?;
+        if raw.len() < minimum {
+            anyhow::bail!(
+                "action '{action}' needs 'points': at least {minimum} [x, y] pairs (got {})",
+                raw.len()
+            );
+        }
+        raw.iter()
+            .enumerate()
+            .map(|(index, point)| {
+                let pair = point.as_array().ok_or_else(|| {
+                    anyhow!("points[{index}] must be [x, y] numbers (optionally [x, y, color])")
+                })?;
+                if pair.len() < 2 {
+                    anyhow::bail!(
+                        "points[{index}] must be [x, y] numbers (optionally [x, y, color])"
+                    );
+                }
+                let x = pair[0].as_f64().filter(|v| v.is_finite());
+                let y = pair[1].as_f64().filter(|v| v.is_finite());
+                let (Some(x), Some(y)) = (x, y) else {
+                    anyhow::bail!(
+                        "points[{index}] must be [x, y] numbers (optionally [x, y, color])"
+                    );
+                };
+                let color = pair.get(2).and_then(Value::as_str).map(str::to_string);
+                Ok(Point { x, y, color })
+            })
+            .collect()
+    }
+
+    fn parse_axis(params: &Value, fallback: &str) -> Result<(&'static str, &'static str)> {
+        let raw = params["flip"]
+            .as_str()
+            .or_else(|| params["turn"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match raw.as_str() {
+            "" => Ok(axis_pair(fallback)),
+            "h" | "x" | "horizontal" => Ok(("h", "n")),
+            "v" | "y" | "vertical" => Ok(("n", "v")),
+            "both" | "hv" | "xy" => Ok(("h", "v")),
+            _ => anyhow::bail!("flip must be horizontal|vertical|both, got '{raw}'"),
+        }
+    }
+
+    // --- canvas + primitives ------------------------------------------------
+
+    fn act_new(&mut self, params: &Value) -> Result<DrawOutput> {
+        let action = "new";
+        let width = Self::number_or_fail(
+            params,
+            "width",
+            action,
+            Some(MIN_DIMENSION as f64),
+            Some(MAX_DIMENSION as f64),
+        )? as usize;
+        let height = Self::number_or_fail(
+            params,
+            "height",
+            action,
+            Some(MIN_DIMENSION as f64),
+            Some(MAX_DIMENSION as f64),
+        )? as usize;
+        let inherited = self
+            .canvas
+            .as_ref()
+            .map(|c| c.palette.clone())
+            .unwrap_or_default();
+        let background = match params["background"].as_str() {
+            Some(raw) => {
+                let resolved = self
+                    .canvas
+                    .as_ref()
+                    .and_then(|c| c.lookup_color(raw))
+                    .or_else(|| parse_color(raw));
+                resolved.ok_or_else(|| anyhow!("background is not a valid color: '{raw}'"))?
+            }
+            None => DEFAULT_BACKGROUND,
+        };
+        let mut canvas = Canvas::new(width, height, background)?;
+        canvas.palette = inherited.clone();
+        self.canvas = Some(canvas);
+        self.background = background;
+        self.operations = 0;
+        self.undo.clear();
+        self.redo.clear();
+        let kept = if inherited.is_empty() {
+            String::new()
+        } else {
+            format!(", kept {} palette color(s)", inherited.len())
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "new canvas {width}x{height}, background {}{kept}",
+                format_color_full(background)
+            ),
+            json!({"action": "new", "width": width, "height": height, "background": format_color_full(background)}),
+        ))
+    }
+
+    fn act_pixel(&mut self, params: &Value) -> Result<DrawOutput> {
+        let color = {
+            let canvas = self.begin_paint(params)?;
+            let color = Self::color_or_fail(canvas, params, "color", None)?;
+            let x = Self::number_or_fail(params, "x", "pixel", None, None)?;
+            let y = Self::number_or_fail(params, "y", "pixel", None, None)?;
+            if !canvas.set_pixel(x as f64, y as f64, color, 1.0) {
+                anyhow::bail!(
+                    "({x}, {y}) is outside the {}x{} canvas",
+                    canvas.width,
+                    canvas.height
+                );
+            }
+            color
+        };
+        let (x, y) = (
+            Self::number_or_fail(params, "x", "pixel", None, None)?,
+            Self::number_or_fail(params, "y", "pixel", None, None)?,
+        );
+        Ok(DrawOutput::text(
+            format!("pixel ({x}, {y}) -> {}", format_color_full(color)),
+            json!({"action": "pixel", "x": x, "y": y}),
+        ))
+    }
+
+    fn act_pixels(&mut self, params: &Value) -> Result<DrawOutput> {
+        let points = Self::points_or_fail(params, 1)?;
+        let shared = Self::optional_color(self.ensure_canvas()?, params, "color")?;
+        let canvas = self.begin_paint(params)?;
+        let mut painted = 0;
+        let mut skipped = 0;
+        for point in &points {
+            let raw = match (&point.color, shared) {
+                (Some(raw), _) => raw.clone(),
+                (None, Some(color)) => format_color_full(color),
+                (None, None) => anyhow::bail!(
+                    "action 'pixels' needs 'color' or a third element in each point: [x, y, color]"
+                ),
+            };
+            let color = canvas.resolve_color(&raw)?;
+            if canvas.set_pixel(point.x, point.y, color, 1.0) {
+                painted += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        let suffix = if skipped > 0 {
+            format!(", skipped {skipped} outside the canvas")
+        } else {
+            String::new()
+        };
+        Ok(DrawOutput::text(
+            format!("painted {painted} pixel(s){suffix}"),
+            json!({"action": "pixels", "painted": painted, "skipped": skipped}),
+        ))
+    }
+
+    fn act_rect(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.begin_paint(params)?;
+        let x = Self::number_or_fail(params, "x", "rect", None, None)?;
+        let y = Self::number_or_fail(params, "y", "rect", None, None)?;
+        let w = Self::number_or_fail(params, "w", "rect", Some(1.0), None)?;
+        let h = Self::number_or_fail(params, "h", "rect", Some(1.0), None)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let filled = params["filled"].as_bool().unwrap_or(false);
+        let thickness = thickness_or_fail(params)?;
+        let painted = canvas.fill_rect(
+            x as f64, y as f64, w as f64, h as f64, color, filled, thickness,
+        );
+        Ok(DrawOutput::text(
+            format!(
+                "{} rect ({x},{y}) {w}x{h} -> {}, {painted}px",
+                if filled { "filled" } else { "outline" },
+                format_color_full(color)
+            ),
+            json!({"action": "rect", "painted": painted}),
+        ))
+    }
+
+    fn act_line(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.begin_paint(params)?;
+        let x = Self::number_or_fail(params, "x", "line", None, None)?;
+        let y = Self::number_or_fail(params, "y", "line", None, None)?;
+        let x2 = Self::number_or_fail(params, "x2", "line", None, None)?;
+        let y2 = Self::number_or_fail(params, "y2", "line", None, None)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let painted = canvas.draw_line(
+            x as f64,
+            y as f64,
+            x2 as f64,
+            y2 as f64,
+            color,
+            thickness_or_fail(params)?,
+        );
+        Ok(DrawOutput::text(
+            format!(
+                "line ({x},{y})->({x2},{y2}) -> {}, {painted}px",
+                format_color_full(color)
+            ),
+            json!({"action": "line", "painted": painted}),
+        ))
+    }
+
+    fn act_polyline(&mut self, params: &Value) -> Result<DrawOutput> {
+        let points = Self::points_or_fail(params, 2)?;
+        let coords: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let smooth = params["smooth"].as_bool().unwrap_or(false);
+        let painted =
+            canvas.stroke_polyline(&coords, color, thickness_or_fail(params)?, smooth, false);
+        let suffix = if smooth { " (smoothed)" } else { "" };
+        Ok(DrawOutput::text(
+            format!(
+                "polyline {} point(s){suffix} -> {}, {painted}px",
+                coords.len(),
+                format_color_full(color)
+            ),
+            json!({"action": "polyline", "painted": painted, "points": coords.len()}),
+        ))
+    }
+
+    fn act_curve(&mut self, params: &Value) -> Result<DrawOutput> {
+        let points = Self::points_or_fail(params, 3)?;
+        if points.len() > 4 {
+            anyhow::bail!("curve accepts 3 points (quadratic) or 4 points (cubic)");
+        }
+        let coords: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let painted = canvas.draw_curve(&coords, color, thickness_or_fail(params)?, 96);
+        let kind = if coords.len() == 3 {
+            "quadratic"
+        } else {
+            "cubic"
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "{kind} curve through {} control points -> {}, {painted}px",
+                coords.len(),
+                format_color_full(color)
+            ),
+            json!({"action": "curve", "painted": painted}),
+        ))
+    }
+
+    fn act_circle(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.begin_paint(params)?;
+        let x = Self::number_or_fail(params, "x", "circle", None, None)?;
+        let y = Self::number_or_fail(params, "y", "circle", None, None)?;
+        let radius = Self::number_or_fail(params, "radius", "circle", Some(1.0), None)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let filled = params["filled"].as_bool().unwrap_or(false);
+        let painted = canvas.draw_circle(
+            x as f64,
+            y as f64,
+            radius as f64,
+            color,
+            filled,
+            thickness_or_fail(params)?,
+        );
+        Ok(DrawOutput::text(
+            format!(
+                "{} circle ({x},{y}) r={radius} -> {}, {painted}px",
+                if filled { "filled" } else { "outline" },
+                format_color_full(color)
+            ),
+            json!({"action": "circle", "painted": painted}),
+        ))
+    }
+
+    fn act_ellipse(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.begin_paint(params)?;
+        let x = Self::number_or_fail(params, "x", "ellipse", None, None)?;
+        let y = Self::number_or_fail(params, "y", "ellipse", None, None)?;
+        let fallback = match params.get("radius") {
+            None => 1.0,
+            Some(_) => Self::number_or_fail(params, "radius", "ellipse", Some(1.0), None)? as f64,
+        };
+        let rx = optional_number(params, "rx", fallback)?;
+        let ry = optional_number(params, "ry", fallback)?;
+        if rx <= 0.0 || ry <= 0.0 {
+            anyhow::bail!("ellipse radii rx/ry must be positive");
+        }
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let filled = params["filled"].as_bool().unwrap_or(false);
+        let angle = optional_number(params, "angle", 0.0)?;
+        let painted = canvas.draw_ellipse(
+            x as f64,
+            y as f64,
+            rx,
+            ry,
+            color,
+            filled,
+            thickness_or_fail(params)?,
+            angle,
+        );
+        let suffix = if angle != 0.0 {
+            format!(" angle={angle}")
+        } else {
+            String::new()
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "{} ellipse ({x},{y}) rx={rx} ry={ry}{suffix} -> {}, {painted}px",
+                if filled { "filled" } else { "outline" },
+                format_color_full(color)
+            ),
+            json!({"action": "ellipse", "painted": painted}),
+        ))
+    }
+
+    fn act_polygon(&mut self, params: &Value) -> Result<DrawOutput> {
+        let points = Self::points_or_fail(params, 3)?;
+        let coords: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let filled = params["filled"].as_bool().unwrap_or(true);
+        let painted = if filled {
+            super::raster::Canvas::fill_polygon(canvas, &coords, color)
+        } else {
+            canvas.stroke_polyline(
+                &coords,
+                color,
+                thickness_or_fail(params)?,
+                params["smooth"].as_bool().unwrap_or(false),
+                true,
+            )
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "{} polygon {} vertices -> {}, {painted}px",
+                if filled { "filled" } else { "outline" },
+                coords.len(),
+                format_color_full(color)
+            ),
+            json!({"action": "polygon", "painted": painted}),
+        ))
+    }
+
+    fn act_fill(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.begin_paint(params)?;
+        let x = Self::number_or_fail(params, "x", "fill", None, None)?;
+        let y = Self::number_or_fail(params, "y", "fill", None, None)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let tolerance = clamp(optional_number(params, "tolerance", 0.0)?, 0.0, 255.0);
+        let painted = canvas.flood_fill(
+            x as f64,
+            y as f64,
+            color,
+            tolerance,
+            params["diagonal"].as_bool().unwrap_or(false),
+        )?;
+        let suffix = if tolerance > 0.0 {
+            format!(" tolerance={tolerance}")
+        } else {
+            String::new()
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "flood fill at ({x},{y}){suffix} -> {}, {painted}px",
+                format_color_full(color)
+            ),
+            json!({"action": "fill", "painted": painted}),
+        ))
+    }
+
+    fn act_gradient(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let from = Self::color_or_fail(canvas, params, "color", None)?;
+        let to = Self::color_or_fail(canvas, params, "color2", None)?;
+        let direction = params["direction"].as_str().unwrap_or("horizontal");
+        if !["horizontal", "vertical", "diagonal", "radial"].contains(&direction) {
+            anyhow::bail!("gradient direction must be one of horizontal|vertical|diagonal|radial, got '{direction}'");
+        }
+        let angle = if params.get("angle").is_some() {
+            Some(optional_number(params, "angle", 0.0)?)
+        } else {
+            None
+        };
+        let painted = paint_gradient(canvas, rect, from, to, direction, angle);
+        Ok(DrawOutput::text(
+            format!(
+                "{direction} gradient ({},{}) {}x{} {}->{}, {painted}px",
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                format_color_full(from),
+                format_color_full(to)
+            ),
+            json!({"action": "gradient", "painted": painted}),
+        ))
+    }
+
+    fn act_dither(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let color_a = Self::color_or_fail(canvas, params, "color", None)?;
+        let color_b = Self::color_or_fail(canvas, params, "color2", None)?;
+        let pattern = params["pattern"].as_str().unwrap_or("checker");
+        if !["checker", "dots", "horizontal", "vertical", "bayer"].contains(&pattern) {
+            anyhow::bail!("dither pattern must be one of checker|dots|horizontal|vertical|bayer, got '{pattern}'");
+        }
+        let density = clamp(optional_number(params, "density", 0.5)?, 0.0, 1.0);
+        let painted = paint_dither(canvas, rect, color_a, color_b, pattern, density);
+        Ok(DrawOutput::text(
+            format!(
+                "{pattern} dither ({},{}) {}x{} density={density} {}/{}, {painted}px",
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                format_color_full(color_a),
+                format_color_full(color_b)
+            ),
+            json!({"action": "dither", "painted": painted}),
+        ))
+    }
+
+    fn act_noise(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let color2 = Self::optional_color(canvas, params, "color2")?;
+        let density = clamp(optional_number(params, "density", 0.3)?, 0.0, 1.0);
+        let seed = match params.get("seed") {
+            Some(_) => Self::number_or_fail(params, "seed", "noise", None, None)? as u32,
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(1),
+        };
+        let painted = paint_noise(canvas, rect, color, density, seed, color2);
+        Ok(DrawOutput::text(
+            format!(
+                "noise ({},{}) {}x{} density={density} seed={seed}, {painted}px",
+                rect.x, rect.y, rect.w, rect.h
+            ),
+            json!({"action": "noise", "painted": painted, "seed": seed}),
+        ))
+    }
+
+    fn act_sprite(&mut self, params: &Value) -> Result<DrawOutput> {
+        let x = Self::number_or_fail(params, "x", "sprite", None, None)?;
+        let y = Self::number_or_fail(params, "y", "sprite", None, None)?;
+        let rows: Vec<String> = params["rows"]
+            .as_array()
+            .filter(|rows| !rows.is_empty() && rows.iter().all(|row| row.is_string()))
+            .ok_or_else(|| anyhow!("action 'sprite' needs 'rows': a non-empty array of strings"))?
+            .iter()
+            .map(|row| row.as_str().unwrap_or_default().to_string())
+            .collect();
+        let canvas = self.begin_paint(params)?;
+        let mut palette: std::collections::BTreeMap<String, String> = canvas
+            .palette
+            .iter()
+            .map(|(key, color)| (key.clone(), format_color_full(*color)))
+            .collect();
+        if let Some(extra) = params["palette"].as_object() {
+            for (key, value) in extra {
+                let raw = value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("'palette' must map characters to color strings"))?;
+                palette.insert(key.clone(), raw.to_string());
+            }
+        }
+        if palette.is_empty() {
+            anyhow::bail!("action 'sprite' needs 'palette' (char -> color); define one with action=palette or pass it here");
+        }
+        // Validate every referenced color before painting (P4).
+        for value in palette.values() {
+            canvas
+                .lookup_color(value)
+                .ok_or_else(|| anyhow!("sprite palette entry is not a color: '{value}'"))?;
+        }
+        let scale = scale_or_fail(params)?;
+        let (painted, skipped) = super::raster::stamp_sprite(canvas, x, y, &rows, &palette, scale);
+        let skip_note = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(" (chars with no palette entry: {})", skipped.join(" "))
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "sprite {} rows at ({x},{y}) scale={scale}, {painted}px{skip_note}",
+                rows.len()
+            ),
+            json!({"action": "sprite", "painted": painted, "skipped": skipped}),
+        ))
+    }
+
+    fn act_text(&mut self, params: &Value) -> Result<DrawOutput> {
+        let x = Self::number_or_fail(params, "x", "text", None, None)?;
+        let y = Self::number_or_fail(params, "y", "text", None, None)?;
+        let text = string_or_fail(params, "text", "text")?;
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let scale = scale_or_fail(params)?;
+        let (painted, unknown) = draw_text(canvas, x, y, &text, color, scale);
+        let unknown_note = if unknown.is_empty() {
+            String::new()
+        } else {
+            format!(" (no glyph for: {})", unknown.join(" "))
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "text '{}' at ({x},{y}) scale={scale} -> {}, {painted}px{unknown_note}",
+                text.replace('\n', "\\n"),
+                format_color_full(color)
+            ),
+            json!({"action": "text", "painted": painted, "unknown": unknown}),
+        ))
+    }
+
+    // --- effects ------------------------------------------------------------
+
+    fn act_outline(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let target = Self::optional_color(canvas, params, "color2")?;
+        let tolerance = clamp(optional_number(params, "tolerance", 0.0)?, 0.0, 255.0);
+        let thickness = optional_number(params, "thickness", 1.0)?
+            .round()
+            .clamp(1.0, 8.0);
+        let painted = outline_region(
+            canvas,
+            rect,
+            color,
+            target,
+            tolerance,
+            thickness,
+            params["diagonal"].as_bool().unwrap_or(false),
+        );
+        let subject = match target {
+            None => "non-background content".to_string(),
+            Some(t) => format_color_full(t),
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "outline {}px around {subject} -> {}, {painted}px",
+                thickness as i32,
+                format_color_full(color)
+            ),
+            json!({"action": "outline", "painted": painted}),
+        ))
+    }
+
+    fn act_shadow(&mut self, params: &Value) -> Result<DrawOutput> {
+        let dx = optional_number(params, "x", 2.0)? as i32;
+        let dy = optional_number(params, "y", 2.0)? as i32;
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", Some([0, 0, 0, 255]))?;
+        let raw_opacity = optional_number(params, "opacity", 0.5)?;
+        let opacity = clamp(
+            if raw_opacity > 1.0 {
+                raw_opacity / 100.0
+            } else {
+                raw_opacity
+            },
+            0.0,
+            1.0,
+        );
+        let softness = clamp(optional_number(params, "softness", 4.0)?, 1.0, 32.0);
+        let target = Self::optional_color(canvas, params, "color2")?;
+        let tolerance = clamp(optional_number(params, "tolerance", 0.0)?, 0.0, 255.0);
+        let painted = drop_shadow(canvas, dx, dy, color, opacity, softness, target, tolerance);
+        Ok(DrawOutput::text(
+            format!("drop shadow offset ({dx},{dy}) softness={softness} opacity={opacity} -> {}, {painted}px", format_color_full(color)),
+            json!({"action": "shadow", "painted": painted}),
+        ))
+    }
+
+    fn act_blur(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let fallback = optional_number(params, "softness", 2.0)?;
+        let radius = optional_number(params, "radius", fallback)?;
+        if !(1.0..=64.0).contains(&radius) {
+            anyhow::bail!("blur radius must be between 1 and 64 (got {radius})");
+        }
+        let affected = blur_region(canvas, rect, radius);
+        Ok(DrawOutput::text(
+            format!(
+                "blurred ({},{}) {}x{} radius={} ({affected}px)",
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                radius.round() as i32
+            ),
+            json!({"action": "blur", "affected": affected}),
+        ))
+    }
+
+    fn act_adjust(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let keys = ["brightness", "contrast", "saturation", "hue"];
+        let mut parts = Vec::new();
+        for key in keys {
+            if params.get(key).is_some() {
+                parts.push(format!("{key}={}", optional_number(params, key, 0.0)?));
+            }
+        }
+        if parts.is_empty() {
+            anyhow::bail!(
+                "action 'adjust' needs at least one of brightness, contrast, saturation, hue"
+            );
+        }
+        let affected = adjust_region(
+            canvas,
+            rect,
+            opt_num(params, "brightness"),
+            opt_num(params, "contrast"),
+            opt_num(params, "saturation"),
+            opt_num(params, "hue"),
+        );
+        Ok(DrawOutput::text(
+            format!(
+                "adjusted ({}) on ({},{}) {}x{} ({affected}px)",
+                parts.join(" "),
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h
+            ),
+            json!({"action": "adjust", "affected": affected}),
+        ))
+    }
+
+    // --- transforms ---------------------------------------------------------
+
+    fn act_copy(&mut self, params: &Value) -> Result<DrawOutput> {
+        let source = Self::required_rect(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let dest_x = Self::number_or_fail(params, "x2", "copy", None, None)?;
+        let dest_y = Self::number_or_fail(params, "y2", "copy", None, None)?;
+        let raw = params["flip"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let flip = match raw.as_str() {
+            "" | "none" => ("n", "n"),
+            "h" | "x" | "horizontal" => ("h", "n"),
+            "v" | "y" | "vertical" => ("n", "v"),
+            "both" | "hv" | "xy" => ("h", "v"),
+            _ => anyhow::bail!("copy flip must be horizontal|vertical|both, got '{raw}'"),
+        };
+        let painted = copy_region(canvas, source, dest_x, dest_y, flip);
+        let suffix = if flip.0 != "n" || flip.1 != "n" {
+            format!(" flip={}{}", flip.0, flip.1).replace("nn", "both")
+        } else {
+            String::new()
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "copied ({},{}) {}x{} -> ({dest_x},{dest_y}){suffix}, {painted}px",
+                source.x, source.y, source.w, source.h
+            ),
+            json!({"action": "copy", "painted": painted}),
+        ))
+    }
+
+    fn act_flip(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let axis = Self::parse_axis(params, "h")?;
+        let painted = flip_canvas(canvas, rect, axis.0 == "h", axis.1 == "v");
+        let label = if axis.0 == "h" && axis.1 == "v" {
+            "both"
+        } else if axis.0 == "h" {
+            "h"
+        } else {
+            "v"
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "flipped {label} ({},{}) {}x{} ({painted}px)",
+                rect.x, rect.y, rect.w, rect.h
+            ),
+            json!({"action": "flip", "axis": label, "painted": painted}),
+        ))
+    }
+
+    fn act_rotate(&mut self, params: &Value) -> Result<DrawOutput> {
+        if params.get("angle").is_some() {
+            let angle = optional_number(params, "angle", 0.0)?;
+            let canvas = self.begin_paint(params)?;
+            self.canvas = Some(rotate_arbitrary(canvas, angle));
+            let size = self.ensure_canvas()?;
+            return Ok(DrawOutput::text(
+                format!(
+                    "rotated {angle}° around the center ({}x{})",
+                    size.width, size.height
+                ),
+                json!({"action": "rotate", "angle": angle, "width": size.width, "height": size.height}),
+            ));
+        }
+        let raw = params["turn"]
+            .as_str()
+            .unwrap_or("90")
+            .trim()
+            .to_ascii_lowercase();
+        let turns = match raw.as_str() {
+            "cw" | "90" | "right" | "clockwise" => 1,
+            "ccw" | "270" | "left" | "counterclockwise" | "-90" => 3,
+            "180" | "flip" => 2,
+            "0" | "none" => 0,
+            _ => anyhow::bail!("rotate turn must be cw|ccw|180 (or pass 'angle'), got '{raw}'"),
+        };
+        let canvas = self.begin_paint(params)?;
+        self.canvas = Some(rotate_canvas(canvas, turns));
+        let size = self.ensure_canvas()?;
+        let degrees = turns * 90;
+        let suffix = if degrees == 90 || degrees == 270 {
+            format!(" (canvas is now {}x{})", size.width, size.height)
+        } else {
+            String::new()
+        };
+        Ok(DrawOutput::text(
+            format!("rotated {degrees}°{suffix}"),
+            json!({"action": "rotate", "degrees": degrees, "width": size.width, "height": size.height}),
+        ))
+    }
+
+    fn act_replace(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let from = Self::color_or_fail(canvas, params, "color", None)?;
+        let to = Self::color_or_fail(canvas, params, "color2", None)?;
+        let tolerance = clamp(optional_number(params, "tolerance", 0.0)?, 0.0, 255.0);
+        let painted = replace_color(canvas, rect, from, to, tolerance);
+        let suffix = if tolerance > 0.0 {
+            format!(" (tolerance {tolerance})")
+        } else {
+            String::new()
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "replaced {} with {}{suffix} in ({},{}) {}x{}, {painted}px",
+                format_color_full(from),
+                format_color_full(to),
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h
+            ),
+            json!({"action": "replace", "painted": painted}),
+        ))
+    }
+
+    fn act_symmetry(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.begin_paint(params)?;
+        let mode = Symmetry::parse(params["mode"].as_str().unwrap_or(""))?;
+        canvas.symmetry = mode;
+        let explanation = match mode {
+            Symmetry::Off => "symmetry off",
+            Symmetry::X => "mirroring across the vertical center line (left <-> right)",
+            Symmetry::Y => "mirroring across the horizontal center line (top <-> bottom)",
+            Symmetry::Xy => "mirroring both axes (4-way)",
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "{explanation} — all following strokes mirror automatically until symmetry off"
+            ),
+            json!({"action": "symmetry", "mode": mode.name()}),
+        ))
+    }
+
+    // --- palette registry ---------------------------------------------------
+
+    fn act_palette(&mut self, params: &Value) -> Result<DrawOutput> {
+        let name = string_or_fail(params, "name", "palette")?;
+        let canvas = self.ensure_canvas_mut()?;
+        let color = canvas.resolve_color(params["color"].as_str().unwrap_or(""))?;
+        let resolved = canvas.set_palette(&name, &format_color_full(color))?;
+        let key = name.trim().trim_start_matches('@').to_ascii_lowercase();
+        Ok(DrawOutput::text(
+            format!(
+                "palette '{key}' = {} ({} color(s)) — use '{key}' or '@{key}' as a color",
+                format_color_full(resolved),
+                canvas.palette.len()
+            ),
+            json!({"action": "palette", "name": key, "color": format_color_full(resolved)}),
+        ))
+    }
+
+    fn act_palette_preset(&mut self, params: &Value) -> Result<DrawOutput> {
+        let name = params["preset"]
+            .as_str()
+            .or_else(|| params["name"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let canvas = self.ensure_canvas_mut()?;
+        let count = canvas.load_preset(&name)?;
+        let keys: Vec<String> = canvas.palette.keys().cloned().collect();
+        Ok(DrawOutput::text(
+            format!("loaded palette preset '{name}' ({count} colors: {}) — use the keys directly in sprites or colors", keys.join(" ")),
+            json!({"action": "palette_preset", "preset": name, "colors": count}),
+        ))
+    }
+
+    fn act_palette_show(&self) -> Result<DrawOutput> {
+        let entries: Vec<(String, Rgba)> = self
+            .canvas
+            .as_ref()
+            .map(|c| {
+                let mut entries: Vec<_> = c.palette.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                entries
+            })
+            .unwrap_or_default();
+        let current = if entries.is_empty() {
+            "palette is empty".to_string()
+        } else {
+            format!(
+                "palette ({}): {}",
+                entries.len(),
+                entries
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", format_color_full(*v)))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        };
+        let presets = super::color::PALETTE_PRESETS
+            .iter()
+            .map(|(name, colors)| {
+                format!(
+                    "{name}({}): {}",
+                    colors.len(),
+                    colors
+                        .iter()
+                        .map(|(key, _)| *key)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let symmetry = self
+            .canvas
+            .as_ref()
+            .map(|c| c.symmetry.name())
+            .unwrap_or("off");
+        Ok(DrawOutput::text(
+            format!("{current}\nsymmetry: {symmetry}\npresets via action=palette_preset preset=<name>:\n{presets}"),
+            json!({"action": "palette_show", "count": entries.len()}),
+        ))
+    }
+
+    fn act_palette_clear(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.ensure_canvas_mut()?;
+        let (removed, text) = match params["name"].as_str() {
+            None => {
+                let count = canvas.palette.len();
+                canvas.palette.clear();
+                (count, format!("cleared {count} palette color(s)"))
+            }
+            Some(raw) => {
+                let key = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+                let existed = canvas.palette.remove(&key).is_some();
+                (
+                    usize::from(existed),
+                    if existed {
+                        format!("removed palette color '{key}'")
+                    } else {
+                        format!("palette has no color '{key}' — nothing removed")
+                    },
+                )
+            }
+        };
+        Ok(DrawOutput::text(
+            text,
+            json!({"action": "palette_clear", "removed": removed}),
+        ))
+    }
+
+    // --- inspection ---------------------------------------------------------
+
+    fn act_inspect(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.ensure_canvas()?;
+        let limit = optional_number(params, "limit", 12.0)?.round() as usize;
+        if !(1..=32).contains(&limit) {
+            anyhow::bail!("inspect limit must be between 1 and 32 (got {limit})");
+        }
+        let histogram = region_histogram(canvas, rect, limit);
+        let mut lines = vec![format!(
+            "region ({},{}) {}x{} · {} unique color(s) across {} px",
+            rect.x, rect.y, rect.w, rect.h, histogram.unique, histogram.total
+        )];
+        for entry in &histogram.top {
+            let percent = (entry.count as f64 / histogram.total as f64) * 100.0;
+            lines.push(format!("  {}  {percent:.1}%  {}px", entry.hex, entry.count));
+        }
+        if params.get("points").is_some() {
+            for point in Self::points_or_fail(params, 1)? {
+                let color = canvas.get_pixel(point.x.round() as i32, point.y.round() as i32);
+                lines.push(format!(
+                    "  ({},{}) = {}",
+                    point.x,
+                    point.y,
+                    color
+                        .map(format_color_full)
+                        .unwrap_or_else(|| "outside canvas".to_string())
+                ));
+            }
+        }
+        let top: Vec<Value> = histogram
+            .top
+            .iter()
+            .map(|entry| json!({"hex": entry.hex, "count": entry.count}))
+            .collect();
+        Ok(DrawOutput::text(
+            lines.join("\n"),
+            json!({"action": "inspect", "region": rect_json(rect), "unique": histogram.unique, "total": histogram.total, "top": top}),
+        ))
+    }
+
+    fn act_status(&self) -> Result<DrawOutput> {
+        let Some(canvas) = self.canvas.as_ref() else {
+            return Ok(DrawOutput::text(
+                "no canvas yet — call action=new with width/height (and optional background) to create one. Choose a size that fits the subject (e.g. 64x64 icon, 256x256 scene, 512x320 landscape).",
+                json!({"action": "status", "canvas": null}),
+            ));
+        };
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: canvas.width as i32,
+            h: canvas.height as i32,
+        };
+        let histogram: Histogram = region_histogram(canvas, full, 1);
+        let (preview, legend) = render_ascii_preview(canvas, PREVIEW_COLS);
+        let bounds = canvas.content_bounds();
+        let header = format!(
+            "canvas {}x{} · bg {} · {} op(s) · undo {}/redo {} · symmetry {} · palette {} · {} unique color(s) · {}",
+            canvas.width,
+            canvas.height,
+            format_color_full(self.background),
+            self.operations,
+            self.undo.len(),
+            self.redo.len(),
+            canvas.symmetry.name(),
+            canvas.palette.len(),
+            histogram.unique,
+            bounds.map(|b| format!("content {}x{} at ({},{})", b.w, b.h, b.x, b.y)).unwrap_or_else(|| "empty".to_string()),
+        );
+        let body = if legend.is_empty() {
+            preview
+        } else {
+            format!("{preview}\n{legend}")
+        };
+        Ok(DrawOutput::text(
+            format!("{header}\n{body}"),
+            json!({
+                "action": "status", "width": canvas.width, "height": canvas.height,
+                "operations": self.operations, "undoDepth": self.undo.len(),
+                "redoDepth": self.redo.len(), "uniqueColors": histogram.unique,
+                "symmetry": canvas.symmetry.name(), "palette": canvas.palette.len(),
+                "content": bounds.map(rect_json),
+            }),
+        ))
+    }
+
+    fn act_view(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.ensure_canvas()?;
+        let scale = if params.get("scale").is_some() {
+            Some(optional_number(params, "scale", 1.0)?)
+        } else {
+            None
+        };
+        let grid = if params.get("grid").is_some() {
+            optional_number(params, "grid", 0.0)?.round() as usize
+        } else {
+            0
+        };
+        let rendered: PngResult = render_png(canvas, rect, scale, grid)?;
+        let suffix = if grid > 0 {
+            format!(", grid {grid}")
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "canvas {}x{} · region ({},{}) {}x{} · rendered {}x{} (scale {}{suffix}) — PNG attached",
+            canvas.width, canvas.height, rect.x, rect.y, rect.w, rect.h, rendered.width, rendered.height, rendered.scale
+        );
+        let details = json!({
+            "action": "view", "width": canvas.width, "height": canvas.height,
+            "region": rect_json(rect), "scale": rendered.scale, "grid": grid,
+            "bytes": rendered.bytes.len(),
+        });
+        Ok(DrawOutput {
+            text,
+            details,
+            image: Some(rendered.bytes),
+        })
+    }
+
+    fn act_save(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.ensure_canvas()?;
+        let requested = params["path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("drawing.png");
+        let joined = if Path::new(requested).is_absolute() {
+            PathBuf::from(requested)
+        } else {
+            self.workdir.join(requested)
+        };
+        super::super::confine_to_workdir(&joined, &self.workdir, "path")
+            .with_context(|| "draw_picture save path must stay inside the working directory")?;
+        let region = if params.get("w").is_some() || params.get("h").is_some() {
+            Self::rect_or_canvas(self.ensure_canvas()?, params)?
+        } else {
+            Rect {
+                x: 0,
+                y: 0,
+                w: canvas.width as i32,
+                h: canvas.height as i32,
+            }
+        };
+        let scale = optional_number(params, "scale", 1.0)?.round() as usize;
+        if !(1..=32).contains(&scale) {
+            anyhow::bail!("save scale must be between 1 and 32 (got {scale})");
+        }
+        let grid = optional_number(params, "grid", 0.0)?.round() as usize;
+        let rendered = render_png(canvas, region, Some(scale as f64), grid)?;
+        if let Some(parent) = joined.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(&joined, &rendered.bytes)
+            .with_context(|| format!("writing {}", joined.display()))?;
+        Ok(DrawOutput::text(
+            format!(
+                "saved {}x{} PNG (scale {scale}) to {} ({} bytes)",
+                rendered.width,
+                rendered.height,
+                joined.display(),
+                rendered.bytes.len()
+            ),
+            json!({"action": "save", "path": joined.to_string_lossy(), "bytes": rendered.bytes.len(), "scale": scale}),
+        ))
+    }
+
+    fn act_clear(&mut self) -> Result<DrawOutput> {
+        let canvas = self.ensure_canvas_mut()?;
+        canvas.clear();
+        Ok(DrawOutput::text(
+            format!(
+                "canvas cleared to background {}",
+                format_color_full(canvas.background)
+            ),
+            json!({"action": "clear"}),
+        ))
+    }
+
+    fn act_undo(&mut self) -> Result<DrawOutput> {
+        let previous = self.undo.pop().ok_or_else(|| anyhow!("nothing to undo"))?;
+        if let Some(canvas) = self.canvas.as_ref() {
+            self.redo.push(canvas.clone_with_settings());
+        }
+        self.background = previous.background;
+        self.canvas = Some(previous);
+        Ok(DrawOutput::text(
+            format!(
+                "undid last edit — {} undo step(s) left, {} redo step(s) available",
+                self.undo.len(),
+                self.redo.len()
+            ),
+            json!({"action": "undo", "remaining": self.undo.len(), "redo": self.redo.len()}),
+        ))
+    }
+
+    fn act_redo(&mut self) -> Result<DrawOutput> {
+        let next = self.redo.pop().ok_or_else(|| anyhow!("nothing to redo"))?;
+        if let Some(canvas) = self.canvas.as_ref() {
+            self.undo.push(canvas.clone_with_settings());
+        }
+        self.trim_undo();
+        self.background = next.background;
+        self.canvas = Some(next);
+        Ok(DrawOutput::text(
+            format!("redid edit — {} redo step(s) left", self.redo.len()),
+            json!({"action": "redo", "redo": self.redo.len()}),
+        ))
+    }
+
+    // --- persistence --------------------------------------------------------
+
+    fn persist(&self) -> Result<()> {
+        let Some(canvas) = self.canvas.as_ref() else {
+            return Ok(());
+        };
+        let rle = encode_rle(&canvas.data);
+        let use_rle = rle.len() <= canvas.data.len();
+        let palette: serde_json::Map<String, Value> = canvas
+            .palette
+            .iter()
+            .map(|(name, color)| (name.clone(), json!(format_color_full(*color))))
+            .collect();
+        let state = json!({
+            "version": 1,
+            "width": canvas.width,
+            "height": canvas.height,
+            "background": self.background,
+            "operations": self.operations,
+            "encoding": if use_rle { "rle" } else { "raw" },
+            "data": if use_rle {
+                json!(rle)
+            } else {
+                json!(base64::engine::general_purpose::STANDARD.encode(&canvas.data))
+            },
+            "palette": palette,
+            "symmetry": canvas.symmetry.name(),
+        });
+        if let Some(parent) = self.state_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let bytes = serde_json::to_vec(&state)?;
+        super::super::atomic_write(&self.state_path, &bytes)
+    }
+}
+
+/// One point from `points`, with an optional per-point color.
+struct Point {
+    x: f64,
+    y: f64,
+    color: Option<String>,
+}
+
+fn action_str(params: &Value) -> Result<&str> {
+    params["action"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("'action' is required — one of: {}", ACTIONS.join(", ")))
+}
+
+fn rgba_from_value(value: &Value) -> Option<Rgba> {
+    let array = value.as_array()?;
+    if array.len() != 4 {
+        return None;
+    }
+    let channels: Option<Vec<u8>> = array
+        .iter()
+        .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+        .collect();
+    channels.map(|c| [c[0], c[1], c[2], c[3]])
+}
+
+fn rect_json(rect: Rect) -> Value {
+    json!({"x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h})
+}
+
+fn axis_pair(value: &str) -> (&'static str, &'static str) {
+    match value {
+        "v" => ("n", "v"),
+        "both" => ("h", "v"),
+        _ => ("h", "n"),
+    }
+}
+
+fn optional_number(params: &Value, key: &str, fallback: f64) -> Result<f64> {
+    match params.get(key) {
+        None => Ok(fallback),
+        Some(value) => {
+            let number = value.as_f64().filter(|v| v.is_finite());
+            number.ok_or_else(|| anyhow!("'{key}' must be a number (got {value})"))
+        }
+    }
+}
+
+fn opt_num(params: &Value, key: &str) -> Option<f64> {
+    params
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+}
+
+fn thickness_or_fail(params: &Value) -> Result<f64> {
+    let thickness = optional_number(params, "thickness", 1.0)?;
+    if !(0.5..=64.0).contains(&thickness) {
+        anyhow::bail!("thickness must be a number between 0.5 and 64 (got {thickness})");
+    }
+    Ok(thickness)
+}
+
+fn scale_or_fail(params: &Value) -> Result<i32> {
+    let scale = optional_number(params, "scale", 1.0)?.round() as i32;
+    if !(1..=16).contains(&scale) {
+        anyhow::bail!("scale must be an integer between 1 and 16 (got {scale})");
+    }
+    Ok(scale)
+}
+
+fn string_or_fail(params: &Value, key: &str, action: &str) -> Result<String> {
+    let value = params[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("action '{action}' needs '{key}'"))?;
+    Ok(value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> DrawingStore {
+        let dir = std::env::temp_dir().join(format!("pixy-draw-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("state-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        DrawingStore::new(path, dir)
+    }
+
+    #[test]
+    fn needs_new_before_painting() {
+        let mut store = store();
+        let error = store.run(&json!({"tool": "draw_picture", "action": "rect", "x": 1, "y": 1, "w": 2, "h": 2, "color": "red"}));
+        let message = error.unwrap_err().to_string();
+        assert!(message.contains("action 'new'"), "{message}");
+    }
+
+    #[test]
+    fn batch_builds_a_picture_in_one_undo_step() {
+        let mut store = store();
+        // Create the canvas first: undo snapshots the *pre-batch* canvas, so
+        // a batch that also creates the canvas has nothing to roll back to.
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32}))
+            .unwrap();
+        let result = store.run(&json!({
+            "action": "batch",
+            "ops": [
+                {"action": "rect", "x": 0, "y": 0, "w": 32, "h": 32, "filled": true, "color": "#101018"},
+                {"action": "circle", "x": 16, "y": 16, "radius": 8, "filled": true, "color": "red"},
+                {"action": "outline", "color": "white"}
+            ]
+        })).unwrap();
+        assert_eq!(result.details["ops"], 3);
+        assert_eq!(result.details["undoDepth"], 1);
+        assert_eq!(store.canvas.as_ref().unwrap().width, 32);
+        assert_eq!(store.undo.len(), 1);
+        assert!(store.canvas.as_ref().unwrap().get_pixel(16, 16).is_some());
+
+        let undone = store.run(&json!({"action": "undo"})).unwrap();
+        assert!(undone.text.contains("undid last edit"));
+        assert!(store.undo.is_empty());
+    }
+
+    #[test]
+    fn batch_rolls_back_on_a_failed_op() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32}))
+            .unwrap();
+        let before = store.canvas.as_ref().unwrap().data.clone();
+        let error = store.run(&json!({
+            "action": "batch",
+            "ops": [
+                {"action": "rect", "x": 1, "y": 1, "w": 4, "h": 4, "filled": true, "color": "red"},
+                {"action": "circle", "x": 2, "y": 2}
+            ]
+        })).unwrap_err().to_string();
+        assert!(error.contains("rolled back at op 2"), "{error}");
+        assert_eq!(store.canvas.as_ref().unwrap().data, before);
+    }
+
+    #[test]
+    fn state_persists_and_reloads() {
+        let mut store = store();
+        let path = store.state_path.clone();
+        let workdir = store.workdir.clone();
+        store.run(&json!({
+            "action": "batch",
+            "ops": [
+                {"action": "new", "width": 32, "height": 32, "background": "#101018"},
+                {"action": "palette_preset", "preset": "db16"},
+                {"action": "rect", "x": 2, "y": 2, "w": 8, "h": 8, "filled": true, "color": "c6"},
+                {"action": "symmetry", "mode": "xy"}
+            ]
+        })).unwrap();
+        let restored = DrawingStore::load(path, workdir).unwrap();
+        let canvas = restored.canvas.as_ref().unwrap();
+        assert_eq!((canvas.width, canvas.height), (32, 32));
+        assert_eq!(canvas.symmetry, Symmetry::Xy);
+        assert!(canvas.palette.contains_key("c6"));
+        assert_eq!(canvas.get_pixel(2, 2), Some([208, 70, 72, 255]));
+    }
+
+    #[test]
+    fn view_returns_a_png_without_keeping_base64_in_state() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 16, "height": 16}))
+            .unwrap();
+        let output = store.run(&json!({"action": "view"})).unwrap();
+        let png = output.image.expect("view attaches a PNG");
+        assert_eq!(&png[..4], b"\x89PNG");
+        assert!(output.details["bytes"].as_u64().unwrap() > 0);
+        let raw = std::fs::read_to_string(&store.state_path).unwrap();
+        assert!(!raw.contains("base64"));
+    }
+
+    /// Malformed parameters fail closed with the violated rule named, so the
+    /// model's recovery is one step (paper P3).
+    #[test]
+    fn malformed_params_fail_with_the_violated_rule() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32}))
+            .unwrap();
+
+        // Unknown action lists every valid one.
+        let error = store
+            .run(&json!({"action": "squircle"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown action 'squircle'"), "{error}");
+        assert!(error.contains("undo, redo, batch"), "{error}");
+
+        // Non-enum string params name the allowed set (colors first: the
+        // color check runs before the direction check).
+        let error = store
+            .run(&json!({
+                "action": "gradient", "direction": "sideways",
+                "color": "#ff0000", "color2": "#0000ff"
+            }))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("horizontal|vertical|diagonal|radial"),
+            "{error}"
+        );
+
+        // Missing numeric params say which key is missing.
+        let error = store
+            .run(&json!({"action": "circle", "x": 4, "y": 4}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("radius"), "{error}");
+
+        // A nested batch is refused before anything mutates.
+        let error = store
+            .run(&json!({
+                "action": "batch",
+                "ops": [{"action": "batch", "ops": []}]
+            }))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot run inside a batch"), "{error}");
+    }
+
+    /// Save stays inside the working directory like every other file path in
+    /// the tool layer, and writes a real PNG on success.
+    #[test]
+    fn save_confines_to_the_workdir_and_writes_a_png() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 16, "height": 16}))
+            .unwrap();
+
+        let error = store
+            .run(&json!({"action": "save", "path": "../evil.png"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("inside the working directory"), "{error}");
+
+        let saved = store
+            .run(&json!({"action": "save", "path": "out/art.png"}))
+            .unwrap();
+        assert!(saved.text.contains("saved 16x16 PNG"), "{}", saved.text);
+        let png = std::fs::read(store.workdir.join("out/art.png")).unwrap();
+        assert_eq!(&png[..4], b"\x89PNG");
+    }
+}
