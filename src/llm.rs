@@ -959,8 +959,9 @@ fn json_object_in(text: &str) -> Option<&str> {
 mod tests {
     use super::{
         absorb_sse_delta, extract_tool_call, human_size, json_object_in, parse_context_window,
-        salvage_live_tool_call, split_tool_block, text_without_tool_call, tool_args_summary_of,
-        Config, LlmClient, SseDelta, WRAPPER_CLOSE, WRAPPER_OPEN,
+        parse_model_supports_images, salvage_live_tool_call, split_tool_block,
+        text_without_tool_call, tool_args_summary_of, Config, LlmClient, SseDelta, WRAPPER_CLOSE,
+        WRAPPER_OPEN,
     };
     use serde_json::json;
 
@@ -1358,6 +1359,33 @@ mod tests {
         let body = json!({"data": [{"id": "x"}]});
         assert_eq!(parse_context_window(&body, "x"), None);
         assert_eq!(parse_context_window(&json!({}), "x"), None);
+    }
+
+    #[test]
+    fn detects_image_input_from_strata_architecture_modalities() {
+        // Real shape reported by the local strata/llama.cpp-style server:
+        // capability lives under architecture.input_modalities.
+        let body = json!({"data": [{
+            "id": "qwen4-35b-a3b-ud-iq4_xs",
+            "max_model_len": 131072,
+            "architecture": {
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"]
+            }
+        }]});
+        assert_eq!(
+            parse_model_supports_images(&body, "qwen4-35b-a3b-ud-iq4_xs"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn text_only_architecture_modalities_report_unsupported() {
+        let body = json!({"data": [{
+            "id": "m",
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
+        }]});
+        assert_eq!(parse_model_supports_images(&body, "m"), None);
     }
 
     /// Live check against the local inference server (run with `--ignored`).

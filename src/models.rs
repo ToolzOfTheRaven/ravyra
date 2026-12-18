@@ -53,21 +53,27 @@ impl VisionMode {
 /// probe and falls back to unsupported when nothing has been probed yet.
 ///
 /// Denying on an unknown probe is deliberate — attaching an image the server
-/// would reject is worse than not offering vision at all. But the fallback is
-/// silent and confusing ("why is there no image tool?"), so the unknown case
-/// is reported once per process on stderr. Set `vision: on` to force it.
+/// would reject is worse than not offering vision at all. This function is
+/// pure (no I/O): callers that ran a real probe report the unknown case via
+/// `warn_if_vision_unknown`, because resolving before any probe ran (startup,
+/// model switch) would otherwise fire a false "no capability metadata" alarm.
 pub fn resolve_image_support(vision: VisionMode, probe: Option<bool>) -> bool {
     match vision {
         VisionMode::On => true,
         VisionMode::Off => false,
-        VisionMode::Auto => {
-            if probe.is_none() && warn_unknown_vision() {
-                eprintln!(
-                    "pixy: vision auto-detect found no capability metadata for this model — image input is off. Set `vision: on` in models.yaml to force it."
-                );
-            }
-            probe.unwrap_or(false)
-        }
+        VisionMode::Auto => probe.unwrap_or(false),
+    }
+}
+
+/// Report the unknown-vision fallback exactly once per process — call this
+/// only after a probe actually ran and found nothing, so the warning means
+/// "the server really has no capability metadata", not "nothing probed yet".
+/// Set `vision: on` in models.yaml to force image input.
+pub fn warn_if_vision_unknown(vision: VisionMode, probe: Option<bool>) {
+    if vision == VisionMode::Auto && probe.is_none() && warn_unknown_vision() {
+        eprintln!(
+            "pixy: vision auto-detect found no capability metadata for this model — image input is off. Set `vision: on` in models.yaml to force it."
+        );
     }
 }
 

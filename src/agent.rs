@@ -80,6 +80,7 @@ async fn one_shot(config: Config, mut ctx: ToolContext, message: String) -> Resu
         VisionMode::Auto => client.fetch_model_supports_images().await,
         _ => None,
     };
+    crate::models::warn_if_vision_unknown(config.vision, vision_probe);
     ctx.config.vision_probe = vision_probe;
     ctx.config.model_supports_images =
         crate::models::resolve_image_support(config.vision, vision_probe);
@@ -333,6 +334,7 @@ impl Worker {
         } else {
             None
         };
+        crate::models::warn_if_vision_unknown(cfg.vision, probe);
         self.client.set_vision_probe(probe);
         self.tools.config.vision_probe = probe;
         self.tools.config.model_supports_images =
@@ -1081,7 +1083,7 @@ fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
         );
         let bytes =
             std::fs::read(path).with_context(|| format!("reading image {}", path.display()))?;
-        let mime = image_mime_type(path);
+        let mime = image_mime_type(path, &bytes);
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         let url = format!("data:{mime};base64,{b64}");
         parts.push(json!({"type":"image_url","image_url":{"url": url}}));
@@ -1089,7 +1091,21 @@ fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
     Ok(json!({"role":"user","content": parts}))
 }
 
-fn image_mime_type(path: &Path) -> &'static str {
+/// MIME type for an attached image: sniff the content first (like pi's read
+/// tool does) and fall back to the file extension. A mislabeled extension
+/// would send the server the wrong MIME and get the attachment rejected.
+fn image_mime_type(path: &Path, bytes: &[u8]) -> &'static str {
+    let sniffed = match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => Some("image/png"),
+        Ok(image::ImageFormat::Jpeg) => Some("image/jpeg"),
+        Ok(image::ImageFormat::Gif) => Some("image/gif"),
+        Ok(image::ImageFormat::WebP) => Some("image/webp"),
+        // Formats we cannot map (or cannot decode): let the extension decide.
+        _ => None,
+    };
+    if let Some(mime) = sniffed {
+        return mime;
+    }
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -1338,6 +1354,47 @@ mod tests {
         std::fs::write(&path, vec![0u8; (MAX_IMAGE_BYTES as usize) + 1]).unwrap();
         let err = build_user_message("x", &[path]).unwrap_err().to_string();
         assert!(err.contains("too large"));
+    }
+
+    /// A mislabeled file must be sent with the MIME its *bytes* claim
+    /// (pi sniffs content, never trusts extensions).
+    #[test]
+    fn sniffs_mime_from_content_not_extension() {
+        let (_config, dir) = temp_config();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let path = dir.join("photo.png"); // wrong extension on purpose
+        std::fs::write(&path, jpeg.into_inner()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(image_mime_type(&path, &bytes), "image/jpeg");
+    }
+
+    /// Unrecognizable content falls back to the extension instead of
+    /// becoming application/octet-stream.
+    #[test]
+    fn falls_back_to_extension_when_content_is_not_an_image() {
+        let (_config, dir) = temp_config();
+        let path = dir.join("photo.webp");
+        std::fs::write(&path, b"definitely not an image").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(image_mime_type(&path, &bytes), "image/webp");
+    }
+
+    /// End-to-end: the multipart payload carries the sniffed MIME.
+    #[test]
+    fn build_user_message_uses_sniffed_mime_for_mislabeled_files() {
+        let (_config, dir) = temp_config();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let path = dir.join("weird.png");
+        std::fs::write(&path, jpeg.into_inner()).unwrap();
+        let message = build_user_message("look", &[path]).unwrap();
+        let url = message["content"][1]["image_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("data:image/jpeg;base64,"), "got {url:?}");
     }
 
     #[test]
@@ -1606,6 +1663,40 @@ mod tests {
         );
         assert_eq!(parts[1]["type"], "image_url");
         assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    }
+
+    /// Regression guard for the TUI seed-order bug: the session is seeded
+    /// once and the system message carries the tool schemas, so the
+    /// view_image schema must be listed exactly when the capability was
+    /// resolved before seeding. Asserted on the schema list, not the prose:
+    /// the prompt's tool rules mention `view_image` by name regardless.
+    #[test]
+    fn system_message_advertises_view_image_only_when_capable() {
+        let (config, _dir) = temp_config();
+        let listed_tools = |cfg: &Config| -> Vec<String> {
+            tools::tool_schemas(cfg)
+                .as_array()
+                .expect("tool schemas are a JSON array")
+                .iter()
+                .filter_map(|entry| entry["tool"].as_str().map(String::from))
+                .collect()
+        };
+        assert!(
+            !listed_tools(&config).iter().any(|t| t == "view_image"),
+            "not listed when the model is not image-capable"
+        );
+        let mut capable = config.clone();
+        capable.model_supports_images = true;
+        assert!(
+            listed_tools(&capable).iter().any(|t| t == "view_image"),
+            "listed when image-capable"
+        );
+        let message = system_message(&capable);
+        let note = message["content"].as_str().unwrap();
+        assert!(
+            note.contains("Image input: enabled"),
+            "capability note present"
+        );
     }
 
     /// Without vision the image is dropped and the omission is stated, so the
