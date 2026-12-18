@@ -70,9 +70,10 @@ into the system prompt via `prompt::system_prompt(&Settings)`:
   gothic girl from Berlin).
 
 On the first TUI start with a missing name **or** `pixy_setup_done: false`, a
-two-page onboarding form (`src/ui/onboarding.rs`) collects both profiles
+two-page persona form (`src/ui/persona.rs`) collects both profiles
 (page 1 = user, page 2 = pixy; Enter saves, Esc skips — the form reappears
-next time, nothing is written). One-shot mode never shows the form and falls
+next time, nothing is written). The same form is available any time via the
+`/persona` slash command. One-shot mode never shows the form and falls
 back to `settings::DEFAULT_USER_NAME` + default persona.
 
 **Local model config:** `~/.pixy/models.yaml` stores `base_url`, `model`, and
@@ -81,9 +82,12 @@ back to `settings::DEFAULT_USER_NAME` + default persona.
 tokens are rendered in a distinct dimmed `THINKING` block so they never blend
 into normal replies.
 
-**In-TUI settings dialogs:** `/model` opens a prefilled onboarding-style form
+**In-TUI settings dialogs:** `/model` opens a prefilled persona-style form
 for the local endpoint, model id and thinking mode; Enter applies it through
-`WorkerCommand::SetModel` (which saves `models.yaml`), Esc cancels. `/themes`
+`WorkerCommand::SetModel` (which saves `models.yaml`), Esc cancels. `/persona`
+opens the full two-page profile form (user profile + pixy persona, prefilled
+from `settings.yaml`); Enter commits it to `settings.yaml`, Esc cancels.
+`/themes`
 opens a live-preview picker for `Cherry (default)|Purple|Green|Blue|Orange`;
 Enter persists the selection as `Settings.theme` in `settings.yaml`, Esc
 restores the original. Direct shortcuts (`/model list`, `/model set <name>`,
@@ -153,9 +157,11 @@ src/
                 (dark/light, NO_COLOR, 16-color fallback)
     glyphs.rs   Nerd-Font glyph accessors with ASCII fallback (PIXY_GLYPHS)
     markdown.rs pulldown-cmark + syntect → ratatui Lines, memoized render cache
-    onboarding.rs first-run two-page form: user profile + pixy persona
-    settings_dialog.rs /model + /themes + /sessions modals: prefilled review/
-                edit, live theme preview, session picker, Enter commit / Esc cancel
+    persona.rs    two-page profile form (user profile + pixy persona), used
+                by the first-run gate and the /persona dialog
+    settings_dialog.rs /model + /persona + /themes + /sessions modals: prefilled
+                review/edit, live theme preview, session picker, Enter commit /
+                Esc cancel
     widgets.rs  header/chat-viewport/input/status-bar helpers
 ```
 
@@ -451,9 +457,11 @@ aspirational.
 - A `/` command palette and `@path` completion exist: ↑/↓ highlight a slash
   command, Enter runs the highlighted one (Tab only completes), else Tab
   completes the `@path` token under the cursor (filesystem matches).
-- `/model` and `/themes` open onboarding-style modals (`ui/settings_dialog.rs`)
+- `/model` and `/themes` open prefilled modals (`ui/settings_dialog.rs`)
   for reviewing/editing local model settings and previewing/choosing a color;
   Enter saves, arrows/Tab navigate, Esc cancels. They own all keys while open.
+  `/persona` opens the same style of editor for the full persona form
+  (`ui/persona.rs`); Enter saves it to `settings.yaml`, Esc cancels.
   `/sessions` opens the same style of picker, showing only sessions recorded
   with the current working directory; Enter resumes, arrows navigate, Esc
   cancels. `/sessions list` prints the folder's sessions as a transcript note.
@@ -585,7 +593,7 @@ In rough priority order:
 Done since the first draft: Esc cancel/interrupt with partial output kept, the
 warm "candlelit" theme + header-bar chrome redesign (Design Spec §8), five
 selectable color themes persisted in `settings.yaml`, distinct `THINKING`
-blocks, local `models.yaml` config with thinking modes, onboarding-style
+blocks, local `models.yaml` config with thinking modes, settings-dialog-style
 `/model` and `/themes` dialogs, context window auto-discovery from the server,
 cell-accurate `visual_rows()`, the slash-command palette + Tab completion for
 `/commands` and `@paths`, tool diffs, the tool-layer refactor onto the

@@ -1,8 +1,8 @@
 //! Shared single-line text field for the modal dialogs.
 //!
-//! `ModelDialog` and `OnboardingForm` both need an editable string with a
+//! `ModelDialog` and `PersonaForm` both need an editable string with a
 //! character-accurate cursor. The cursor logic used to exist only in the model
-//! dialog, which left onboarding append-only: you could not fix a typo in the
+//! dialog, which left the form append-only: you could not fix a typo in the
 //! middle of your name and could not position the cursor in the 80-char
 //! `interests` field at all. This module is the one implementation both use.
 //!

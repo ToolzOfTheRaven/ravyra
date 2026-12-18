@@ -1,7 +1,7 @@
 //! System prompt for Pixy: identity reinforcement + tool-usage rules.
 //!
 //! The persona's *content* — tone, appearance, behavior, interests,
-//! boundaries — comes entirely from the onboarding profiles stored in
+//! boundaries — comes entirely from the persona profiles stored in
 //! `settings.yaml`; nothing explicit is hardcoded here. The prompt only
 //! reinforces *staying in character* and *addressing the human by name*;
 //! how the user configures Pixy is how Pixy behaves. The

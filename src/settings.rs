@@ -25,7 +25,7 @@ pub struct Settings {
     /// Age of the user, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_age: Option<u8>,
-    /// Gender of the user (free-form label from the onboarding form).
+    /// Gender of the user (free-form label from the persona form).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_gender: Option<String>,
     /// Where the user lives (city / region).
@@ -44,7 +44,7 @@ pub struct Settings {
     /// back to the defaults in `prompt.rs`.
     #[serde(default)]
     pub pixy: PixyProfile,
-    /// Set once the onboarding form has been completed, so it does not
+    /// Set once the persona form has been completed, so it does not
     /// reappear on every start.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pixy_setup_done: bool,
@@ -57,7 +57,7 @@ pub struct PixyProfile {
     /// Pixy's age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age: Option<u8>,
-    /// Pixy's gender (free-form label from the onboarding form).
+    /// Pixy's gender (free-form label from the persona form).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gender: Option<String>,
     /// Where Pixy is from.

@@ -33,11 +33,7 @@ fn meta_fields(info: &HeaderInfo) -> Vec<String> {
     vec![
         info.model.to_string(),
         format!("ctx {}%", info.context_pct),
-        format!(
-            "{} / {}k",
-            info.session_tokens,
-            info.context_window / 1000
-        ),
+        format!("{} / {}k", info.session_tokens, info.context_window / 1000),
         format!("think {}", info.thinking),
         format!("img {}", info.vision),
     ]
@@ -123,7 +119,14 @@ pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
 /// Draw the chat history as a scrollable, bordered viewport.
 /// `lines` are already styled; `scroll` is how many lines up we have moved.
 /// `total_visual` and `view_height` are used to render a scroll position indicator.
-pub fn draw_chat(frame: &mut Frame, area: Rect, lines: Vec<Line>, scroll: u16, total_visual: u16, view_height: u16) {
+pub fn draw_chat(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line>,
+    scroll: u16,
+    total_visual: u16,
+    view_height: u16,
+) {
     let title = if total_visual > view_height && view_height > 0 {
         let top = scroll.saturating_add(1);
         let bottom = (scroll + view_height).min(total_visual);
@@ -133,11 +136,7 @@ pub fn draw_chat(frame: &mut Frame, area: Rect, lines: Vec<Line>, scroll: u16, t
             glyphs::heart()
         )
     } else {
-        format!(
-            " {} conversation {} ",
-            glyphs::heart(),
-            glyphs::heart()
-        )
+        format!(" {} conversation {} ", glyphs::heart(), glyphs::heart())
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -206,7 +205,7 @@ pub fn draw_input(frame: &mut Frame, area: Rect, view: &InputView) {
         .min(max_start);
     if start > 0 && !lines.is_empty() {
         lines[start] = Line::from(Span::styled(
-            format!("  ↑ {start} more"), 
+            format!("  ↑ {start} more"),
             theme::reasoning_gutter(),
         ));
     }
@@ -220,9 +219,7 @@ pub fn draw_input(frame: &mut Frame, area: Rect, view: &InputView) {
         }
     }
 
-    let paragraph = Paragraph::new(lines)
-        .block(block)
-        .scroll((start as u16, 0));
+    let paragraph = Paragraph::new(lines).block(block).scroll((start as u16, 0));
     frame.render_widget(paragraph, area);
 }
 
@@ -293,7 +290,11 @@ fn input_lines_wrapped(view: &InputView, width: usize) -> (Vec<Line<'static>>, u
                         break;
                     }
                 }
-                if break_at == pos { end } else { break_at }
+                if break_at == pos {
+                    end
+                } else {
+                    break_at
+                }
             } else {
                 end
             };
@@ -315,14 +316,18 @@ fn input_lines_wrapped(view: &InputView, width: usize) -> (Vec<Line<'static>>, u
         let mut cursor_col_in_seg = 0usize;
         if is_cursor_line {
             for (si, (s, e)) in segments.iter().enumerate() {
-                if cursor_col >= *s && (cursor_col < *e || (si == segments.len() - 1 && cursor_col <= *e)) {
+                if cursor_col >= *s
+                    && (cursor_col < *e || (si == segments.len() - 1 && cursor_col <= *e))
+                {
                     cursor_seg = si;
                     cursor_col_in_seg = cursor_col.saturating_sub(*s);
                     break;
                 }
             }
             // clamp cursor col within segment
-            let seg_len = segments[cursor_seg].1.saturating_sub(segments[cursor_seg].0);
+            let seg_len = segments[cursor_seg]
+                .1
+                .saturating_sub(segments[cursor_seg].0);
             if cursor_col_in_seg > seg_len {
                 cursor_col_in_seg = seg_len;
             }
@@ -440,8 +445,7 @@ pub fn draw_command_palette(
                 theme::body_text()
             };
             // Row layout: " {name}  {desc}" inside the two border columns.
-            let desc_budget = inner_width
-                .saturating_sub(1 + name.chars().count() + 2);
+            let desc_budget = inner_width.saturating_sub(1 + name.chars().count() + 2);
             Line::from(vec![
                 Span::styled(format!(" {name}"), style),
                 Span::styled(
@@ -473,8 +477,7 @@ pub fn truncate_chars(text: &str, width: usize) -> String {
 
 /// Draw the bottom status bar from a pre-built line (app owns the content).
 pub fn draw_status(frame: &mut Frame, area: Rect, status: Line) {
-    let bar = ratatui::widgets::Paragraph::new(status)
-        .style(theme::status_bar());
+    let bar = ratatui::widgets::Paragraph::new(status).style(theme::status_bar());
     frame.render_widget(bar, area);
 }
 

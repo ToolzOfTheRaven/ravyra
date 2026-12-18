@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::llm::LlmClient;
 use crate::settings::Settings;
 use crate::ui::app::{App, InputAction};
-use crate::ui::onboarding::{self, FormAction, OnboardingForm};
+use crate::ui::persona::{self, PersonaForm, PersonaFormAction};
 
 /// Target frame interval: ~30 fps is plenty for streaming text.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -42,7 +42,7 @@ pub async fn run_tui(config: Config) -> Result<()> {
 /// The concrete terminal type used by the TUI (one alias keeps signatures sane).
 type Screen = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
 
-/// First-run gate: pop the two-page onboarding form whenever the user name
+/// First-run gate: pop the two-page persona form whenever the user name
 /// or Pixy's own persona profile is missing, persist the completed profile
 /// to `settings.yaml`, and adopt it into the config. Skipping (Esc) leaves
 /// settings untouched, so the form reappears next start.
@@ -52,11 +52,11 @@ fn ensure_user_profile(terminal: &mut Screen, config: &mut Config) -> Result<()>
     if stored.user_name.is_some() && stored.pixy_setup_done {
         return Ok(());
     }
-    let mut form = OnboardingForm::new(&stored);
+    let mut form = PersonaForm::new(&stored);
     loop {
         terminal
-            .draw(|frame| onboarding::draw(frame, frame.area(), &form))
-            .context("drawing the onboarding form")?;
+            .draw(|frame| persona::draw(frame, frame.area(), &form))
+            .context("drawing the persona form")?;
         if !event::poll(POLL_INTERVAL).context("polling terminal events")? {
             continue;
         }
@@ -67,9 +67,9 @@ fn ensure_user_profile(terminal: &mut Screen, config: &mut Config) -> Result<()>
             continue;
         }
         match form.handle_key(key.code) {
-            FormAction::Continue => {}
-            FormAction::Skipped => return Ok(()),
-            FormAction::Submitted(settings) => {
+            PersonaFormAction::Continue => {}
+            PersonaFormAction::Skipped => return Ok(()),
+            PersonaFormAction::Submitted(settings) => {
                 settings
                     .save(&config.home)
                     .context("saving user settings")?;

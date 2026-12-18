@@ -18,11 +18,12 @@ use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{glyphs, markdown, preview, settings_dialog, theme, widgets, wrap};
-use widgets::truncate_chars;
 use crate::compaction;
 use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
 use crate::session::{Session, SessionInfo};
+use crate::settings::Settings;
+use widgets::truncate_chars;
 
 /// Events the agent worker sends to the UI.
 pub enum UiEvent {
@@ -890,7 +891,27 @@ impl App {
                 InputAction::None
             }
             settings_dialog::DialogAction::Restore(info) => self.restore_session(&info),
+            settings_dialog::DialogAction::Persona(settings) => {
+                self.dialog = None;
+                self.save_persona(&settings)
+            }
         }
+    }
+
+    /// Persist a submitted persona form to `~/.pixy/settings.yaml`.
+    fn save_persona(&mut self, settings: &Settings) -> InputAction {
+        match settings.save(&self.home) {
+            Ok(()) => {
+                self.transcript.push(TranscriptItem::Note(
+                    "persona saved to ~/.pixy/settings.yaml (applies from the next session)"
+                        .to_string(),
+                ));
+            }
+            Err(error) => self.transcript.push(TranscriptItem::Error(format!(
+                "could not save persona: {error}"
+            ))),
+        }
+        InputAction::None
     }
 
     /// Load the chosen transcript, rebuild the visible transcript from it and
@@ -1213,6 +1234,13 @@ impl App {
                 }
                 self.dialog = Some(settings_dialog::SettingsDialog::Sessions(
                     settings_dialog::SessionPicker::new(sessions),
+                ));
+                Some(InputAction::None)
+            }
+            "/persona" => {
+                let stored = crate::settings::Settings::load(&self.home).unwrap_or_default();
+                self.dialog = Some(settings_dialog::SettingsDialog::Persona(
+                    super::persona::PersonaForm::new(&stored),
                 ));
                 Some(InputAction::None)
             }
@@ -1654,10 +1682,12 @@ impl App {
         if chunks[1].width < 20 || chunks[1].height < 3 {
             let msg = ratatui::widgets::Paragraph::new("terminal too small")
                 .style(theme::error_text())
-                .block(ratatui::widgets::Block::default()
-                    .borders(ratatui::widgets::Borders::ALL)
-                    .border_type(ratatui::widgets::BorderType::Rounded)
-                    .border_style(theme::chat_border()));
+                .block(
+                    ratatui::widgets::Block::default()
+                        .borders(ratatui::widgets::Borders::ALL)
+                        .border_type(ratatui::widgets::BorderType::Rounded)
+                        .border_style(theme::chat_border()),
+                );
             frame.render_widget(msg, chunks[1]);
         } else {
             widgets::draw_chat(frame, chunks[1], lines, scroll, total_visual, inner_height);
@@ -2222,7 +2252,6 @@ impl App {
         .min(100) as u8
     }
 
-
     /// Right-side chrome, dropping lowest-priority fields until it fits.
     /// Priority (kept longest first): cost, branch, cwd.
     fn status_chrome_fitting(&self, budget: usize) -> Vec<Span<'static>> {
@@ -2231,9 +2260,15 @@ impl App {
             Span::styled(format!(" ${cost:.3} "), theme::status_bar())
         });
         let branch = self.git_branch.as_ref().map(|branch| {
-            Span::styled(format!(" {}{branch} ", glyphs::branch()), theme::status_bar())
+            Span::styled(
+                format!(" {}{branch} ", glyphs::branch()),
+                theme::status_bar(),
+            )
         });
-        let cwd = Span::styled(format!(" {} ", cwd_label(&self.workdir)), theme::status_bar());
+        let cwd = Span::styled(
+            format!(" {} ", cwd_label(&self.workdir)),
+            theme::status_bar(),
+        );
 
         // Try richest to poorest: all, drop cwd, drop cwd+branch, drop all.
         let candidates: [Vec<Option<Span<'static>>>; 4] = [
@@ -2551,18 +2586,21 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show the key & command help"),
     ("/clear", "wipe the transcript"),
     ("/model", "open the local model settings dialog"),
+    ("/persona", "edit your profile and pixy's persona"),
     ("/plan", "PLAN.md planning mode: on | off | status"),
     ("/sessions", "restore a session for this folder"),
     ("/themes", "open the color theme picker dialog"),
     ("/quit", "leave the harness"),
 ];
 
-const HELP_TEXT: &str = "commands: /help /clear /model /plan /sessions /themes /quit\n\
+const HELP_TEXT: &str = "commands: /help /clear /model /persona /plan /sessions /themes /quit\n\
 plan:    /plan on|off toggles planning mode; while on, PLAN.md in the\n\
          workdir is re-read every turn and injected as a plan reminder.\n\
          /plan (or /plan status) shows the current progress\n\
 dialogs:  /model opens the local-model form (url, name, thinking) · /themes opens the theme picker\n\
-          /sessions lists saved conversations for this folder; Enter resumes the highlighted one\n\
+          /persona opens the two-page profile form (your profile + pixy's persona,\n\
+          saved to ~/.pixy/settings.yaml) · /sessions lists saved conversations\n\
+          for this folder; Enter resumes the highlighted one\n\
           Enter saves · Esc cancels · arrows/Tab navigate; all show the current values\n\
 shortcut: /model list · /model set <name> · /model url <local-url> · /themes <color>\n\
           /sessions list prints the sessions for this folder\n\
@@ -3187,6 +3225,72 @@ mod tests {
         assert!(app.input.is_empty(), "dialog keys must not leak into input");
     }
 
+    #[test]
+    fn persona_command_opens_dialog_and_saves_on_submit() {
+        let home = temp_home("persona-save");
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            home.clone(),
+            None,
+        );
+        type_command(&mut app, "/persona");
+        assert!(matches!(
+            app.dialog,
+            Some(settings_dialog::SettingsDialog::Persona(_))
+        ));
+
+        // Name the user, then Tab across the remaining 11 fields; Enter on
+        // the last one submits the whole form.
+        for c in "Alex".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        for _ in 0..11 {
+            app.handle_key(key(KeyCode::Tab));
+        }
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::None
+        ));
+        assert!(app.dialog.is_none());
+
+        let settings = crate::settings::Settings::load(&home).expect("saved settings");
+        assert_eq!(settings.user_name.as_deref(), Some("Alex"));
+        assert!(settings.pixy_setup_done);
+    }
+
+    #[test]
+    fn persona_dialog_esc_cancels_without_saving() {
+        let home = temp_home("persona-cancel");
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            home.clone(),
+            None,
+        );
+        type_command(&mut app, "/persona");
+        assert!(matches!(
+            app.dialog,
+            Some(settings_dialog::SettingsDialog::Persona(_))
+        ));
+        for c in "Alex".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Esc)),
+            InputAction::None
+        ));
+        assert!(app.dialog.is_none());
+        assert!(
+            !crate::settings::settings_path(&home).exists(),
+            "Esc must not write settings.yaml"
+        );
+    }
+
     // Theme is process-global; the lock shared with ui::theme's tests lives
     // there (see `theme::THEME_TEST_LOCK`).
     use crate::ui::theme::THEME_TEST_LOCK;
@@ -3340,11 +3444,11 @@ mod tests {
         let mut app = palette_app("palette-tab");
         app.input = "/".to_string();
         app.cursor = 1;
-        // Alphabetized: /clear, /help, /model, /plan, /quit, /sessions, /themes.
-        for _ in 0..6 {
+        // Alphabetized: /clear, /help, /model, /persona, /plan, /quit, /sessions, /themes.
+        for _ in 0..7 {
             app.handle_key(key(KeyCode::Down));
         }
-        assert_eq!(app.palette_sel, 6); // /themes
+        assert_eq!(app.palette_sel, 7); // /themes
 
         assert!(matches!(
             app.handle_key(key(KeyCode::Tab)),

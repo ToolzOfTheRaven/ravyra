@@ -1,6 +1,6 @@
-//! Interactive modals for `/model`, `/themes` and `/sessions`.
+//! Interactive modals for `/model`, `/persona`, `/themes` and `/sessions`.
 //!
-//! Mirrors the onboarding form's split between a pure `handle_key` state
+//! Mirrors the persona form's split between a pure `handle_key` state
 //! machine and `draw`, so the TUI event loop stays thin. Settings dialogs are
 //! prefilled with the current values, reviewable with ↑/↓, and committed with
 //! Enter; Esc cancels without saving. The session picker lists only sessions
@@ -17,6 +17,8 @@ use ratatui::{
 
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, VisionMode};
 use crate::session::SessionInfo;
+use crate::settings::Settings;
+use crate::ui::persona::{self, PersonaForm};
 use crate::ui::{glyphs, theme};
 
 /// Thinking modes in the order offered by the dialog.
@@ -40,6 +42,8 @@ pub enum DialogAction {
     Theme(theme::ThemeName),
     /// Resume the chosen session (already loaded by the picker's owner).
     Restore(SessionInfo),
+    /// The persona form was submitted: persist these settings.
+    Persona(Box<Settings>),
 }
 
 /// Editable value of one dialog field.
@@ -409,11 +413,7 @@ impl SessionPicker {
         if self.sessions.is_empty() {
             " sessions ".to_string()
         } else {
-            format!(
-                " sessions {}/{} ",
-                self.selected + 1,
-                self.sessions.len()
-            )
+            format!(" sessions {}/{} ", self.selected + 1, self.sessions.len())
         }
     }
 
@@ -452,6 +452,7 @@ impl SessionPicker {
 #[derive(Debug)]
 pub enum SettingsDialog {
     Model(ModelDialog),
+    Persona(PersonaForm),
     Themes(ThemesDialog),
     Sessions(SessionPicker),
 }
@@ -462,6 +463,11 @@ impl SettingsDialog {
             Self::Model(form) => form.handle_key(code),
             Self::Themes(form) => form.handle_key(code),
             Self::Sessions(form) => form.handle_key(code),
+            Self::Persona(form) => match form.handle_key(code) {
+                persona::PersonaFormAction::Continue => DialogAction::Continue,
+                persona::PersonaFormAction::Skipped => DialogAction::Cancelled,
+                persona::PersonaFormAction::Submitted(settings) => DialogAction::Persona(settings),
+            },
         }
     }
 
@@ -485,6 +491,7 @@ impl SettingsDialog {
                 form.rows(),
                 " ←/→ preview · Enter save · Esc cancel ",
             ),
+            Self::Persona(form) => persona::draw(frame, area, form),
             Self::Sessions(form) => {
                 // Reserve two border rows plus the help line; whatever is
                 // left is the list budget the picker scrolls within.
@@ -798,9 +805,15 @@ mod tests {
         dialog.handle_key(KeyCode::Up);
         dialog.handle_key(KeyCode::Right);
         dialog.handle_key(KeyCode::Home);
-        assert!(dialog.error.is_some(), "navigation must not clear the error");
+        assert!(
+            dialog.error.is_some(),
+            "navigation must not clear the error"
+        );
         dialog.handle_key(KeyCode::Char('X')); // a real edit
-        assert!(dialog.error.is_none(), "editing a value must clear the error");
+        assert!(
+            dialog.error.is_none(),
+            "editing a value must clear the error"
+        );
     }
 
     /// H2: a long session list is reachable — PageDown/End scroll the window

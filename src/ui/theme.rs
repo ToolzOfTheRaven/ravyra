@@ -763,7 +763,11 @@ mod tests {
                 }
             }
         }
-        assert!(failures.is_empty(), "dark themes below AA:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "dark themes below AA:\n{}",
+            failures.join("\n")
+        );
     }
 
     /// C1: the ANSI-16 fallback must not collapse meaning onto one color.
