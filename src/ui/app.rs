@@ -1880,9 +1880,12 @@ impl App {
         anchors
     }
 
-    /// Anchor for one image block when fully visible. Screen row is derived
-    /// from the transcript index minus the viewport scroll (lines are
-    /// pre-wrapped, so one logical row == one visual row == one screen row).
+    /// Anchor for one image block when fully visible. Visibility is decided in
+    /// transcript indices *before* any screen row exists: a block above the
+    /// viewport or cut by the bottom edge yields `None`, so the layer is
+    /// deleted. Deriving the row first with clamped math would map "above the
+    /// viewport" onto the pane's first content row and pin the image there
+    /// while the transcript scrolls past (the frozen-image bug).
     fn anchor_for_block(
         &self,
         card_id: u64,
@@ -1899,13 +1902,20 @@ impl App {
         let (cols, _) = self.image_cell_rect(image, inner_width);
         let top = main_area.y + 1;
         let inner_height = main_area.height.saturating_sub(2);
-        let screen_row = top + (line_idx as u16).saturating_sub(scroll);
-        if screen_row < top || screen_row.saturating_add(rows) > top + inner_height {
+        // The viewport shows transcript rows [scroll, scroll + inner_height);
+        // the block owns [line_idx, line_idx + rows). Both comparisons run in
+        // usize index space — no clamping, so "scrolled past the top edge"
+        // stays distinguishable from "exactly at the top edge".
+        let viewport_end = scroll as usize + inner_height as usize;
+        if line_idx < scroll as usize || line_idx + rows as usize > viewport_end {
             return None;
         }
+        // Reachable only when fully visible, so the offset never underflows
+        // and stays within one pane height (fits u16).
+        let offset = (line_idx - scroll as usize) as u16;
         Some(kitty::ImageAnchor {
             card_id,
-            row: screen_row,
+            row: top + offset,
             col: main_area.x + 1,
             cols,
             rows,
@@ -3115,6 +3125,105 @@ mod tests {
         // Chat pane starts below the header; the block sits below the card's
         // own rows, so it can't be on the very first content row.
         assert!(anchors[0].row >= 4);
+    }
+
+    /// Regression guard for the frozen-image bug: a block above the viewport
+    /// must lose its anchor instead of pinning to the pane's first row, and a
+    /// fully visible block must track the scroll one row per transcript line.
+    #[test]
+    fn image_anchor_tracks_scroll_and_drops_above_the_viewport() {
+        let mut app = image_app(160, 160);
+        app.inline_images = true;
+        // Filler above and below the card: enough rows to scroll the block into
+        // view, track it, and finally past the top edge. Without filler below,
+        // `chat_scroll` would clamp the off-screen positions back into view and
+        // the regression would hide.
+        let filler = (0..30)
+            .map(|i| format!("filler paragraph {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        app.transcript.insert(
+            0,
+            TranscriptItem::Assistant {
+                content: filler.clone(),
+                cancelled: false,
+            },
+        );
+        app.transcript.push(TranscriptItem::Assistant {
+            content: filler,
+            cancelled: false,
+        });
+        app.auto_scroll = false;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+        }
+        // First render fixes the geometry; locate the block from the same owner
+        // map the anchor scan walks.
+        let chat_width = app.chat_area.width.saturating_sub(2);
+        let (lines, _owners) = app.chat_lines(chat_width);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        let label_idx = texts
+            .iter()
+            .position(|t| t.contains("view_image: /tmp/x.png"))
+            .expect("label row");
+        let block_idx = (label_idx + 1) as u16;
+        let (cell_w, cell_h) = kitty::cell_size();
+        let (_, block_rows) = kitty::cell_rect(160, 160, cell_w, cell_h, chat_width);
+        let inner_height = app.chat_area.height.saturating_sub(2);
+        let top = app.chat_area.y + 1;
+        assert!(
+            block_rows <= inner_height,
+            "test needs the block to fit one viewport: {block_rows} > {inner_height}"
+        );
+        // Below the viewport at scroll 0: no anchor.
+        app.scroll = 0;
+        {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+        }
+        assert!(app.image_anchors().is_empty());
+        // Fully visible: the anchor tracks the scroll one row per line.
+        for delta in [0u16, 1, 2] {
+            app.scroll = block_idx - delta;
+            {
+                let mut frame = terminal.get_frame();
+                app.render(&mut frame);
+            }
+            let rows: Vec<u16> = app.image_anchors().iter().map(|a| a.row).collect();
+            assert_eq!(rows, vec![top + delta], "scroll = block - {delta}");
+        }
+        // Cut by the top edge, then fully above it: the layer is deleted, never
+        // pinned to the pane's first row (the frozen-image bug).
+        for delta in [1u16, 10] {
+            app.scroll = block_idx + delta;
+            {
+                let mut frame = terminal.get_frame();
+                app.render(&mut frame);
+            }
+            assert!(
+                app.image_anchors().is_empty(),
+                "block {delta} lines past its first row must lose its anchor"
+            );
+        }
+        assert!(
+            app.max_scroll > block_idx + 10,
+            "filler must keep the off-screen positions reachable"
+        );
+        // Re-entering the viewport re-anchors.
+        app.scroll = block_idx;
+        {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+        }
+        assert_eq!(
+            app.image_anchors()
+                .iter()
+                .map(|a| a.row)
+                .collect::<Vec<u16>>(),
+            vec![top]
+        );
     }
 
     /// With the command palette open over the chat, image anchors are cleared

@@ -5,6 +5,12 @@
 //! (chunked APC), place at cell coordinates, delete off-screen placements,
 //! and clean everything up on exit. Terminals without support get nothing:
 //! the app renders a labeled text placeholder instead.
+//!
+//! Protocol facts verified against kitty's docs and graphics.c source:
+//! - Transmit uses `a=t` (data only). `a=T` also displays the image at the
+//!   current cursor — a stray full-size copy that destroyed the transcript.
+//! - Every APC carries `q=2` (silent), so terminal acks never arrive on
+//!   stdin and get parsed as key events (`;OK\i=…` garbage in the input).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -125,12 +131,15 @@ pub fn cell_rect(img_w: u32, img_h: u32, cell_w: u16, cell_h: u16, max_cols: u16
 
 /// Escape sequences (pure, unit-tested): each returns the exact bytes to
 /// write; row/col are 0-based screen coordinates, converted to the protocol's
-/// 1-based CUP here.
+/// 1-based CUP here. Transmit uses `a=t` (data only — `a=T` would additionally
+/// display the image at the cursor, a stray full-size copy over the chat);
+/// every command carries `q=2` so the terminal stays silent instead of acking
+/// onto stdin.
 pub fn transmit_chunk(image_id: u64, payload: &[u8], first: bool, last: bool) -> String {
-    let mut keys = format!("a=T,i={image_id},q=2,m={}", if last { 0 } else { 1 });
+    let mut keys = format!("a=t,i={image_id},q=2,m={}", if last { 0 } else { 1 });
     if first {
         // f=100 = PNG; only the first chunk declares the format.
-        keys = format!("a=T,f=100,i={image_id},q=2,m={}", if last { 0 } else { 1 });
+        keys = format!("a=t,f=100,i={image_id},q=2,m={}", if last { 0 } else { 1 });
     }
     let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
     format!("{APC_START}{keys};{b64}{APC_END}")
@@ -139,20 +148,22 @@ pub fn transmit_chunk(image_id: u64, payload: &[u8], first: bool, last: bool) ->
 /// Place (or re-place, which replaces without flicker) image `image_id` at
 /// the cell rect. CUP first because the protocol places at the current
 /// cursor; `C=1` keeps the cursor untouched so ratatui's diffing stays valid.
+/// `q=2` silences the placement ack — without it Ghostty writes
+/// `ESC_Gi=…,p=…;OK ESC\` onto stdin, which crossterm reads as key events.
 pub fn place(image_id: u64, row: u16, col: u16, cols: u16, rows: u16) -> String {
     let cup = format!("\x1b[{};{}H", row as u32 + 1, col as u32 + 1);
-    format!("{cup}{APC_START}a=p,i={image_id},p=1,c={cols},r={rows},C=1{APC_END}")
+    format!("{cup}{APC_START}a=p,i={image_id},q=2,p=1,c={cols},r={rows},C=1{APC_END}")
 }
 
 /// Delete one placement, keeping the image data in the terminal for a later
 /// re-place (scrolling back into view).
 pub fn delete_placement(image_id: u64) -> String {
-    format!("{APC_START}a=d,d=i,i={image_id},p=1{APC_END}")
+    format!("{APC_START}a=d,d=i,i={image_id},q=2,p=1{APC_END}")
 }
 
 /// Delete every visible placement (exit path; the terminal tears down anyway).
 pub fn delete_all() -> String {
-    format!("{APC_START}a=d{APC_END}")
+    format!("{APC_START}a=d,q=2{APC_END}")
 }
 
 /// Per-session image layer state: which images were registered/transmitted
@@ -377,10 +388,11 @@ mod tests {
     #[test]
     fn transmit_chunk_declares_format_only_on_first_and_marks_last() {
         let first = transmit_chunk(7, &[1, 2, 3], true, false);
-        assert!(first.starts_with("\x1b_Ga=T,f=100,i=7,q=2,m=1;"));
+        // a=t, never a=T — transmit must not display at the cursor.
+        assert!(first.starts_with("\x1b_Ga=t,f=100,i=7,q=2,m=1;"));
         assert!(first.ends_with("\x1b\\"));
         let last = transmit_chunk(7, &[1, 2, 3], false, true);
-        assert!(last.starts_with("\x1b_Ga=T,i=7,q=2,m=0;"));
+        assert!(last.starts_with("\x1b_Ga=t,i=7,q=2,m=0;"));
         let single = transmit_chunk(7, &[1], true, true);
         assert!(single.contains("m=0"));
         assert!(single.contains("f=100"));
@@ -409,13 +421,13 @@ mod tests {
     fn place_uses_one_based_cup_and_cursor_policy() {
         let seq = place(9, 12, 3, 40, 10);
         assert!(seq.starts_with("\x1b[13;4H")); // row/col + 1
-        assert!(seq.contains("a=p,i=9,p=1,c=40,r=10,C=1"));
+        assert!(seq.contains("a=p,i=9,q=2,p=1,c=40,r=10,C=1"));
     }
 
     #[test]
     fn delete_sequences_match_protocol_syntax() {
-        assert_eq!(delete_placement(4), "\x1b_Ga=d,d=i,i=4,p=1\x1b\\");
-        assert_eq!(delete_all(), "\x1b_Ga=d\x1b\\");
+        assert_eq!(delete_placement(4), "\x1b_Ga=d,d=i,i=4,q=2,p=1\x1b\\");
+        assert_eq!(delete_all(), "\x1b_Ga=d,q=2\x1b\\");
     }
 
     #[test]
@@ -439,7 +451,9 @@ mod tests {
             pending: HashMap::new(),
             transmitted: HashSet::new(),
             placed: HashMap::new(),
-            cleaned: false,
+            // Mock-writer tests must not let Drop's teardown emit delete-all
+            // to the real stdout (protocol garbage in the test log).
+            cleaned: true,
         };
         g.register(5, vec![9, 8, 7]);
         let anchors = [ImageAnchor {
@@ -453,9 +467,12 @@ mod tests {
         g.sync_to(&anchors, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         // Transmitted once (f=100, single chunk m=0), then placed.
-        assert!(text.contains("a=T,f=100,i=5,q=2,m=0;"));
+        assert!(text.contains("a=t,f=100,i=5,q=2,m=0;"));
         assert!(text.contains("\x1b[11;3H"));
-        assert!(text.contains("a=p,i=5,p=1,c=30,r=8,C=1"));
+        assert!(text.contains("a=p,i=5,q=2,p=1,c=30,r=8,C=1"));
+        // Regression guard for the double-image/destroyed-TUI bug: transmit
+        // must never use the display action a=T (stray cursor copy).
+        assert!(!text.contains("a=T"));
         // Second sync at the same position writes nothing new.
         let mut out2 = Vec::new();
         g.sync_to(&anchors, &mut out2).unwrap();
@@ -473,7 +490,9 @@ mod tests {
         assert!(String::from_utf8(out3).unwrap().contains("\x1b[21;3H"));
         let mut out4 = Vec::new();
         g.sync_to(&[], &mut out4).unwrap();
-        assert!(String::from_utf8(out4).unwrap().contains("a=d,d=i,i=5,p=1"));
+        assert!(String::from_utf8(out4)
+            .unwrap()
+            .contains("a=d,d=i,i=5,q=2,p=1"));
     }
 
     #[test]
@@ -483,7 +502,7 @@ mod tests {
             pending: HashMap::new(),
             transmitted: HashSet::new(),
             placed: HashMap::new(),
-            cleaned: false,
+            cleaned: true, // mock writer: no Drop teardown to the real stdout
         };
         let anchors = [ImageAnchor {
             card_id: 99,
