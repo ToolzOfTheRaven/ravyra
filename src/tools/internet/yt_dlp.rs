@@ -419,7 +419,8 @@ fn remedy_for(output: &str, max_bytes: u64) -> String {
                 Either place a Netscape-format cookie jar at \
                 `~/.pixy/yt-dlp-cookies.txt` (export it from a logged-in browser) and retry, or \
                 use a source that does not gate anonymous traffic — archive.org, a peerTube \
-                instance, or a direct media URL via action=download.".to_string();
+                instance, or a direct media URL via action=download."
+            .to_string();
     }
     if text.contains("is not supported") || text.contains("no extractor could extract") {
         return "This host has no yt-dlp extractor. Check the URL is a page the site serves rather \
@@ -499,7 +500,8 @@ mod tests {
     #[test]
     fn the_bot_check_remedy_names_the_cause_and_the_way_out() {
         let remedy = remedy_for(
-            "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser", 0,
+            "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser",
+            0,
         );
         assert!(remedy.contains("Tor exit"));
         assert!(remedy.contains("yt-dlp-cookies.txt"));
@@ -508,7 +510,9 @@ mod tests {
     #[test]
     fn the_cookie_jar_is_only_used_when_the_user_installed_one() {
         // No HOME, or a HOME without the jar: no flag, and no invented path.
-        let absent = Path::new("/nonexistent-pixy-home").join(".pixy").join(COOKIES_FILENAME);
+        let absent = Path::new("/nonexistent-pixy-home")
+            .join(".pixy")
+            .join(COOKIES_FILENAME);
         assert!(!absent.is_file());
     }
 
@@ -579,8 +583,12 @@ mod circuit_retry_tests {
         assert!(!is_network_failure(
             "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser"
         ));
-        assert!(!is_network_failure("ERROR: Unsupported URL: https://example.com/x"));
-        assert!(!is_network_failure("ERROR: Requested format is not available"));
+        assert!(!is_network_failure(
+            "ERROR: Unsupported URL: https://example.com/x"
+        ));
+        assert!(!is_network_failure(
+            "ERROR: Requested format is not available"
+        ));
         assert!(!is_network_failure("ERROR: File size exceeded"));
     }
 }

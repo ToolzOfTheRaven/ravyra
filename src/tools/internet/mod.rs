@@ -239,7 +239,7 @@ fn note_rotation(kind: http::FailureKind, attempt: u64) {
     update_status(|s| {
         s.circuit_rotations = tor::rotations();
         s.last_result = format!(
-            "retry {attempt}/{} on a fresh circuit ({})", 
+            "retry {attempt}/{} on a fresh circuit ({})",
             MAX_CIRCUIT_RETRIES,
             kind.label()
         );
