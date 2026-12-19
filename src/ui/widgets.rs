@@ -7,6 +7,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{glyphs, theme};
 
@@ -246,7 +247,7 @@ pub fn draw_chat(
 ) {
     let title = if total_visual > view_height && view_height > 0 {
         let top = scroll.saturating_add(1);
-        let bottom = (scroll + view_height).min(total_visual);
+        let bottom = scroll.saturating_add(view_height).min(total_visual);
         format!(
             " {} conversation  {top}-{bottom}/{total_visual} {} ",
             glyphs::heart(),
@@ -391,42 +392,7 @@ fn input_lines_wrapped(view: &InputView, width: usize) -> (Vec<Line<'static>>, u
             Style::default()
         };
 
-        // Break the line into wrapped segments of `content_width` chars.
-        let mut segments: Vec<(usize, usize)> = Vec::new(); // (start_char, end_char_excl)
-        let mut pos = 0usize;
-        let total_chars = line_chars.len();
-        loop {
-            let end = (pos + content_width).min(total_chars);
-            // If this is not the last possible segment, try to break at whitespace.
-            let actual_end = if end < total_chars {
-                // find last space in [pos, end)
-                let mut break_at = end;
-                for j in (pos..end).rev() {
-                    if line_chars[j] == ' ' {
-                        break_at = j + 1; // include the space
-                        break;
-                    }
-                }
-                if break_at == pos {
-                    end
-                } else {
-                    break_at
-                }
-            } else {
-                end
-            };
-            segments.push((pos, actual_end));
-            if actual_end >= total_chars {
-                break;
-            }
-            pos = actual_end;
-            if pos >= total_chars {
-                break;
-            }
-        }
-        if segments.is_empty() {
-            segments.push((0, 0));
-        }
+        let segments = wrap_segments(&line_chars, content_width);
 
         // Determine which segment holds the cursor.
         let mut cursor_seg = segments.len().saturating_sub(1);
@@ -472,11 +438,84 @@ fn input_lines_wrapped(view: &InputView, width: usize) -> (Vec<Line<'static>>, u
             cursor_visual_row = base_row + cursor_seg;
         }
     }
-    if view.text.is_empty() {
-        // cursor was placed in the single empty-line segment above; cursor_visual_row already set
-    }
-
     (lines, cursor_visual_row)
+}
+
+/// Break one line into `(start_char, end_char_excl)` segments that each fit
+/// `content_width` *display cells* (CJK and emoji take two, so counting chars
+/// would run past the border). Prefers breaking at whitespace, and hard-breaks
+/// a word wider than the segment so no text is dropped.
+///
+/// Single source of truth for input wrapping: `draw_input` builds its rows with
+/// this and the app measures the pane height with it, so the two can never
+/// disagree about how many rows the input needs.
+fn wrap_segments(line_chars: &[char], content_width: usize) -> Vec<(usize, usize)> {
+    let content_width = content_width.max(1);
+    let total_chars = line_chars.len();
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        // Largest char index whose cumulative width still fits the segment.
+        let mut end = pos;
+        let mut used = 0usize;
+        while end < total_chars {
+            let ch_width = UnicodeWidthChar::width(line_chars[end]).unwrap_or(0);
+            if used + ch_width > content_width {
+                break;
+            }
+            used += ch_width;
+            end += 1;
+        }
+        // A single char wider than the segment: take it anyway so no text is
+        // lost, just clipped by the pane.
+        if end == pos {
+            end = (pos + 1).min(total_chars);
+        }
+        // Prefer the last space in [pos, end) unless this is the final segment.
+        let actual_end = if end < total_chars {
+            let mut break_at = end;
+            for j in (pos..end).rev() {
+                if line_chars[j] == ' ' {
+                    break_at = j + 1; // include the space
+                    break;
+                }
+            }
+            if break_at == pos {
+                end
+            } else {
+                break_at
+            }
+        } else {
+            end
+        };
+        segments.push((pos, actual_end));
+        if actual_end >= total_chars {
+            break;
+        }
+        pos = actual_end;
+    }
+    if segments.is_empty() {
+        segments.push((0, 0));
+    }
+    segments
+}
+
+/// Rows the input pane needs for `text` plus `chips` attachment lines at
+/// `area_width`. Mirrors `draw_input`'s width derivation exactly — same border
+/// subtraction, same prompt, same `split('\n')` (a trailing newline is a real
+/// empty row) — so the layout never under-provisions and clips the cursor.
+pub fn input_content_rows(text: &str, chips: usize, area_width: u16) -> usize {
+    let inner_width = usize::from(area_width.saturating_sub(2));
+    let width = inner_width.max(4);
+    let content_width = width.saturating_sub(PROMPT_WIDTH).max(1);
+    let text_rows: usize = text
+        .split('\n')
+        .map(|line| {
+            let chars: Vec<char> = line.chars().collect();
+            wrap_segments(&chars, content_width).len()
+        })
+        .sum();
+    text_rows + chips
 }
 
 /// (line index, char column) of the byte cursor within `text`.
@@ -583,13 +622,25 @@ fn window_start(selected: usize, len: usize, visible: usize) -> usize {
         .min(len.saturating_sub(visible))
 }
 
-/// Truncate `text` to at most `width` chars, marking the cut with `…`.
+/// Truncate `text` to at most `width` *display cells*, marking the cut with
+/// `…`. Measured in cells rather than chars: CJK and emoji occupy two cells,
+/// so a char-counted cut would overflow the box it is padded into.
 pub fn truncate_chars(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    if UnicodeWidthStr::width(text) <= width {
         return text.to_string();
     }
-    let cut: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{cut}…")
+    let marker = "…";
+    let mut cut = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + ch_width > width.saturating_sub(1) {
+            break;
+        }
+        cut.push(ch);
+        used += ch_width;
+    }
+    format!("{cut}{marker}")
 }
 
 /// Draw the bottom status bar from a pre-built line (app owns the content).
@@ -628,6 +679,45 @@ pub fn draw_follow_pill(frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pane height the app measures must cover every row `draw_input`
+    /// produces, or the cursor scrolls out of a too-short box.
+    #[test]
+    fn measured_input_height_covers_every_rendered_row() {
+        let cases: Vec<(String, usize)> = vec![
+            (String::new(), 0),
+            ("hello".into(), 0),
+            ("line one\nline two".into(), 0),
+            // A trailing newline is a real empty row in `split('\n')`.
+            ("ends with newline\n".into(), 0),
+            // Wide glyphs take two cells each, so they wrap earlier.
+            ("😏".repeat(10), 0),
+            ("漢字を二倍の幅で扱う行のテキストです".into(), 0),
+            ("a very long unbroken word ".repeat(4), 0),
+            ("text".into(), 3),
+        ];
+        for (text, chips) in cases {
+            for area_width in [20u16, 40, 80, 120] {
+                let inner_width = usize::from(area_width.saturating_sub(2)).max(4);
+                let (_, cursor_row) = input_lines_wrapped(
+                    &InputView {
+                        text: text.as_str(),
+                        cursor: text.len(),
+                        chips: &vec!["chip".to_string(); chips],
+                        queued: 0,
+                        active: true,
+                    },
+                    inner_width,
+                );
+                let rows = input_content_rows(text.as_str(), chips, area_width);
+                assert!(
+                    rows > cursor_row,
+                    "width {area_width} text {text:?}: measured {rows} rows but cursor sits on {}",
+                    cursor_row + 1
+                );
+            }
+        }
+    }
 
     #[test]
     fn header_info_holds_workdir() {

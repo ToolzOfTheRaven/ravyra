@@ -2,7 +2,6 @@
 //! transcript, input editing, and key handling. The view is a pure function
 //! of this state (Elm-style): events update state, rendering never mutates.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -15,7 +14,7 @@ use ratatui::{
     Frame,
 };
 use serde_json::Value;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use super::{glyphs, kitty, markdown, preview, settings_dialog, theme, widgets, wrap};
 use crate::compaction;
@@ -308,7 +307,6 @@ pub struct App {
     /// both read as motion rather than a jump.
     scroll_target: u16,
     streaming: Option<StreamingBuf>,
-    tool_timers: HashMap<u64, Instant>,
     tokens: usize,
     /// Cumulative token estimate for the whole session (context meter).
     session_tokens: usize,
@@ -389,7 +387,6 @@ impl App {
             max_scroll: 0,
             scroll_target: 0,
             streaming: None,
-            tool_timers: HashMap::new(),
             tokens: 0,
             session_tokens: 0,
             git_branch: detect_git_branch(&workdir),
@@ -478,7 +475,6 @@ impl App {
                         });
                     }
                 }
-                self.tool_timers.insert(id, Instant::now());
                 self.transcript.push(TranscriptItem::Tool(ToolCard {
                     id,
                     tool,
@@ -696,7 +692,7 @@ impl App {
             return None;
         }
         Some(CellPos {
-            row: (y.clamp(top, bottom - 1) - top) + self.view_scroll,
+            row: (y.clamp(top, bottom - 1) - top).saturating_add(self.view_scroll),
             col: x.clamp(left, right - 1) - left,
         })
     }
@@ -1210,7 +1206,17 @@ impl App {
             },
             "/quit" => Some(InputAction::Quit),
             "/clear" => {
+                // Wipe the view *and* the state anchored to it: a leftover
+                // selection or drag would keep highlighting rows (and routing
+                // clicks) against a transcript that is no longer there.
                 self.transcript.clear();
+                self.selection = None;
+                self.pending_drag = None;
+                self.scroll = 0;
+                self.scroll_target = 0;
+                self.view_scroll = 0;
+                self.auto_scroll = true;
+                self.new_output = false;
                 Some(InputAction::None)
             }
             "/help" => {
@@ -1687,11 +1693,10 @@ impl App {
             area,
         );
 
-        let input_rows = self.input.split('\n').count().max(1) + self.attachments.len();
         let chunks = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(3),
-            Constraint::Length((input_rows as u16 + 2).min(10)),
+            Constraint::Length(self.input_pane_height(area.width)),
             Constraint::Length(1),
         ])
         .split(area);
@@ -1797,6 +1802,17 @@ impl App {
         if let Some(overlay) = &self.preview {
             overlay.draw(frame, main_area);
         }
+    }
+
+    /// Height of the input pane: attachment chips, the input's *wrapped* rows
+    /// (not its newline count — a long single line wraps to several screen
+    /// rows), plus the border. Capped so a runaway paste cannot squeeze the
+    /// chat out; `draw_input` scrolls the overflow and marks it.
+    fn input_pane_height(&self, area_width: u16) -> u16 {
+        const MAX_ROWS: u16 = 8;
+        let rows = widgets::input_content_rows(&self.input, self.attachments.len(), area_width);
+        let rows = rows.max(1).min(MAX_ROWS as usize);
+        (rows as u16) + 2
     }
 
     /// The tool currently running (or queued), for the status bar (§5).
@@ -2630,22 +2646,55 @@ impl App {
     }
 }
 
-/// Approximate the visual rows a single line occupies after word wrapping.
-/// Counts display cells (emoji/CJK glyphs take two), matching ratatui's
-/// wrapping so scroll math stays aligned with wide characters.
-fn visual_rows(line: &Line<'static>, width: u16) -> u16 {
-    let width = width.max(1) as usize;
-    let cells: usize = line
-        .spans
-        .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
-        .sum();
-    (cells.div_ceil(width).max(1)) as u16
+/// Walk one line's spans, calling `emit` once per wrapped row with its
+/// `(start, end)` cell offsets on the logical line.
+///
+/// This is the single source of truth for transcript wrapping: the
+/// scroll-height math and the click/selection row map both go through it, so
+/// they cannot disagree about where a row ends. Taking a callback instead of
+/// returning a Vec lets the per-frame row count avoid allocating.
+fn walk_wrapped_rows(line: &Line<'static>, width: usize, mut emit: impl FnMut(usize, usize)) {
+    let width = width.max(1);
+    let mut row_start = 0usize;
+    let mut cell = 0usize;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if ch_width > 0 && (cell - row_start) + ch_width > width {
+                emit(row_start, cell);
+                row_start = cell;
+            }
+            cell += ch_width;
+        }
+    }
+    // Every line occupies at least one row, including an empty one.
+    emit(row_start, cell.max(row_start));
 }
 
-/// Total visual rows of a block of lines after word wrapping.
+/// Row boundaries of one logical line after wrapping.
+fn wrap_line(line: &Line<'static>, width: u16) -> Vec<(usize, usize)> {
+    let mut rows = Vec::new();
+    walk_wrapped_rows(line, width.max(1) as usize, |start, end| {
+        rows.push((start, end))
+    });
+    rows
+}
+
+/// Visual rows a single line occupies after wrapping.
+fn visual_rows(line: &Line<'static>, width: u16) -> u16 {
+    let mut rows = 0usize;
+    walk_wrapped_rows(line, width.max(1) as usize, |_, _| rows += 1);
+    u16::try_from(rows).unwrap_or(u16::MAX)
+}
+
+/// Total visual rows of a block of lines after word wrapping. Saturating:
+/// a long session can pass 65535 rows, and wrapping there would either panic
+/// in debug or silently rewind the scrollback in release.
 fn visual_line_count(lines: &[Line<'static>], width: u16) -> u16 {
-    lines.iter().map(|line| visual_rows(line, width)).sum()
+    lines
+        .iter()
+        .map(|line| visual_rows(line, width))
+        .fold(0u16, u16::saturating_add)
 }
 
 /// Bounds of the per-frame scroll step while easing: small enough that a
@@ -2707,32 +2756,19 @@ mod ease_scroll_tests {
 /// Cell offsets are relative to the logical line, which is what selection
 /// ranges and span splitting need.
 fn visual_rows_map(lines: &[Line<'static>], width: u16) -> Vec<VisualRow> {
-    let width = width.max(1) as usize;
-    let mut rows = Vec::new();
-    for (line_idx, line) in lines.iter().enumerate() {
-        let mut row_start = 0usize;
-        let mut cell = 0usize;
-        for span in &line.spans {
-            for ch in span.content.chars() {
-                let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if ch_width > 0 && (cell - row_start) + ch_width > width {
-                    rows.push(VisualRow {
-                        line: line_idx,
-                        start: row_start,
-                        end: cell,
-                    });
-                    row_start = cell;
-                }
-                cell += ch_width;
-            }
-        }
-        rows.push(VisualRow {
-            line: line_idx,
-            start: row_start,
-            end: cell.max(row_start),
-        });
-    }
-    rows
+    lines
+        .iter()
+        .enumerate()
+        .flat_map(|(line_idx, line)| {
+            wrap_line(line, width)
+                .into_iter()
+                .map(move |(start, end)| VisualRow {
+                    line: line_idx,
+                    start,
+                    end,
+                })
+        })
+        .collect()
 }
 
 /// Convert a visual-cell selection into merged cell ranges on logical lines.
@@ -3098,6 +3134,7 @@ fn char_offset(s: &str, idx: usize) -> usize {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+    use unicode_width::UnicodeWidthStr;
 
     /// Convenience constructor for tests: vision defaults, no server report.
     impl App {
@@ -3699,6 +3736,31 @@ mod tests {
 
         let empty = Line::from("");
         assert_eq!(visual_rows(&empty, 10), 1, "even an empty line is one row");
+    }
+
+    /// The scroll height and the click/selection row map must count the same
+    /// number of rows for the same lines, or clicks land on the wrong row
+    /// once the transcript wraps.
+    #[test]
+    fn scroll_height_and_row_map_agree_on_wrapped_lines() {
+        let lines = vec![
+            Line::from("a short line"),
+            Line::from(vec![
+                Span::raw("bold "),
+                Span::styled("😏😏", Style::default()),
+                Span::raw(" trailing emoji"),
+            ]),
+            Line::from(""),
+            Line::from("漢字を二倍の幅で扱う行"),
+        ];
+        for width in [1u16, 3, 7, 12, 40] {
+            let counted: u16 = lines.iter().map(|line| visual_rows(line, width)).sum();
+            let mapped = visual_rows_map(&lines, width).len() as u16;
+            assert_eq!(
+                counted, mapped,
+                "width {width}: scroll math and row map disagree"
+            );
+        }
     }
 
     fn key(code: KeyCode) -> KeyEvent {
