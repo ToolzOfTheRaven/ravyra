@@ -8,6 +8,7 @@
 //! graceful fallback, and the compaction journal.
 
 use anyhow::Context;
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,31 @@ const CHARS_PER_TOKEN: usize = 4;
 /// was massively under-counted and the request overflowed the real window.
 /// Deliberately an over-estimate: overflowing is the expensive failure.
 const IMAGE_TOKENS: usize = 1_536;
+
+/// Pixels per token used to derive an image's cost from its dimensions.
+///
+/// Calibrated against a real overflow, not guessed: a session the harness
+/// estimated at ~60k tokens was rejected by the server at 131_111 against a
+/// 131_072 window. That request carried 26 attachments and ~20.7k text
+/// tokens; back-solving gives ~160 pixels per token. Deliberately *not* the
+/// more generous ~750 some encoders use, because under-counting is the
+/// expensive failure — the server rejects the request and never truncates.
+const PIXELS_PER_IMAGE_TOKEN: usize = 160;
+
+/// Floor for one image: even a 1x1 carries encoder overhead.
+const IMAGE_TOKENS_MIN: usize = 64;
+
+/// Ceiling for one image, so a single huge attachment cannot make one message
+/// appear larger than the whole window and stall compaction forever.
+const IMAGE_TOKENS_MAX: usize = 16_384;
+
+/// Bytes read from a PNG to reach IHDR (signature + chunk length + IHDR +
+/// width + height).
+const PNG_HEADER_BYTES: usize = 24;
+
+/// Bytes scanned in a JPEG to find its start-of-frame marker. Segment headers
+/// are short, but a large EXIF block can push SOF past the first kilobyte.
+const JPEG_HEADER_SCAN_BYTES: usize = 64 * 1024;
 
 /// Data-URL payloads at or below this many characters are charged as text
 /// instead (a tiny placeholder image really is cheap).
@@ -98,7 +124,7 @@ fn message_content_tokens(content: Option<&Value>) -> usize {
         return estimate_tokens(&content.to_string());
     };
     let mut text_tokens = 0;
-    let mut images: usize = 0;
+    let mut image_tokens = 0;
     for part in parts {
         match part.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -121,13 +147,131 @@ fn message_content_tokens(content: Option<&Value>) -> usize {
                 if tiny_inline {
                     text_tokens += estimate_tokens("[image]");
                 } else {
-                    images += 1;
+                    image_tokens += image_tokens_from_url(tmp.unwrap_or_default());
                 }
             }
             _ => {}
         }
     }
-    text_tokens.saturating_add(images.saturating_mul(IMAGE_TOKENS))
+    text_tokens.saturating_add(image_tokens)
+}
+
+/// The readable text of a message content value.
+///
+/// Tool results and vision turns carry an *array* of parts, and
+/// `as_str().unwrap_or("")` turned every one of them into an empty string:
+/// the summarizer was shown `--- user ---` with nothing under it, so the text
+/// of every image turn was silently dropped from the summary.
+fn content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Estimated tokens for one `image_url`, derived from its pixel dimensions.
+///
+/// Reads only the image *header* (PNG IHDR / JPEG SOF) instead of decoding the
+/// payload: a session holds megabytes of base64 and this runs on every count.
+/// Anything unparseable falls back to the flat `IMAGE_TOKENS` charge.
+pub fn image_tokens_from_url(url: &str) -> usize {
+    let Some((mime, payload)) = url.split_once("base64,") else {
+        // A remote URL: no pixels to measure, so charge the safe constant.
+        return IMAGE_TOKENS;
+    };
+    let Some(bytes) = decode_header(mime, payload) else {
+        return IMAGE_TOKENS;
+    };
+    let Some((width, height)) = png_dimensions(&bytes).or_else(|| jpeg_dimensions(&bytes)) else {
+        return IMAGE_TOKENS;
+    };
+    let pixels = (width as usize).saturating_mul(height as usize);
+    pixels
+        .saturating_div(PIXELS_PER_IMAGE_TOKEN)
+        .clamp(IMAGE_TOKENS_MIN, IMAGE_TOKENS_MAX)
+}
+
+/// Decode the leading bytes of a base64 payload in chunks, so a megabyte of
+/// image data is never materialized just to read a 24-byte header.
+fn decode_header(mime: &str, payload: &str) -> Option<Vec<u8>> {
+    use base64::engine::general_purpose::STANDARD;
+    let want = if mime.contains("jpeg") {
+        JPEG_HEADER_SCAN_BYTES
+    } else {
+        PNG_HEADER_BYTES
+    };
+    let bytes = payload.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut position = 0;
+    while out.len() < want && position < bytes.len() {
+        // base64 decodes in groups of four characters; never split one.
+        let chunk = (bytes.len() - position).min(want * 2).min(4096) / 4 * 4;
+        if chunk == 0 {
+            break;
+        }
+        let decoded = STANDARD.decode(&bytes[position..position + chunk]).ok()?;
+        out.extend_from_slice(&decoded);
+        position += chunk;
+    }
+    Some(out)
+}
+
+/// PNG dimensions from IHDR, the first chunk after the signature.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < PNG_HEADER_BYTES || bytes[..8] != SIGNATURE {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// JPEG dimensions from the first start-of-frame marker (SOF0..SOF15, minus
+/// the Huffman/arithmetic/JPEG-extensions tables that share that range).
+///
+/// A segment is `FF <code> <length:2> <payload>`. After skipping fill bytes
+/// `index` sits *on* the code, so relative to it: length at +1, precision at
+/// +3, height at +4, width at +6, and the next segment at +2+length.
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut index = 2;
+    while index + 7 < bytes.len() {
+        // Skip 0xFF fill bytes between segments.
+        while index < bytes.len() && bytes[index] == 0xFF {
+            index += 1;
+        }
+        let code = *bytes.get(index)?;
+        // Standalone markers carry no length field.
+        if code == 0x01 || (0xD0..=0xD7).contains(&code) {
+            index += 2;
+            continue;
+        }
+        // Start of scan: the frame header was not found before the pixels.
+        if code == 0xDA || code == 0xD9 {
+            return None;
+        }
+        let length = u16::from_be_bytes([bytes[index + 1], bytes[index + 2]]) as usize;
+        if length < 2 {
+            return None;
+        }
+        let is_sof = (0xC0..=0xCF).contains(&code) && !matches!(code, 0xC4 | 0xC8 | 0xCC);
+        if is_sof {
+            let height = u16::from_be_bytes([bytes[index + 4], bytes[index + 5]]) as u32;
+            let width = u16::from_be_bytes([bytes[index + 6], bytes[index + 7]]) as u32;
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        index += 2 + length;
+    }
+    None
 }
 
 /// Estimate tokens of an assembled OpenAI-style message list: content
@@ -472,8 +616,7 @@ fn render_history(history: &[Value]) -> String {
         .filter(|message| message["role"].as_str() != Some("system"))
         .map(|message| {
             let role = message["role"].as_str().unwrap_or("?");
-            let content = message["content"].as_str().unwrap_or("");
-            format!("--- {role} ---\n{content}\n")
+            format!("--- {role} ---\n{}\n", content_text(message.get("content")))
         })
         .collect()
 }
@@ -896,6 +1039,33 @@ mod tests {
         json!({"role": "user", "content": format!("{TOOL_RESULT_PREFIX}{{\"ok\": true, \"output\": \"{output}\"}}")})
     }
 
+    /// Base64 of a well-formed PNG header describing `width` x `height`.
+    /// Only IHDR matters to the estimator, so the payload stops there.
+    fn png_data_url_payload(width: u32, height: u32) -> String {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        bytes.extend_from_slice(&[0, 0, 0, 13]); // IHDR length
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    /// Base64 of a JPEG whose start-of-frame marker describes `width` x
+    /// `height`, preceded by an APP0 segment so the scan has to walk one.
+    fn jpeg_data_url_payload(width: u32, height: u32) -> String {
+        let mut bytes = vec![0xFF, 0xD8];
+        // APP0/JFIF segment: 14 bytes of payload plus its own 2-byte length.
+        bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00]);
+        bytes.extend_from_slice(&[0; 9]);
+        // SOF0: length, precision, height, width.
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        bytes.extend_from_slice(&(height as u16).to_be_bytes());
+        bytes.extend_from_slice(&(width as u16).to_be_bytes());
+        bytes.extend_from_slice(&[0; 3]);
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
     #[test]
     fn context_window_override_accepts_only_positive_integers() {
         assert_eq!(
@@ -998,6 +1168,113 @@ mod tests {
                 "every real/unknown image costs a full image: {content}"
             );
         }
+    }
+
+    /// A PNG attachment is charged from its real pixel count. This is the
+    /// overflow that killed a session: 26 attachments priced at the flat
+    /// constant while the server measured ~4_246 tokens each.
+    #[test]
+    fn png_images_are_charged_from_their_pixel_count() {
+        let url = format!(
+            "data:image/png;base64,{}",
+            png_data_url_payload(664, 1024)
+        );
+        let counted = image_tokens_from_url(&url);
+        assert_eq!(counted, (664 * 1024) / PIXELS_PER_IMAGE_TOKEN);
+        assert!(
+            counted > IMAGE_TOKENS,
+            "a tall image costs more than the flat constant: {counted}"
+        );
+    }
+
+    /// Cost scales with area, so an icon and a screenshot are no longer priced
+    /// identically — the flat constant priced them the same.
+    #[test]
+    fn image_cost_scales_with_area() {
+        let icon = image_tokens_from_url(&format!(
+            "data:image/png;base64,{}",
+            png_data_url_payload(128, 128)
+        ));
+        let screenshot = image_tokens_from_url(&format!(
+            "data:image/png;base64,{}",
+            png_data_url_payload(1888, 1028)
+        ));
+        assert!(
+            icon < screenshot,
+            "area drives cost: {icon} vs {screenshot}"
+        );
+    }
+
+    /// Tiny images stay cheap but never free; huge ones cannot make a single
+    /// message look bigger than the whole window.
+    #[test]
+    fn image_cost_is_clamped_to_a_floor_and_a_ceiling() {
+        let tiny = image_tokens_from_url(&format!(
+            "data:image/png;base64,{}",
+            png_data_url_payload(1, 1)
+        ));
+        assert_eq!(tiny, IMAGE_TOKENS_MIN);
+        let huge = image_tokens_from_url(&format!(
+            "data:image/png;base64,{}",
+            png_data_url_payload(8_192, 8_192)
+        ));
+        assert_eq!(huge, IMAGE_TOKENS_MAX);
+    }
+
+    /// JPEG dimensions come from the start-of-frame marker, so a JPEG
+    /// attachment is measured instead of falling back.
+    #[test]
+    fn jpeg_images_are_charged_from_their_pixel_count() {
+        let url = format!(
+            "data:image/jpeg;base64,{}",
+            jpeg_data_url_payload(800, 600)
+        );
+        assert_eq!(
+            image_tokens_from_url(&url),
+            (800 * 600) / PIXELS_PER_IMAGE_TOKEN
+        );
+    }
+
+    /// Unparseable and truncated payloads must never be cheaper than the flat
+    /// constant: under-counting is what overflows the window.
+    #[test]
+    fn unmeasurable_images_never_cost_less_than_the_flat_constant() {
+        let truncated: String = png_data_url_payload(64, 64).chars().take(8).collect();
+        for url in [
+            format!("data:image/png;base64,{truncated}"),
+            "data:image/png;base64,not-base64!!".to_string(),
+            "data:text/plain;base64,aGVsbG8=".to_string(),
+        ] {
+            assert!(
+                image_tokens_from_url(&url) >= IMAGE_TOKENS,
+                "{url} must fall back to the constant"
+            );
+        }
+        // A remote URL has no pixels to read, so it takes the constant.
+        assert_eq!(image_tokens_from_url("https://example.com/a.png"), IMAGE_TOKENS);
+    }
+
+    /// The summarizer must see the text of a vision turn. `as_str()` on an
+    /// array of parts returned "", so every image turn was summarized as an
+    /// empty message and its content vanished from the summary.
+    #[test]
+    fn summarizer_sees_the_text_of_image_turns() {
+        let history = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look at this drawing"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]
+        })];
+        let prompt = summarizer_prompt(&history, None, 2_048);
+        assert!(
+            prompt.contains("look at this drawing"),
+            "image-turn text reaches the summarizer"
+        );
+        assert!(
+            !prompt.contains("AAAA"),
+            "raw base64 never reaches the summarizer"
+        );
     }
 
     /// The fallback's STATE line must count the turns actually being
