@@ -69,6 +69,15 @@ const ACTIONS: &[&str] = &[
     "rotate",
     "replace",
     "symmetry",
+    "round_rect",
+    "arc",
+    "spray",
+    "resize",
+    "crop",
+    "import",
+    "pick",
+    "vignette",
+    "settings",
     "palette",
     "palette_preset",
     "palette_show",
@@ -108,6 +117,14 @@ const MUTATING_ACTIONS: &[&str] = &[
     "rotate",
     "replace",
     "symmetry",
+    "round_rect",
+    "arc",
+    "spray",
+    "resize",
+    "crop",
+    "import",
+    "vignette",
+    "settings",
     "palette",
     "palette_preset",
     "palette_clear",
@@ -275,6 +292,15 @@ impl DrawingStore {
             "rotate" => self.act_rotate(params),
             "replace" => self.act_replace(params),
             "symmetry" => self.act_symmetry(params),
+            "round_rect" => self.act_round_rect(params),
+            "arc" => self.act_arc(params),
+            "spray" => self.act_spray(params),
+            "resize" => self.act_resize(params),
+            "crop" => self.act_crop(params),
+            "import" => self.act_import(params),
+            "pick" => self.act_pick(params),
+            "vignette" => self.act_vignette(params),
+            "settings" => self.act_settings(params),
             "palette" => self.act_palette(params),
             "palette_preset" => self.act_palette_preset(params),
             "palette_show" => self.act_palette_show(),
@@ -463,6 +489,14 @@ impl DrawingStore {
             }
         }
         Ok(number)
+    }
+
+    fn xywh_or_fail(params: &Value, action: &str) -> Result<(i32, i32, i32, i32)> {
+        let x = Self::number_or_fail(params, "x", action, None, None)?;
+        let y = Self::number_or_fail(params, "y", action, None, None)?;
+        let w = Self::number_or_fail(params, "w", action, Some(1.0), None)?;
+        let h = Self::number_or_fail(params, "h", action, Some(1.0), None)?;
+        Ok((x, y, w, h))
     }
 
     fn color_or_fail(
@@ -1306,6 +1340,246 @@ impl DrawingStore {
 
     // --- palette registry ---------------------------------------------------
 
+    fn act_round_rect(&mut self, params: &Value) -> Result<DrawOutput> {
+        let (x, y, w, h) = Self::xywh_or_fail(params, "round_rect")?;
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let radius = optional_number(params, "radius", ((w.min(h)) as f64 / 5.0).max(2.0))?;
+        let filled = params["filled"].as_bool().unwrap_or(true);
+        let thickness = thickness_or_fail(params)?;
+        let painted = super::raster::draw_round_rect(
+            canvas, x as f64, y as f64, w as f64, h as f64, radius, color, filled, thickness,
+        );
+        let mode = if filled { "filled" } else { "outlined" };
+        Ok(DrawOutput::text(
+            format!(
+                "round_rect {mode} ({x},{y}) {w}x{h} r={radius} -> {}, {painted}px",
+                format_color_full(color)
+            ),
+            json!({"action":"round_rect","painted":painted}),
+        ))
+    }
+
+    fn act_arc(&mut self, params: &Value) -> Result<DrawOutput> {
+        let cx = Self::number_or_fail(params, "x", "arc", None, None)? as f64;
+        let cy = Self::number_or_fail(params, "y", "arc", None, None)? as f64;
+        let radius = positive_number_or_fail(params, "radius", "arc")?;
+        let start = optional_number(params, "start", 0.0)?;
+        let end = optional_number(params, "end", 360.0)?;
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let filled = params["filled"].as_bool().unwrap_or(false);
+        let thickness = thickness_or_fail(params)?;
+        let painted =
+            super::raster::draw_arc(canvas, cx, cy, radius, start, end, color, filled, thickness);
+        let mode = if filled { "pie" } else { "arc" };
+        Ok(DrawOutput::text(
+            format!(
+                "{mode} at ({cx},{cy}) r={radius} {start}°..{end}° -> {}, {painted}px",
+                format_color_full(color)
+            ),
+            json!({"action":"arc","painted":painted}),
+        ))
+    }
+
+    fn act_spray(&mut self, params: &Value) -> Result<DrawOutput> {
+        let cx = Self::number_or_fail(params, "x", "spray", None, None)? as f64;
+        let cy = Self::number_or_fail(params, "y", "spray", None, None)? as f64;
+        let radius = positive_number_or_fail(params, "radius", "spray")?;
+        let density = clamp(optional_number(params, "density", 0.25)?, 0.0, 1.0);
+        let seed = match params.get("seed") {
+            Some(_) => Self::number_or_fail(params, "seed", "spray", None, None)? as u32,
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(1),
+        };
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        let painted = super::raster::spray(canvas, cx, cy, radius, color, density, seed);
+        Ok(DrawOutput::text(
+            format!(
+                "spray at ({cx},{cy}) r={radius} density={density} seed={seed} -> {}, {painted}px",
+                format_color_full(color)
+            ),
+            json!({"action":"spray","painted":painted,"seed":seed}),
+        ))
+    }
+
+    fn act_resize(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.ensure_canvas()?;
+        let width = Self::number_or_fail(
+            params,
+            "width",
+            "resize",
+            Some(MIN_DIMENSION as f64),
+            Some(MAX_DIMENSION as f64),
+        )? as usize;
+        let height = Self::number_or_fail(
+            params,
+            "height",
+            "resize",
+            Some(MIN_DIMENSION as f64),
+            Some(MAX_DIMENSION as f64),
+        )? as usize;
+        let smooth = params["smooth"].as_bool().unwrap_or(true);
+        let resized = super::raster::resize_canvas(canvas, width, height, smooth);
+        self.canvas = Some(resized);
+        Ok(DrawOutput::text(
+            format!(
+                "resized canvas to {}x{} ({})",
+                width,
+                height,
+                if smooth { "smooth" } else { "nearest" }
+            ),
+            json!({"action":"resize","width":width,"height":height,"smooth":smooth}),
+        ))
+    }
+
+    fn act_crop(&mut self, params: &Value) -> Result<DrawOutput> {
+        let (x, y, w, h) = Self::xywh_or_fail(params, "crop")?;
+        let canvas = self.ensure_canvas()?;
+        let bg = Self::optional_color(canvas, params, "color")?.unwrap_or(canvas.background);
+        let cropped = super::raster::crop_canvas(canvas, Rect { x, y, w, h }, bg);
+        let (nw, nh) = (cropped.width, cropped.height);
+        self.canvas = Some(cropped);
+        Ok(DrawOutput::text(
+            format!("cropped canvas to {}x{} from ({x},{y})", nw, nh),
+            json!({"action":"crop","width":nw,"height":nh,"x":x,"y":y}),
+        ))
+    }
+
+    fn act_import(&mut self, params: &Value) -> Result<DrawOutput> {
+        let raw = string_or_fail(params, "path", "import")?;
+        let joined = if Path::new(&raw).is_absolute() {
+            PathBuf::from(&raw)
+        } else {
+            self.workdir.join(&raw)
+        };
+        super::super::confine_to_workdir(&joined, &self.workdir, "path")
+            .with_context(|| "draw_picture import path must stay inside the working directory")?;
+        let bytes =
+            std::fs::read(&joined).with_context(|| format!("reading {}", joined.display()))?;
+        let format = image::guess_format(&bytes)
+            .map_err(|e| anyhow!("{} is not a supported image ({e})", joined.display()))?;
+        let decoded = image::load_from_memory_with_format(&bytes, format)
+            .map_err(|e| anyhow!("decoding {}: {e}", joined.display()))?
+            .to_rgba8();
+        let (sw, sh) = decoded.dimensions();
+        let x = optional_number(params, "x", 0.0)? as i32;
+        let y = optional_number(params, "y", 0.0)? as i32;
+        let dw = params
+            .get("w")
+            .and_then(Value::as_f64)
+            .map(|v| v.round() as i32);
+        let dh = params
+            .get("h")
+            .and_then(Value::as_f64)
+            .map(|v| v.round() as i32);
+        let opacity = clamp(optional_number(params, "opacity", 1.0)?, 0.0, 1.0);
+        let smooth = params["smooth"].as_bool().unwrap_or(true);
+        let canvas = self.begin_paint(params)?;
+        let painted = super::raster::import_image(canvas, &decoded, x, y, dw, dh, opacity, smooth);
+        Ok(DrawOutput::text(
+            format!(
+                "imported {} ({}x{}) at ({x},{y}), {painted}px",
+                joined.display(),
+                sw,
+                sh
+            ),
+            json!({"action":"import","path": joined.to_string_lossy(),"painted":painted,"source_width":sw,"source_height":sh}),
+        ))
+    }
+
+    fn act_pick(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.ensure_canvas()?;
+        if params.get("x").is_some()
+            && params.get("y").is_some()
+            && params.get("w").is_none()
+            && params.get("h").is_none()
+        {
+            let x = Self::number_or_fail(params, "x", "pick", None, None)?;
+            let y = Self::number_or_fail(params, "y", "pick", None, None)?;
+            let color = canvas
+                .get_pixel(x, y)
+                .ok_or_else(|| anyhow!("({x},{y}) is outside the canvas"))?;
+            return Ok(DrawOutput::text(
+                format!("pick ({x},{y}) = {}", format_color_full(color)),
+                json!({"action":"pick","x":x,"y":y,"color":format_color_full(color)}),
+            ));
+        }
+        let rect = Self::rect_or_canvas(canvas, params)?;
+        let color =
+            super::raster::average_color(canvas, rect).ok_or_else(|| anyhow!("empty region"))?;
+        Ok(DrawOutput::text(
+            format!(
+                "average color of ({},{}) {}x{} = {}",
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                format_color_full(color)
+            ),
+            json!({"action":"pick","region":rect_json(rect),"color":format_color_full(color)}),
+        ))
+    }
+
+    fn act_vignette(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let color = Self::color_or_fail(canvas, params, "color", Some([0, 0, 0, 255]))?;
+        let strength = clamp(optional_number(params, "opacity", 0.55)?, 0.0, 1.0);
+        let softness = clamp(optional_number(params, "softness", 0.5)?, 0.05, 1.0);
+        let cx = rect.x as f64 + rect.w as f64 / 2.0;
+        let cy = rect.y as f64 + rect.h as f64 / 2.0;
+        let mut painted = 0;
+        for py in rect.y..rect.y + rect.h {
+            for px in rect.x..rect.x + rect.w {
+                let dx = (px as f64 + 0.5 - cx) / (rect.w as f64 / 2.0).max(1.0);
+                let dy = (py as f64 + 0.5 - cy) / (rect.h as f64 / 2.0).max(1.0);
+                let d = (dx * dx + dy * dy).sqrt();
+                let t = ((d - (1.0 - softness)) / softness).clamp(0.0, 1.0);
+                let a = t * t * strength;
+                if a > 0.01 && canvas.set_pixel(px as f64, py as f64, color, a) {
+                    painted += 1;
+                }
+            }
+        }
+        Ok(DrawOutput::text(
+            format!(
+                "vignette strength={strength} softness={softness} -> {}, {painted}px",
+                format_color_full(color)
+            ),
+            json!({"action":"vignette","painted":painted}),
+        ))
+    }
+
+    fn act_settings(&mut self, params: &Value) -> Result<DrawOutput> {
+        let canvas = self.ensure_canvas_mut()?;
+        if let Some(opacity) = params.get("opacity").and_then(Value::as_f64) {
+            canvas.opacity = clamp(opacity, 0.0, 1.0);
+        }
+        if let Some(aa) = params.get("antialias").and_then(Value::as_bool) {
+            canvas.antialias = aa;
+        }
+        if let Some(blend) = params.get("blend") {
+            canvas.blend = BlendMode::parse(Some(blend))?;
+        }
+        if let Some(sym) = params.get("mode").and_then(Value::as_str) {
+            canvas.symmetry = Symmetry::parse(sym)?;
+        }
+        Ok(DrawOutput::text(
+            format!(
+                "settings: blend={:?} opacity={} antialias={} symmetry={}",
+                canvas.blend,
+                canvas.opacity,
+                canvas.antialias,
+                canvas.symmetry.name()
+            ),
+            json!({"action":"settings","opacity":canvas.opacity,"antialias":canvas.antialias,"symmetry":canvas.symmetry.name()}),
+        ))
+    }
+
     fn act_palette(&mut self, params: &Value) -> Result<DrawOutput> {
         let name = string_or_fail(params, "name", "palette")?;
         let canvas = self.ensure_canvas_mut()?;
@@ -1727,6 +2001,14 @@ fn thickness_or_fail(params: &Value) -> Result<f64> {
     Ok(thickness)
 }
 
+fn positive_number_or_fail(params: &Value, key: &str, action: &str) -> Result<f64> {
+    let value = optional_number(params, key, 0.0)?;
+    if !(0.01..=4096.0).contains(&value) {
+        anyhow::bail!("action '{action}' needs '{key}' between 0.01 and 4096 (got {value})");
+    }
+    Ok(value)
+}
+
 fn scale_or_fail(params: &Value) -> Result<i32> {
     let scale = optional_number(params, "scale", 1.0)?.round() as i32;
     if !(1..=16).contains(&scale) {
@@ -1763,6 +2045,44 @@ mod tests {
         let path = dir.join("state.json");
         let _ = std::fs::remove_file(&path);
         DrawingStore::new(path, dir)
+    }
+
+    #[test]
+    fn advanced_artist_actions_paint_and_transform() {
+        let mut store = store();
+        store
+            .run(&json!({"action":"new","width":32,"height":32}))
+            .unwrap();
+        let ops = json!([
+            {"action":"round_rect","x":2,"y":2,"w":28,"h":28,"radius":6,"filled":true,"color":"#224466"},
+            {"action":"arc","x":16,"y":16,"radius":10,"start":0,"end":270,"color":"gold","thickness":2},
+            {"action":"spray","x":8,"y":8,"radius":5,"density":0.8,"seed":7,"color":"white"},
+            {"action":"vignette","opacity":0.4},
+            {"action":"resize","width":48,"height":48},
+            {"action":"crop","x":4,"y":4,"w":32,"h":32},
+        ]);
+        let result = store.run(&json!({"action":"batch","ops":ops})).unwrap();
+        assert_eq!(result.details["ops"], 6);
+        let canvas = store.canvas.as_ref().unwrap();
+        assert_eq!((canvas.width, canvas.height), (32, 32));
+    }
+
+    #[test]
+    fn pick_reports_exact_and_average_colors() {
+        let mut store = store();
+        store
+            .run(&json!({"action":"new","width":16,"height":16,"background":"#101018"}))
+            .unwrap();
+        store
+            .run(&json!({"action":"rect","x":0,"y":0,"w":8,"h":16,"filled":true,"color":"white"}))
+            .unwrap();
+        let exact = store.run(&json!({"action":"pick","x":2,"y":2})).unwrap();
+        assert_eq!(exact.details["color"], "#ffffff");
+        let avg = store
+            .run(&json!({"action":"pick","x":0,"y":0,"w":16,"h":16}))
+            .unwrap();
+        let color = avg.details["color"].as_str().unwrap();
+        assert!(color.starts_with('#'));
     }
 
     #[test]

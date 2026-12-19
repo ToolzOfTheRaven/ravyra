@@ -1547,6 +1547,323 @@ pub fn rotate_arbitrary(canvas: &Canvas, angle_deg: f64) -> Canvas {
     result
 }
 
+/// Resize the whole canvas to a new size. `smooth=true` uses bilinear
+/// sampling (good for photos/painting); `false` uses nearest-neighbor (good
+/// for pixel art).
+pub fn resize_canvas(canvas: &Canvas, width: usize, height: usize, smooth: bool) -> Canvas {
+    let mut result =
+        Canvas::new(width, height, canvas.background).unwrap_or_else(|_| canvas.clone());
+    result.palette = canvas.palette.clone();
+    result.symmetry = canvas.symmetry;
+    result.blend = canvas.blend;
+    result.opacity = canvas.opacity;
+    result.antialias = canvas.antialias;
+    if canvas.width == 0 || canvas.height == 0 || width == 0 || height == 0 {
+        return result;
+    }
+    let sample = |x: f64, y: f64| -> Rgba {
+        let x = x.clamp(0.0, canvas.width as f64 - 1.0);
+        let y = y.clamp(0.0, canvas.height as f64 - 1.0);
+        if !smooth {
+            return canvas
+                .get_pixel(x.round() as i32, y.round() as i32)
+                .unwrap_or(canvas.background);
+        }
+        let x0 = x.floor() as i32;
+        let y0 = y.floor() as i32;
+        let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+        let a = canvas.get_pixel(x0, y0).unwrap_or([0, 0, 0, 0]);
+        let b = canvas.get_pixel(x0 + 1, y0).unwrap_or([0, 0, 0, 0]);
+        let c = canvas.get_pixel(x0, y0 + 1).unwrap_or([0, 0, 0, 0]);
+        let d = canvas.get_pixel(x0 + 1, y0 + 1).unwrap_or([0, 0, 0, 0]);
+        mix_color(mix_color(a, b, fx), mix_color(c, d, fx), fy)
+    };
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            let sx = (x as f64 + 0.5) * (canvas.width as f64 / width as f64) - 0.5;
+            let sy = (y as f64 + 0.5) * (canvas.height as f64 / height as f64) - 0.5;
+            let color = sample(sx, sy);
+            let index = (y as usize * width + x as usize) * 4;
+            result.data[index..index + 4].copy_from_slice(&color);
+        }
+    }
+    result
+}
+
+/// Crop (or extend) the canvas to `rect`. Pixels outside the source become
+/// `background`.
+pub fn crop_canvas(canvas: &Canvas, rect: Rect, background: Rgba) -> Canvas {
+    let width = rect.w.max(1) as usize;
+    let height = rect.h.max(1) as usize;
+    let mut result = Canvas::new(width, height, background).unwrap_or_else(|_| canvas.clone());
+    result.palette = canvas.palette.clone();
+    result.symmetry = canvas.symmetry;
+    result.blend = canvas.blend;
+    result.opacity = canvas.opacity;
+    result.antialias = canvas.antialias;
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            let src = canvas
+                .get_pixel(rect.x + x, rect.y + y)
+                .unwrap_or(background);
+            let index = (y as usize * width + x as usize) * 4;
+            result.data[index..index + 4].copy_from_slice(&src);
+        }
+    }
+    result
+}
+
+/// Rounded rectangle: fill or outline.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_round_rect(
+    canvas: &mut Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    color: Rgba,
+    filled: bool,
+    thickness: f64,
+) -> i32 {
+    let w = w.max(1.0);
+    let h = h.max(1.0);
+    let r = radius.clamp(0.0, (w.min(h)) / 2.0);
+    let mut painted = 0;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let x1 = (x + w).ceil() as i32;
+    let y1 = (y + h).ceil() as i32;
+    let inside = |px: f64, py: f64| -> bool {
+        let dx = if px < x + r {
+            x + r - px
+        } else if px > x + w - r {
+            px - (x + w - r)
+        } else {
+            0.0
+        };
+        let dy = if py < y + r {
+            y + r - py
+        } else if py > y + h - r {
+            py - (y + h - r)
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy <= r * r + 0.01
+    };
+    if filled {
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let pxf = px as f64 + 0.5;
+                let pyf = py as f64 + 0.5;
+                if pxf < x || pyf < y || pxf >= x + w || pyf >= y + h {
+                    continue;
+                }
+                if inside(pxf, pyf) && canvas.set_pixel(pxf, pyf, color, 1.0) {
+                    painted += 1;
+                }
+            }
+        }
+        return painted;
+    }
+    // Outline: sample edges.
+    let t = thickness.max(0.5);
+    // Straight segments
+    painted += canvas.draw_line(x + r, y, x + w - r, y, color, t);
+    painted += canvas.draw_line(x + w, y + r, x + w, y + h - r, color, t);
+    painted += canvas.draw_line(x + w - r, y + h, x + r, y + h, color, t);
+    painted += canvas.draw_line(x, y + h - r, x, y + r, color, t);
+    // Corners
+    let corners = [
+        (x + w - r, y + r, -std::f64::consts::FRAC_PI_2, 0.0f64),
+        (x + w - r, y + h - r, 0.0, std::f64::consts::FRAC_PI_2),
+        (
+            x + r,
+            y + h - r,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+        ),
+        (
+            x + r,
+            y + r,
+            std::f64::consts::PI,
+            3.0 * std::f64::consts::FRAC_PI_2,
+        ),
+    ];
+    for (cx, cy, a0, a1) in corners {
+        let arc_steps = ((a1 - a0).abs() * r.max(1.0) * 2.0).ceil() as i32;
+        let arc_steps = arc_steps.clamp(8, 1024);
+        let mut prev = [cx + a0.cos() * r, cy + a0.sin() * r];
+        for i in 1..=arc_steps {
+            let t0 = i as f64 / arc_steps as f64;
+            let a = a0 + (a1 - a0) * t0;
+            let cur = [cx + a.cos() * r, cy + a.sin() * r];
+            painted += canvas.draw_line(prev[0], prev[1], cur[0], cur[1], color, t);
+            prev = cur;
+        }
+    }
+    painted
+}
+
+/// Arc stroke/fill. Angles in degrees, 0 = rightward, positive = clockwise in
+/// screen coords (y down) which matches common image editors.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_arc(
+    canvas: &mut Canvas,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    start_deg: f64,
+    end_deg: f64,
+    color: Rgba,
+    filled: bool,
+    thickness: f64,
+) -> i32 {
+    let r = radius.max(0.5);
+    let mut a0 = start_deg * std::f64::consts::PI / 180.0;
+    let mut a1 = end_deg * std::f64::consts::PI / 180.0;
+    if (a1 - a0).abs() < 0.0001 {
+        return 0;
+    }
+    if a1 < a0 {
+        std::mem::swap(&mut a0, &mut a1);
+    }
+    let sweep = a1 - a0;
+    let steps = ((sweep.abs() * r).ceil() as i32).clamp(12, 4096);
+    let mut points: Vec<[f64; 2]> = Vec::with_capacity(steps as usize + 2);
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let a = a0 + sweep * t;
+        points.push([cx + a.cos() * r, cy + a.sin() * r]);
+    }
+    if filled {
+        let mut poly = vec![[cx, cy]];
+        poly.extend(points);
+        canvas.fill_polygon(&poly, color)
+    } else {
+        let mut painted = 0;
+        for i in 0..points.len().saturating_sub(1) {
+            painted += canvas.draw_line(
+                points[i][0],
+                points[i][1],
+                points[i + 1][0],
+                points[i + 1][1],
+                color,
+                thickness.max(0.5),
+            );
+        }
+        painted
+    }
+}
+
+/// Airbrush/spray: random dots inside a circle.
+pub fn spray(
+    canvas: &mut Canvas,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    color: Rgba,
+    density: f64,
+    seed: u32,
+) -> i32 {
+    let r = radius.max(1.0);
+    let mut random = mulberry32(seed);
+    let area = std::f64::consts::PI * r * r;
+    let count = ((area * density.clamp(0.0, 1.0)) as i32).clamp(1, 20000);
+    let mut painted = 0;
+    for _ in 0..count {
+        let angle = random() * std::f64::consts::PI * 2.0;
+        let dist = random().sqrt() * r;
+        let px = cx + angle.cos() * dist;
+        let py = cy + angle.sin() * dist;
+        if canvas.set_pixel(px, py, color, 1.0) {
+            painted += 1;
+        }
+    }
+    painted
+}
+
+/// Composite an RGBA source image onto the canvas.
+#[allow(clippy::too_many_arguments)]
+pub fn import_image(
+    canvas: &mut Canvas,
+    src: &image::RgbaImage,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: Option<i32>,
+    dst_h: Option<i32>,
+    opacity: f64,
+    smooth: bool,
+) -> i32 {
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let dw = dst_w.unwrap_or(sw).max(1);
+    let dh = dst_h.unwrap_or(sh).max(1);
+    let mut painted = 0;
+    let sample = |x: f64, y: f64| -> Rgba {
+        let x = x.clamp(0.0, (sw - 1).max(0) as f64);
+        let y = y.clamp(0.0, (sh - 1).max(0) as f64);
+        if !smooth || (dw == sw && dh == sh) {
+            let p = src.get_pixel(x.round() as u32, y.round() as u32);
+            return [p[0], p[1], p[2], p[3]];
+        }
+        let x0 = x.floor() as u32;
+        let y0 = y.floor() as u32;
+        let x1 = (x0 + 1).min(src.width() - 1);
+        let y1 = (y0 + 1).min(src.height() - 1);
+        let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+        let a = src.get_pixel(x0, y0).0;
+        let b = src.get_pixel(x1, y0).0;
+        let c = src.get_pixel(x0, y1).0;
+        let d = src.get_pixel(x1, y1).0;
+        mix_color(mix_color(a, b, fx), mix_color(c, d, fx), fy)
+    };
+    for y in 0..dh {
+        for x in 0..dw {
+            let sx = (x as f64 + 0.5) * (sw as f64 / dw as f64) - 0.5;
+            let sy = (y as f64 + 0.5) * (sh as f64 / dh as f64) - 0.5;
+            let mut color = sample(sx, sy);
+            if color[3] == 0 {
+                continue;
+            }
+            let a = (color[3] as f64 / 255.0) * opacity;
+            color[3] = 255;
+            if canvas.set_pixel((dst_x + x) as f64, (dst_y + y) as f64, color, a) {
+                painted += 1;
+            }
+        }
+    }
+    painted
+}
+
+/// Average RGBA color over a region (including transparent pixels as-is).
+pub fn average_color(canvas: &Canvas, rect: Rect) -> Option<Rgba> {
+    let r = clamp_rect(rect, canvas.width, canvas.height);
+    if r.w <= 0 || r.h <= 0 {
+        return None;
+    }
+    let mut sum = [0u64; 4];
+    let mut count = 0u64;
+    for py in r.y..r.y + r.h {
+        for px in r.x..r.x + r.w {
+            if let Some(p) = canvas.get_pixel(px, py) {
+                for i in 0..4 {
+                    sum[i] += p[i] as u64;
+                }
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some([
+        (sum[0] / count) as u8,
+        (sum[1] / count) as u8,
+        (sum[2] / count) as u8,
+        (sum[3] / count) as u8,
+    ])
+}
+
 /// Replace all colors within tolerance of `from` in a region.
 pub fn replace_color(canvas: &mut Canvas, rect: Rect, from: Rgba, to: Rgba, tolerance: f64) -> i32 {
     let r = clamp_rect(rect, canvas.width, canvas.height);
