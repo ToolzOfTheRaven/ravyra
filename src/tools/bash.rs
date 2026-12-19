@@ -15,6 +15,18 @@ use super::{
     own_process_group, read_bounded_output, truncate_output_report, JobRecord, ToolContext,
 };
 
+/// Why we stopped waiting for a foreground command.
+enum Wait {
+    /// The command exited on its own, carrying its exit code.
+    Finished(Option<i32>),
+    /// Its own timeout expired.
+    TimedOut,
+    /// The user pressed Esc.
+    Cancelled,
+    /// Waiting failed (the child vanished / could not be reaped).
+    Failed,
+}
+
 /// Default command timeout and hard maximum, in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -113,19 +125,32 @@ async fn run_foreground(
         .spawn()
         .context("spawning bash")?;
 
-    let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
-    let timed_out = waited.is_err();
-    let exit_code = match waited {
-        Ok(Ok(status)) => status.code(),
-        _ => {
-            // Signal the group as a std child (the pid is the group leader),
-            // then reap the tokio handle.
-            kill_process_group_std(child.id());
-            let _ = child.kill().await;
-            let _ = child.wait().await; // reap
-            None
+    // Two ways to stop waiting: the command's own timeout, or the user's Esc.
+    // Without the cancel race, Esc only took effect *after* the command ended —
+    // a `sleep 600` or a wedged dev server ignored it for the whole timeout.
+    let wait = tokio::select! {
+        waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
+            match waited {
+                Ok(Ok(status)) => Wait::Finished(status.code()),
+                Ok(Err(_)) => Wait::Failed,
+                Err(_) => Wait::TimedOut,
+            }
         }
+        _ = ctx.wait_cancelled_or(async {}) => Wait::Cancelled,
     };
+    let (exit_code, cancelled, timed_out) = match wait {
+        Wait::Finished(code) => (code, false, false),
+        Wait::TimedOut => (None, false, true),
+        Wait::Cancelled => (None, true, false),
+        Wait::Failed => (None, false, false),
+    };
+    if !matches!(wait, Wait::Finished(_)) {
+        // Signal the group as a std child (the pid is the group leader), then
+        // reap the tokio handle — the tree dies, not just the `bash` wrapper.
+        kill_process_group_std(child.id());
+        let _ = child.kill().await;
+        let _ = child.wait().await; // reap
+    }
 
     // Bounded read (Review 2.2): a `yes` or `find /` must not materialize
     // gigabytes in the harness before truncation runs.
@@ -178,7 +203,15 @@ async fn run_foreground(
             }
         }
     }
-    if timed_out {
+    if cancelled {
+        // Esc: the whole process group is gone. Say so plainly, so the model
+        // does not immediately retry the command it was told to stop.
+        result["cancelled"] = json!(true);
+        result["remedy"] = json!(
+            "The user pressed Esc: the command's process group was killed and the turn is stopped. \
+             Do not retry this command — wait for new instructions."
+        );
+    } else if timed_out {
         result["timed_out"] = json!(true);
         result["remedy"] = json!(format!(
             "Command timed out after {}s and was killed; the output above is partial. Retry with a larger timeout (max {MAX_TIMEOUT_MS} ms) or run_in_background=true.",
@@ -300,6 +333,44 @@ mod tests {
             err.to_string().contains("bash"),
             "shows the call shape: {}",
             err
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn esc_kills_a_running_command_instead_of_waiting_for_its_timeout() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ctx.set_cancel(cancel.clone());
+        let setter = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            run_bash(
+                &mut ctx,
+                &json!({"command": "sleep 600", "timeout": 600000}),
+            ),
+        )
+        .await
+        .expect("Esc must interrupt well before the 600s timeout")
+        .expect("a cancelled command still returns a result");
+        setter.await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(result["cancelled"], json!(true), "reports the interruption");
+        assert!(
+            result["remedy"]
+                .as_str()
+                .unwrap()
+                .contains("process group was killed"),
+            "tells the model not to retry: {}",
+            result
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "returned after {elapsed:?}, not after the 600s timeout"
         );
         std::fs::remove_dir_all(dir).ok();
     }

@@ -218,7 +218,9 @@ async fn event_loop(
 
         // Deliver queued messages once the agent goes idle (§6 queue flush).
         // A dead worker never flushes: the queue stays intact for a restart.
-        if !worker_dead && !app.is_busy() {
+        // A paused session (after Esc) never flushes either: it resumes with
+        // the next message the user sends.
+        if !worker_dead && !app.is_busy() && !app.queue_is_on_hold() {
             let queued = app.take_queued();
             if !queued.is_empty() {
                 for text in queued {

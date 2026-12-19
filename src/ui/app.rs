@@ -295,6 +295,9 @@ pub struct App {
     transcript: Vec<TranscriptItem>,
     /// User messages typed while the agent runs; editable + cancellable.
     queue: Vec<String>,
+    /// Set when a cancel left `queue` waiting: the session is paused, and the
+    /// queued messages resume with the next message the user sends.
+    queue_on_hold: bool,
     input: String,
     /// Byte offset of the cursor within `input` (multi-line aware, §7).
     cursor: usize,
@@ -388,6 +391,7 @@ impl App {
             state: AgentState::Idle,
             transcript: Vec::new(),
             queue: Vec::new(),
+            queue_on_hold: false,
             input: String::new(),
             cursor: 0,
             attachments: Vec::new(),
@@ -452,6 +456,23 @@ impl App {
     /// Remove and return every queued message for delivery to the worker (§6).
     pub fn take_queued(&mut self) -> Vec<String> {
         std::mem::take(&mut self.queue)
+    }
+
+    /// Hold the queued messages until the user sends a new one.
+    ///
+    /// After an Esc the session is *paused*, not rescheduled: flushing the
+    /// queue would start a turn the user just interrupted. The messages stay
+    /// visible (status bar counter, transcript) and resume with the next
+    /// message the user sends.
+    fn hold_queue_after_cancel(&mut self) {
+        if !self.queue.is_empty() {
+            self.queue_on_hold = true;
+        }
+    }
+
+    /// True while a cancel left queued messages waiting for a new message.
+    pub fn queue_is_on_hold(&self) -> bool {
+        self.queue_on_hold
     }
 
     /// Apply one event from the agent worker.
@@ -558,6 +579,7 @@ impl App {
                     glyphs::cancelled()
                 )));
                 self.state = AgentState::Cancelled;
+                self.hold_queue_after_cancel();
             }
             UiEvent::CompactionStarted => {
                 self.compacting = true;
@@ -1171,13 +1193,21 @@ impl App {
         self.history.push(text);
         self.history_pos = None;
         self.auto_scroll = true;
+        // A paused session resumes here: the messages held back by the last
+        // cancel go out ahead of the new one, so nothing typed is ever dropped.
+        let mut held = std::mem::take(&mut self.queue);
+        self.queue_on_hold = false;
         if self.is_busy() {
             // Queue while the agent runs; Ctrl+K cancels the last entry.
             self.queue.push(sent);
-            InputAction::None
-        } else {
-            InputAction::Send(sent)
+            return InputAction::None;
         }
+        held.push(sent);
+        // The oldest held message starts the turn; the rest stay queued and
+        // flush once the worker goes idle.
+        let first = held.remove(0);
+        self.queue = held;
+        InputAction::Send(first)
     }
 
     /// Pull the last queued message back into the input so it can be edited (§6).
@@ -2638,8 +2668,15 @@ impl App {
             }
         }
         if !self.queue.is_empty() {
+            // A held queue says so: after an Esc the session waits for a new
+            // message, so the counter must not read as "about to run".
+            let state = if self.queue_on_hold {
+                "paused"
+            } else {
+                "queued"
+            };
             spans.push(Span::styled(
-                format!(" {}{} queued ", glyphs::queued_msg(), self.queue.len()),
+                format!(" {}{} {state} ", glyphs::queued_msg(), self.queue.len()),
                 theme::status_bar(),
             ));
         }
@@ -4034,6 +4071,56 @@ mod tests {
             app.handle_key(key(KeyCode::Enter)),
             InputAction::None
         ));
+    }
+
+    /// A paused session holds its queue: Esc stops the turn *and* the queued
+    /// messages, and the next message resumes them in order.
+    #[test]
+    fn esc_pauses_the_session_and_the_next_message_resumes_the_queue() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("esc-pause"),
+            None,
+        );
+        app.input = "first".to_string();
+        app.cursor = app.input.len();
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::Send(text) if text == "first"
+        ));
+        app.begin_turn();
+        // Typed while busy: queued, not sent.
+        app.input = "second".to_string();
+        app.cursor = app.input.len();
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::None
+        ));
+
+        // Esc: the turn is cancelled and the queue is held back.
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Esc)),
+            InputAction::Cancel
+        ));
+        app.apply_event(UiEvent::Cancelled);
+        assert!(!app.is_busy(), "the app must be idle after a cancel");
+        assert!(app.queue_is_on_hold(), "the queue must not auto-flush");
+
+        // The next message resumes: the held one goes first, the new one after.
+        app.input = "third".to_string();
+        app.cursor = app.input.len();
+        assert!(
+            matches!(
+                app.handle_key(key(KeyCode::Enter)),
+                InputAction::Send(text) if text == "second"
+            ),
+            "the held message leads the resumed turn"
+        );
+        assert_eq!(app.queue, vec!["third".to_string()]);
+        assert!(!app.queue_is_on_hold());
     }
 
     #[test]

@@ -215,9 +215,12 @@ pub async fn worker(
         plan_mode: false,
         compaction_gate: CompactionGate::default(),
         events,
-        cancel,
+        cancel: cancel.clone(),
         next_tool_id: 1,
     };
+    // Process-spawning tools share the worker's flag, so Esc kills a running
+    // child instead of waiting out that command's timeout.
+    worker.tools.set_cancel(cancel);
 
     // The session is seeded with the system prompt at startup, so the meter
     // must not wait for the first user turn to report a non-zero size.
@@ -392,7 +395,11 @@ impl Worker {
         // Reset per-session state, but keep the startup Tor connection: it is
         // owned by the agent, not by any one session.
         let tor = self.tools.take_tor();
+        // … and the cancel flag. A fresh context builds its own flag; handing it
+        // the worker's keeps Esc able to kill a running command after a restore.
+        let cancel = self.cancel.clone();
         self.tools = ToolContext::new(self.tools.config.clone());
+        self.tools.set_cancel(cancel);
         if let Some(tor) = tor {
             self.tools.set_tor(tor);
         }
@@ -624,7 +631,17 @@ impl Worker {
             // diff shows real old/new instead of post-write garbage.
             let pre_content = pre_edit_content(&self.tools.config, &call);
             let _ = self.events.send(UiEvent::ToolRunning { id });
-            let result = tools::dispatch(&mut self.tools, &call).await;
+            // Esc that landed while the model was still streaming: stop at a
+            // clean boundary instead of executing one more mutation nobody
+            // asked for. The result is still recorded, so the transcript stays
+            // consistent and the session resumes cleanly with a new message.
+            let result = if self.cancel.load(Ordering::Relaxed) {
+                Err(anyhow::anyhow!(
+                    "interrupted by Esc before `{tool}` ran — nothing was changed"
+                ))
+            } else {
+                tools::dispatch(&mut self.tools, &call).await
+            };
 
             let (ok, output) = match &result {
                 Ok(value) => (
