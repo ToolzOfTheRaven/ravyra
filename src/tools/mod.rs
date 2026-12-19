@@ -18,9 +18,20 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::config::Config;
+
+/// Resolve when `cancel` flips. An `AtomicBool` can only be polled; this
+/// bridges it into a future `tokio::select!` can race against — the
+/// difference between "Esc kills the command" and "Esc is ignored while a
+/// ten-minute command runs".
+async fn wait_for_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
 
 /// A bash background job: handle + where its combined output lands.
 pub struct JobRecord {
@@ -77,6 +88,9 @@ pub struct ToolContext {
     /// Background jobs started this session, keyed by job id.
     pub jobs: std::collections::HashMap<String, JobRecord>,
     next_job_id: u32,
+    /// The worker's cancel flag (Esc), shared so a process-spawning tool can
+    /// kill its child mid-flight instead of waiting the command out.
+    cancel: Arc<AtomicBool>,
     /// The process-wide Tor connection established at startup and shared by
     /// every `internet` call (dropped at agent shutdown).
     tor: Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>,
@@ -95,8 +109,36 @@ impl ToolContext {
             cwd,
             jobs: std::collections::HashMap::new(),
             next_job_id: 1,
+            cancel: Arc::new(AtomicBool::new(false)),
             tor: None,
             drawing: None,
+        }
+    }
+
+    /// Share the worker's cancel flag with every tool of this context.
+    ///
+    /// The flag is created outside the worker so the TUI can interrupt a stuck
+    /// stream from the outside; the tools need the same instance so Esc can
+    /// reach a running child process. A context built later (session restore)
+    /// keeps its own flag until the worker adopts this one.
+    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
+    /// Wait until cancelled, or until `work` completes first.
+    ///
+    /// Returns `true` when cancellation won the race: the caller then kills
+    /// its child and reports the interruption instead of blocking until the
+    /// command's own timeout expires. `biased` polls the cancel watcher first,
+    /// so an Esc that lands while the child is exiting is never lost.
+    pub async fn wait_cancelled_or<F>(&self, work: F) -> bool
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&self.cancel) => true,
+            _ = work => false,
         }
     }
 
@@ -732,6 +774,44 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no temp leftovers: {leftovers:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A future that never resolves, standing in for a command that would run
+    /// for its whole timeout.
+    async fn never_completes() {
+        std::future::pending::<()>().await;
+    }
+
+    #[tokio::test]
+    async fn wait_cancelled_or_returns_when_the_flag_is_set() {
+        let (mut ctx, dir) = test_tool_context();
+        let cancel = Arc::new(AtomicBool::new(false));
+        ctx.set_cancel(cancel.clone());
+        let setter = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(
+            ctx.wait_cancelled_or(never_completes()).await,
+            "a set flag wins the race"
+        );
+        setter.await.unwrap();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn wait_cancelled_or_returns_when_the_work_finishes_first() {
+        let (ctx, dir) = test_tool_context();
+        let cancelled = ctx
+            .wait_cancelled_or(async {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            })
+            .await;
+        assert!(
+            !cancelled,
+            "an untouched flag never stops a finished command"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
