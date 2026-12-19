@@ -25,7 +25,8 @@ use crate::ui::app::{App, InputAction, UiEvent};
 use crate::ui::kitty::Graphics;
 use crate::ui::persona::{self, PersonaForm, PersonaFormAction};
 
-/// Target frame interval: ~30 fps is plenty for streaming text.
+/// Target frame interval: ~30 fps is plenty for streaming text. Scrolling
+/// eases over a few frames, so this also caps the smooth-scroll rate.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// How long to wait for terminal events before re-checking dirty state.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -216,6 +217,12 @@ async fn event_loop(
             graphics.sync(app.image_anchors());
             dirty = false;
             last_frame = Instant::now();
+        }
+
+        // A scroll is still easing towards its target: keep the frame dirty so
+        // the glide finishes instead of freezing one step short.
+        if app.is_animating() {
+            dirty = true;
         }
 
         if event::poll(POLL_INTERVAL).context("polling terminal events")? {
