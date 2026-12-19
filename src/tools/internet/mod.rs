@@ -2,8 +2,10 @@
 //!
 //! Every outgoing request goes through the embedded Arti Tor client in
 //! [`tor`]; nothing else in the harness touches the network. The tool takes
-//! an `action` (`search` / `fetch` / `download`) plus action-specific
-//! arguments; the wire protocol lives in [`http`].
+//! an `action` (`search` / `fetch` / `download` / `video`) plus
+//! action-specific arguments; the wire protocol lives in [`http`], and the
+//! SOCKS5 relay that lets an external program ([`yt_dlp`]) share that same
+//! circuit lives in [`socks`].
 
 pub mod connectivity;
 pub mod dom;
@@ -12,7 +14,9 @@ pub mod html;
 pub mod http;
 pub mod page;
 pub mod search;
+pub mod socks;
 pub mod tor;
+pub mod yt_dlp;
 
 pub use connectivity::internet_available;
 
@@ -33,7 +37,7 @@ pub struct TorStatus {
     pub bootstrapped: bool,
     /// Human-readable bootstrap/lifecycle state.
     pub bootstrap_state: String,
-    /// Last internet action attempted (search/fetch/download).
+    /// Last internet action attempted (search/fetch/download/video).
     pub last_action: String,
     /// Last target (query or URL) seen by the internet tool.
     pub last_target: String,
@@ -127,8 +131,8 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("search");
-    if !matches!(action, "search" | "fetch" | "download") {
-        bail!("unknown internet action '{action}' — use one of: search, fetch, download");
+    if !matches!(action, "search" | "fetch" | "download" | "video") {
+        bail!("unknown internet action '{action}' — use one of: search, fetch, download, video");
     }
     let target = match action {
         "search" => call
@@ -136,7 +140,7 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        "fetch" | "download" => call
+        "fetch" | "download" | "video" => call
             .get("url")
             .and_then(Value::as_str)
             .unwrap_or("")
@@ -144,6 +148,22 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
         _ => String::new(),
     };
     note_request(action, &target);
+    // `video` shells out to yt-dlp, which reaches the network through the SOCKS5
+    // relay that [`ToolContext`] starts on demand; it needs no client handle here
+    // beyond the availability check the relay start performs itself.
+    if action == "video" {
+        if tor_status().offline {
+            let error = anyhow::anyhow!(
+                "Offline Mode — no internet connection was detected at startup, so Tor is \
+                 disabled; reconnect and restart pixy to download video"
+            );
+            note_result(&Err(anyhow::anyhow!(error.to_string())));
+            return Err(error);
+        }
+        let result = run_video(ctx, call).await;
+        note_result(&result);
+        return result;
+    }
     let client = match ctx.tor_client() {
         Ok(c) => c,
         Err(e) => {
@@ -155,10 +175,44 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
         "search" => run_search(&client, call).await,
         "fetch" => run_fetch(&client, call).await,
         "download" => run_download(&client, ctx, call).await,
+        "video" => unreachable!("handled above"),
         _ => unreachable!("action validated above"),
     };
     note_result(&result);
     result
+}
+
+/// The `video` action: hand a media URL to yt-dlp over the Tor relay.
+///
+/// Everything the model can influence is validated here rather than inside
+/// [`yt_dlp`], so a bad argument names itself instead of surfacing as a yt-dlp
+/// usage message three layers down.
+async fn run_video(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+    let url_str = call
+        .get("url")
+        .and_then(Value::as_str)
+        .context("`video` needs a `url` string argument")?;
+    let url = parse_url(url_str)?;
+    let request = yt_dlp::VideoRequest {
+        url: url.to_string(),
+        outtmpl: yt_dlp::resolve_outtmpl(call.get("filename").and_then(Value::as_str))?,
+        format: yt_dlp::validate_format(call.get("format").and_then(Value::as_str))?,
+        playlist: call
+            .get("playlist")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let timeout_secs = call
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(yt_dlp::DEFAULT_TIMEOUT_SECS)
+        .clamp(5, yt_dlp::MAX_TIMEOUT_SECS);
+    let max_bytes = call
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(yt_dlp::DEFAULT_MAX_BYTES)
+        .clamp(1024, yt_dlp::MAX_MAX_BYTES);
+    yt_dlp::run(ctx, &request, timeout_secs, max_bytes).await
 }
 
 async fn run_search(
