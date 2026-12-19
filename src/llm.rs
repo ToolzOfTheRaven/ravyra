@@ -508,6 +508,11 @@ pub struct LiveToolCall {
     pub args_preview: String,
 }
 
+/// True when the text contains any tool-call block marker (closed or not).
+pub fn has_tool_block(content: &str) -> bool {
+    locate_tool_block(content).is_some()
+}
+
 /// Split streaming text into prose (tool blocks removed) and the body of the
 /// first tool block — partial while still streaming, complete once the block
 /// closed. Returns `(prose, Some(body))` when a block is present. Tag-style

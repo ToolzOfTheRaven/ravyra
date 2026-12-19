@@ -474,6 +474,8 @@ impl Worker {
     /// the user cancels, or an error occurs.
     async fn streaming_conversation(&mut self) -> Result<()> {
         let mut empty_visible_replies = 0usize;
+        let mut intermediate_nudges = 0usize;
+        let mut tool_rounds = 0usize;
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -530,6 +532,26 @@ impl Worker {
             }
 
             let Some(call) = turn.tool_call else {
+                // If a tool block was present but unparsable, ask the model to
+                // resend a valid tool call instead of silently dropping the turn.
+                if crate::llm::has_tool_block(&turn.content) && tool_rounds < 200 {
+                    empty_visible_replies += 1;
+                    self.session.push("assistant", &crate::llm::text_without_thinking(&turn.content))?;
+                    if empty_visible_replies > 2 {
+                        let _ = self.events.send(UiEvent::Error(
+                            "model emitted an unparsable tool call repeatedly".to_string(),
+                        ));
+                        return Ok(());
+                    }
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": "SYSTEM_NOTE: Your previous message contained a tool call that could not be parsed. Resend the tool call as a single valid ```tool JSON block, or answer the user directly."
+                    }))?;
+                    let _ = self.events.send(UiEvent::Note(
+                        "model emitted unparsable tool call; requesting retry".to_string(),
+                    ));
+                    continue;
+                }
                 let visible = visible_reply(&turn.content);
                 if visible.trim().is_empty() {
                     empty_visible_replies += 1;
@@ -549,11 +571,32 @@ impl Worker {
                     ));
                     continue;
                 }
+                // Some models stop mid-task with a progress/continuation message
+                // instead of the next tool call or a real final answer. When we've
+                // already done tool work this turn, nudge the model to continue a
+                // few times so the user doesn't have to type "continue".
+                if tool_rounds > 0
+                    && intermediate_nudges < 3
+                    && looks_incomplete_reply(&visible)
+                {
+                    intermediate_nudges += 1;
+                    self.session.push("assistant", &visible)?;
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": "SYSTEM_NOTE: The task is not complete yet. Do not stop with a progress update. Continue now: make the next tool call, or provide the final completed answer."
+                    }))?;
+                    let _ = self.events.send(UiEvent::Note(format!(
+                        "model paused mid-task; requesting continuation ({intermediate_nudges}/3)"
+                    )));
+                    continue;
+                }
                 self.session.push("assistant", &visible)?;
                 let _ = self.events.send(UiEvent::Message { content: visible });
                 return Ok(());
             };
             empty_visible_replies = 0;
+            intermediate_nudges = 0;
+            tool_rounds += 1;
 
             // Persist assistant turn for model context: keep tool block, strip thinking markup.
             // This is critical for the dev loop: the next model call must see the tool
@@ -632,12 +675,26 @@ async fn conversation_loop(
 ) -> Result<()> {
     let never = AtomicBool::new(false);
     let mut empty_visible_replies = 0usize;
+    let mut intermediate_nudges = 0usize;
+    let mut tool_rounds = 0usize;
     let mut gate = CompactionGate::default();
     loop {
         compact_if_needed(client, &never, policy, session, &mut gate, 0).await;
         let turn = client.chat(&session.messages, &never).await?;
 
         let Some(call) = turn.tool_call else {
+            if crate::llm::has_tool_block(&turn.content) && tool_rounds < 200 {
+                empty_visible_replies += 1;
+                session.push("assistant", &crate::llm::text_without_thinking(&turn.content))?;
+                if empty_visible_replies > 2 {
+                    anyhow::bail!("model emitted an unparsable tool call after multiple retries");
+                }
+                session.push_message(json!({
+                    "role": "user",
+                    "content": "SYSTEM_NOTE: Your previous message contained a tool call that could not be parsed. Resend the tool call as a single valid ```tool JSON block, or answer the user directly."
+                }))?;
+                continue;
+            }
             let visible = visible_reply(&turn.content);
             if visible.trim().is_empty() {
                 empty_visible_replies += 1;
@@ -651,11 +708,25 @@ async fn conversation_loop(
                 }))?;
                 continue;
             }
+            // Same mid-task pause guard as the streaming worker: if tools have
+            // already run this turn, don't accept an obvious progress update as
+            // the final answer.
+            if tool_rounds > 0 && intermediate_nudges < 3 && looks_incomplete_reply(&visible) {
+                intermediate_nudges += 1;
+                session.push("assistant", &visible)?;
+                session.push_message(json!({
+                    "role": "user",
+                    "content": "SYSTEM_NOTE: The task is not complete yet. Do not stop with a progress update. Continue now: make the next tool call, or provide the final completed answer."
+                }))?;
+                continue;
+            }
             session.push("assistant", &visible)?;
             println!("{visible}");
             return Ok(());
         };
         empty_visible_replies = 0;
+        intermediate_nudges = 0;
+        tool_rounds += 1;
 
         // Persist assistant turn for model context: keep tool block, strip thinking markup.
         let stored_turn = crate::llm::text_without_thinking(&turn.content)
@@ -754,6 +825,85 @@ fn settle_compaction(
             outcome.note
         ),
     }
+}
+
+/// Heuristic: model produced a visible reply after tool work, but it reads like
+/// a progress update / promise to continue rather than a completed answer.
+/// Conservative by design: only used after at least one tool round and capped.
+fn looks_incomplete_reply(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    // Strong completion signals: don't nudge.
+    let done_markers = [
+        "all done",
+        "done.",
+        "done!",
+        "completed.",
+        "completed!",
+        "finished.",
+        "finished!",
+        "that's it",
+        "that is it",
+        "summary:",
+        "in summary",
+        "here's what i did",
+        "here is what i did",
+        "what i did:",
+        "changes made:",
+        "result:",
+        "results:",
+    ];
+    if done_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    // Explicit continuation/progress cues.
+    let continue_markers = [
+        "let me ",
+        "i'll ",
+        "i will ",
+        "now i ",
+        "next i ",
+        "next, i ",
+        "next step",
+        "continuing",
+        "continue with",
+        "i'm going to",
+        "i am going to",
+        "going to ",
+        "working on",
+        "now let's",
+        "now let us",
+        "let's ",
+        "let us ",
+        "i need to ",
+        "we need to ",
+        "then i ",
+        "after that",
+        "first, ",
+        "second, ",
+        "third, ",
+    ];
+    let has_continue = continue_markers.iter().any(|m| lower.contains(m));
+    let ends_colon = t.ends_with(':');
+    let ends_ellipsis = t.ends_with("...") || t.ends_with('…');
+    let short_progress = t.chars().count() < 280
+        && (lower.starts_with("ok")
+            || lower.starts_with("okay")
+            || lower.starts_with("sure")
+            || lower.starts_with("alright")
+            || lower.starts_with("got it")
+            || lower.starts_with("i see")
+            || lower.starts_with("now")
+            || lower.starts_with("next"));
+
+    // Common "stopped mid task" pattern: short status + promise/next action.
+    (has_continue && (ends_colon || ends_ellipsis || short_progress || t.chars().count() < 500))
+        || (ends_colon && short_progress)
+        || ends_ellipsis
 }
 
 /// Old/new text of a file edit/write, for diff rendering in the TUI.
@@ -1673,6 +1823,17 @@ mod tests {
             "no give-up note: {}",
             outcome.note
         );
+    }
+
+    #[test]
+    fn incomplete_reply_detects_mid_task_pause() {
+        assert!(looks_incomplete_reply("Let me check the tests next."));
+        assert!(looks_incomplete_reply("Now I'll fix the remaining issue:"));
+        assert!(looks_incomplete_reply("Next, I need to update the parser..."));
+        assert!(looks_incomplete_reply("Okay, I see the problem. Let us patch it."));
+        assert!(!looks_incomplete_reply("Done. I fixed the parser and the tests pass."));
+        assert!(!looks_incomplete_reply("All done! Here's what I changed:\n- fixed parser"));
+        assert!(!looks_incomplete_reply("The bug was in anchor_for_block; it now clips bottom overflow."));
     }
 
     #[test]
