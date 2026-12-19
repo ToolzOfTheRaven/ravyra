@@ -60,8 +60,8 @@ TUI-only environment (read directly by `ui/theme.rs`, `ui/glyphs.rs`,
 | `PIXY_PRICE_PER_M`   | unset              | $/1M tokens for the cost readout|
 | `PIXY_CONTEXT_WINDOW`| unset              | explicit context-window override; see below |
 
-**User settings:** `~/.pixy/settings.yaml` stores two profiles, both woven
-into the system prompt via `prompt::system_prompt(&Settings)`:
+**Personas:** `~/.pixy/persona.yaml` stores two profiles, both woven into
+the system prompt via `prompt::system_prompt(&Persona)`:
 - the **user profile**: `user_name`, optional `user_age`, `user_gender`,
   `user_location`, `user_occupation`, `user_interests`;
 - the **pixy profile** (nested `pixy:` block): optional `age`, `gender`,
@@ -69,12 +69,15 @@ into the system prompt via `prompt::system_prompt(&Settings)`:
   to the `DEFAULT_PIXY_*` constants in `prompt.rs` (the classic 22-year-old
   gothic girl from Berlin).
 
-On the first TUI start with a missing name **or** `pixy_setup_done: false`, a
+**Appearance settings:** `~/.pixy/settings.yaml` holds appearance config only
+— today just `theme`. Personas never live there.
+
+On the first TUI start with a missing name **or** `setup_done: false`, a
 two-page persona form (`src/ui/persona.rs`) collects both profiles
 (page 1 = user, page 2 = pixy; Enter saves, Esc skips — the form reappears
 next time, nothing is written). The same form is available any time via the
 `/persona` slash command. One-shot mode never shows the form and falls
-back to `settings::DEFAULT_USER_NAME` + default persona.
+back to `persona::DEFAULT_USER_NAME` + default persona.
 
 **Local model config:** `~/.pixy/models.yaml` stores `base_url`, `model`, and
 `thinking` (`off/low/medium/high/extra high`, with aliases like `hight`,
@@ -86,7 +89,7 @@ into normal replies.
 for the local endpoint, model id and thinking mode; Enter applies it through
 `WorkerCommand::SetModel` (which saves `models.yaml`), Esc cancels. `/persona`
 opens the full two-page profile form (user profile + pixy persona, prefilled
-from `settings.yaml`); Enter commits it to `settings.yaml`, Esc cancels.
+from `persona.yaml`); Enter commits it to `persona.yaml`, Esc cancels.
 `/themes`
 opens a live-preview picker for `Cherry (default)|Purple|Green|Blue|Orange`;
 Enter persists the selection as `Settings.theme` in `settings.yaml`, Esc
@@ -115,11 +118,12 @@ src/
                 application of models.yaml
   models.rs     ModelConfig + ThinkingMode, local-only URL validation,
                 YAML load/save in ~/.pixy/models.yaml
-  prompt.rs     system_prompt(&Settings) template fn (persona + tool rules)
+  prompt.rs     system_prompt(&Persona) template fn (persona + tool rules)
   plan.rs       planning mode: PLAN.md parser (checkbox steps + objective),
                 progress bar/status, `<plan_reminder>` builder, planning
                 instructions; loaded per turn while `/plan on` is active
-  settings.rs   Settings (user + pixy profiles) persisted as settings.yaml
+  persona.rs    Persona (user + pixy profiles) persisted as persona.yaml
+  settings.rs   Settings (appearance config: theme) persisted as settings.yaml
   llm.rs        LlmClient: OpenAI-compatible SSE streaming client,
                 ```tool block extraction, text_without_tool_call,
                 fetch_context_window() + parse_context_window()
@@ -478,7 +482,7 @@ aspirational.
   for reviewing/editing local model settings and previewing/choosing a color;
   Enter saves, arrows/Tab navigate, Esc cancels. They own all keys while open.
   `/persona` opens the same style of editor for the full persona form
-  (`ui/persona.rs`); Enter saves it to `settings.yaml`, Esc cancels.
+  (`ui/persona.rs`); Enter saves it to `persona.yaml`, Esc cancels.
   `/sessions` opens the same style of picker, showing only sessions recorded
   with the current working directory; Enter resumes, arrows navigate, Esc
   cancels. `/sessions list` prints the folder's sessions as a transcript note.
@@ -590,7 +594,7 @@ aspirational.
   load) are injected into the system prompt at session start (`src/memory.rs`),
   but there is no recall/search tool over older entries yet.
 - Persona lives in `prompt.rs`. Its tone, appearance and boundaries come
-  entirely from the user-configured profiles in `settings.yaml` (the defaults
+  entirely from the user-configured profiles in `persona.yaml` (the defaults
   are neutral — nothing explicit is hardcoded); keep the agent-engineering
   rules below the persona text intact when editing.
 

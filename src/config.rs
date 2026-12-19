@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 
 use crate::models::{self, ModelConfig, ThinkingMode, VisionMode};
+use crate::persona::Persona;
 use crate::settings::Settings;
 
 /// Runtime configuration for the harness, resolved from CLI/env.
@@ -19,8 +20,10 @@ pub struct Config {
     pub workdir: PathBuf,
     pub home: PathBuf,
     pub initial_message: Option<String>,
-    /// Durable user profile referenced in the system prompt (settings.yaml).
+    /// Appearance config, persisted in settings.yaml (theme only).
     pub settings: Settings,
+    /// Durable personas referenced in the system prompt (persona.yaml).
+    pub persona: Persona,
 }
 
 impl Config {
@@ -28,7 +31,8 @@ impl Config {
         let home = expand_tilde(&cli.home).context("resolving home directory")?;
         std::fs::create_dir_all(&home).context("creating pixy home directory")?;
         let workdir = std::fs::canonicalize(&cli.workdir).context("resolving workdir")?;
-        let settings = Settings::load(&home).context("loading user settings")?;
+        let settings = Settings::load(&home).context("loading settings")?;
+        let persona = Persona::load(&home).context("loading personas")?;
 
         let default_base = "http://127.0.0.1:8080/v1";
         let default_model = "qwen4-35b-a3b-ud-iq4_xs";
@@ -68,6 +72,7 @@ impl Config {
             home,
             initial_message: cli.message,
             settings,
+            persona,
         })
     }
 
@@ -136,6 +141,7 @@ mod tests {
             home: home.clone(),
             initial_message: None,
             settings: Settings::default(),
+            persona: Persona::default(),
         };
 
         // Explicit On wins even without a probe; the stale probe is cleared.

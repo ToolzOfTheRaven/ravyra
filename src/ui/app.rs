@@ -20,8 +20,8 @@ use super::{glyphs, kitty, markdown, preview, settings_dialog, theme, widgets, w
 use crate::compaction;
 use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
+use crate::persona::Persona;
 use crate::session::{Session, SessionInfo};
-use crate::settings::Settings;
 use widgets::truncate_chars;
 
 /// Events the agent worker sends to the UI.
@@ -1009,19 +1009,19 @@ impl App {
                 InputAction::None
             }
             settings_dialog::DialogAction::Restore(info) => self.restore_session(&info),
-            settings_dialog::DialogAction::Persona(settings) => {
+            settings_dialog::DialogAction::Persona(persona) => {
                 self.dialog = None;
-                self.save_persona(&settings)
+                self.save_persona(&persona)
             }
         }
     }
 
-    /// Persist a submitted persona form to `~/.pixy/settings.yaml`.
-    fn save_persona(&mut self, settings: &Settings) -> InputAction {
-        match settings.save(&self.home) {
+    /// Persist a submitted persona form to `~/.pixy/persona.yaml`.
+    fn save_persona(&mut self, persona: &Persona) -> InputAction {
+        match persona.save(&self.home) {
             Ok(()) => {
                 self.transcript.push(TranscriptItem::Note(
-                    "persona saved to ~/.pixy/settings.yaml (applies from the next session)"
+                    "persona saved to ~/.pixy/persona.yaml (applies from the next session)"
                         .to_string(),
                 ));
             }
@@ -1401,7 +1401,7 @@ impl App {
                 Some(InputAction::None)
             }
             "/persona" => {
-                let stored = crate::settings::Settings::load(&self.home).unwrap_or_default();
+                let stored = crate::persona::Persona::load(&self.home).unwrap_or_default();
                 self.dialog = Some(settings_dialog::SettingsDialog::Persona(
                     super::persona::PersonaForm::new(&stored),
                 ));
@@ -3183,7 +3183,7 @@ plan:    /plan on|off toggles planning mode; while on, PLAN.md in the\n\
          /plan (or /plan status) shows the current progress\n\
 dialogs:  /model opens the local-model form (url, name, thinking) · /themes opens the theme picker\n\
           /persona opens the two-page profile form (your profile + pixy's persona,\n\
-          saved to ~/.pixy/settings.yaml) · /sessions lists saved conversations\n\
+          saved to ~/.pixy/persona.yaml) · /sessions lists saved conversations\n\
           for this folder; Enter resumes the highlighted one\n\
           Enter saves · Esc cancels · arrows/Tab navigate; all show the current values\n\
 shortcut: /model list · /model set <name> · /model url <local-url> · /themes <color>\n\
@@ -4364,9 +4364,9 @@ mod tests {
         ));
         assert!(app.dialog.is_none());
 
-        let settings = crate::settings::Settings::load(&home).expect("saved settings");
-        assert_eq!(settings.user_name.as_deref(), Some("Alex"));
-        assert!(settings.pixy_setup_done);
+        let persona = crate::persona::Persona::load(&home).expect("saved personas");
+        assert_eq!(persona.user_name.as_deref(), Some("Alex"));
+        assert!(persona.setup_done);
     }
 
     #[test]
@@ -4394,8 +4394,8 @@ mod tests {
         ));
         assert!(app.dialog.is_none());
         assert!(
-            !crate::settings::settings_path(&home).exists(),
-            "Esc must not write settings.yaml"
+            !crate::persona::persona_path(&home).exists(),
+            "Esc must not write persona.yaml"
         );
     }
 
@@ -4906,6 +4906,7 @@ mod tests {
             home: home.to_path_buf(),
             initial_message: None,
             settings: crate::settings::Settings::default(),
+            persona: crate::persona::Persona::default(),
         }
     }
 

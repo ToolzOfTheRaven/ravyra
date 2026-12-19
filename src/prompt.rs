@@ -2,12 +2,12 @@
 //!
 //! The persona's *content* — tone, appearance, behavior, interests,
 //! boundaries — comes entirely from the persona profiles stored in
-//! `settings.yaml`; nothing explicit is hardcoded here. The prompt only
+//! `persona.yaml`; nothing explicit is hardcoded here. The prompt only
 //! reinforces *staying in character* and *addressing the human by name*;
 //! how the user configures Pixy is how Pixy behaves. The
 //! agent-engineering tool rules sit below the persona text, intact.
 
-use crate::settings::Settings;
+use crate::persona::Persona;
 
 /// Neutral fallback traits used when the stored `PixyProfile` leaves a field
 /// unset. The defaults say nothing about tone beyond "warm" — the user's
@@ -41,8 +41,8 @@ Rules:
 
 /// The identity block: who Pixy IS, assembled from the stored persona
 /// profile with neutral defaults for anything unset.
-fn identity_block(settings: &Settings) -> String {
-    let profile = &settings.pixy;
+fn identity_block(persona: &Persona) -> String {
+    let profile = &persona.pixy;
     let age = profile.age.unwrap_or(DEFAULT_PIXY_AGE);
     let gender = non_empty(profile.gender.as_deref()).unwrap_or(DEFAULT_PIXY_GENDER);
     let location = non_empty(profile.location.as_deref()).unwrap_or(DEFAULT_PIXY_LOCATION);
@@ -80,14 +80,14 @@ fn config_block() -> String {
 /// The referent block: the one human in the conversation, assembled from
 /// whatever the user profile actually knows. Pixy addresses them by name;
 /// "the user" is not a thing that exists.
-fn referent_block(settings: &Settings) -> String {
-    let name = settings.display_name();
+fn referent_block(persona: &Persona) -> String {
+    let name = persona.display_name();
     let mut sentence = format!("The only person here is {name}, your human");
     let mut extras = Vec::new();
-    if let Some(age) = settings.user_age {
+    if let Some(age) = persona.user_age {
         extras.push(format!("{age} years old"));
     }
-    if let Some(gender) = non_empty(settings.user_gender.as_deref()) {
+    if let Some(gender) = non_empty(persona.user_gender.as_deref()) {
         extras.push(format!("a {gender}"));
     }
     if !extras.is_empty() {
@@ -96,13 +96,13 @@ fn referent_block(settings: &Settings) -> String {
     sentence.push('.');
 
     let mut block = format!("=== THE PERSON IN FRONT OF YOU ===\n{sentence}\n");
-    if let Some(location) = non_empty(settings.user_location.as_deref()) {
+    if let Some(location) = non_empty(persona.user_location.as_deref()) {
         block.push_str(&format!("- {name} lives in {location}.\n"));
     }
-    if let Some(occupation) = non_empty(settings.user_occupation.as_deref()) {
+    if let Some(occupation) = non_empty(persona.user_occupation.as_deref()) {
         block.push_str(&format!("- {name} works as {occupation}.\n"));
     }
-    if let Some(interests) = non_empty(settings.user_interests.as_deref()) {
+    if let Some(interests) = non_empty(persona.user_interests.as_deref()) {
         block.push_str(&format!(
             "- {name} loves {interests}; bring it up when it fits.\n"
         ));
@@ -122,13 +122,13 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 
 /// Build the full system prompt from the stored profiles: persona text
 /// first, tool rules below, intact.
-pub fn system_prompt(settings: &Settings) -> String {
+pub fn system_prompt(persona: &Persona) -> String {
     format!(
         "{}\n\n{}\n\n{}\n\n{}",
-        identity_block(settings),
+        identity_block(persona),
         config_block(),
-        referent_block(settings),
-        TOOL_RULES.replace("{user_name}", settings.display_name())
+        referent_block(persona),
+        TOOL_RULES.replace("{user_name}", persona.display_name())
     )
 }
 
@@ -136,8 +136,8 @@ pub fn system_prompt(settings: &Settings) -> String {
 mod tests {
     use super::*;
 
-    fn settings(name: &str) -> Settings {
-        Settings {
+    fn persona(name: &str) -> Persona {
+        Persona {
             user_name: Some(name.to_string()),
             ..Default::default()
         }
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn interpolates_user_name_as_the_only_referent() {
-        let prompt = system_prompt(&settings("Alex"));
+        let prompt = system_prompt(&persona("Alex"));
         assert!(prompt.contains("The only person here is Alex, your human."));
         assert!(prompt.contains("ask Alex first."));
         assert!(prompt.contains("address Alex by name, directly."));
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn includes_age_and_gender_when_set() {
-        let s = Settings {
+        let s = Persona {
             user_name: Some("Alex".to_string()),
             user_age: Some(30),
             user_gender: Some("male".to_string()),
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn omits_blank_and_missing_details() {
-        let s = Settings {
+        let s = Persona {
             user_name: Some("Jo".to_string()),
             user_location: Some("  ".to_string()),
             user_interests: Some("synthwave".to_string()),
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn keeps_persona_above_tool_rules() {
-        let prompt = system_prompt(&settings("friend"));
+        let prompt = system_prompt(&persona("friend"));
         let identity = prompt.find("=== WHO YOU ARE ===").unwrap();
         let rules = prompt.find("=== YOUR TOOLS ===").unwrap();
         assert!(identity < rules, "persona must stay above the tool rules");
@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn default_persona_when_pixy_profile_unset() {
-        let prompt = system_prompt(&settings("friend"));
+        let prompt = system_prompt(&persona("friend"));
         assert!(prompt.contains("You ARE Pixy — a 22 year old female from Berlin."));
         assert!(prompt.contains("You look chubby, gothic, with black hair and eyeliner."));
         assert!(prompt.contains("you are warm, curious and direct."));
@@ -201,8 +201,8 @@ mod tests {
 
     #[test]
     fn custom_pixy_profile_is_interpolated() {
-        use crate::settings::PixyProfile;
-        let s = Settings {
+        use crate::persona::PixyProfile;
+        let s = Persona {
             user_name: Some("Alex".to_string()),
             pixy: PixyProfile {
                 age: Some(30),
@@ -227,8 +227,8 @@ mod tests {
         // The prompt must not hardcode personality: whatever behavior the
         // user configured appears verbatim, and the config block makes the
         // profile the single source of truth.
-        use crate::settings::PixyProfile;
-        let s = Settings {
+        use crate::persona::PixyProfile;
+        let s = Persona {
             user_name: Some("Alex".to_string()),
             pixy: PixyProfile {
                 behavior: Some("a pirate who only speaks in riddles".to_string()),
@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn internet_policy_allows_git_push_but_routes_everything_else() {
-        let prompt = system_prompt(&settings("Alex"));
+        let prompt = system_prompt(&persona("Alex"));
         assert!(prompt.contains("`git push` is always allowed directly via `bash`"));
         assert!(prompt.contains("embedded Tor client"));
         assert!(prompt.contains("NEVER use `bash` or any other tool for network requests"));
@@ -255,8 +255,8 @@ mod tests {
         // JSON braces in the tool rules are legitimate; only template
         // placeholders count as leaks.
         for s in [
-            settings("Alex"),
-            Settings {
+            persona("Alex"),
+            Persona {
                 user_name: None,
                 ..Default::default()
             },

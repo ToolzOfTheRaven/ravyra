@@ -117,6 +117,7 @@ mod tests {
             home: dir.clone(),
             initial_message: None,
             settings: Settings::default(),
+            persona: crate::persona::Persona::default(),
         };
         (ToolContext::new(config), dir)
     }

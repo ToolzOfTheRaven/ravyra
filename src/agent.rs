@@ -103,7 +103,7 @@ fn system_message(config: &Config) -> Value {
         "role": "system",
         "content": format!(
             "{}\n\nAvailable tools:\n{}{}{}",
-            system_prompt(&config.settings),
+            system_prompt(&config.persona),
             tools::tool_schemas(config),
             memory_note(config),
             image_capability_note(config)
@@ -1713,7 +1713,7 @@ mod tests {
     /// contract-retry path is not what a test is counting.
     const CONTRACT_VALID_SUMMARY: &str = "1. OBJECTIVE: fix the build\n2. ENVIRONMENT: cwd /repo\n3. STATE: nothing done\n4. DECISIONS: none\n5. ERRORS & LESSONS: none\n6. USER FACTS: none\n7. NEXT STEP: continue\n8. OPEN QUESTIONS: none";
 
-    use crate::settings::Settings;
+    use crate::persona::Persona;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1736,7 +1736,8 @@ mod tests {
             workdir: dir.clone(),
             home: dir.clone(),
             initial_message: None,
-            settings: Settings::default(),
+            settings: Default::default(),
+            persona: Persona::default(),
         };
         (config, dir)
     }

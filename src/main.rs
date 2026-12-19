@@ -4,6 +4,7 @@ mod config;
 mod llm;
 mod memory;
 mod models;
+mod persona;
 mod plan;
 mod prompt;
 mod session;

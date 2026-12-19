@@ -13,7 +13,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::settings::{PixyProfile, Settings};
+use crate::persona::{Persona, PixyProfile};
 use crate::ui::{glyphs, textfield::TextField, theme};
 
 /// Number of user-profile fields; everything after them is the pixy page.
@@ -35,7 +35,7 @@ pub enum PersonaFormAction {
     /// Keep showing the form.
     Continue,
     /// The user submitted: the profile is complete and ready to save.
-    Submitted(Box<Settings>),
+    Submitted(Box<Persona>),
     /// The user pressed Esc: keep existing settings, save nothing.
     Skipped,
 }
@@ -73,7 +73,7 @@ pub struct PersonaForm {
 
 impl PersonaForm {
     /// Build the form, prefilled from whatever is already stored.
-    pub fn new(settings: &Settings) -> Self {
+    pub fn new(persona: &Persona) -> Self {
         let text = |value: Option<&str>, max_len: usize, digits_only: bool| {
             FieldValue::Text(TextField::with_digits(
                 value.unwrap_or(""),
@@ -90,17 +90,17 @@ impl PersonaForm {
             options: GENDER_OPTIONS.iter().map(|o| o.to_string()).collect(),
             selected: 0,
         };
-        let pixy = &settings.pixy;
+        let pixy = &persona.pixy;
         let fields = vec![
             Field {
                 label: "name",
                 placeholder: "what should pixy call you? (required)",
-                value: text(settings.user_name.as_deref(), 40, false),
+                value: text(persona.user_name.as_deref(), 40, false),
             },
             Field {
                 label: "age",
                 placeholder: "how old are you? (optional)",
-                value: text(settings.user_age.map(|a| a.to_string()).as_deref(), 3, true),
+                value: text(persona.user_age.map(|a| a.to_string()).as_deref(), 3, true),
             },
             Field {
                 label: "gender",
@@ -108,7 +108,7 @@ impl PersonaForm {
                 value: {
                     let mut choice = gender_choice();
                     if let FieldValue::Choice { selected, .. } = &mut choice {
-                        *selected = gender_selected(settings.user_gender.as_deref());
+                        *selected = gender_selected(persona.user_gender.as_deref());
                     }
                     choice
                 },
@@ -116,17 +116,17 @@ impl PersonaForm {
             Field {
                 label: "location",
                 placeholder: "where do you live? (optional)",
-                value: text(settings.user_location.as_deref(), 40, false),
+                value: text(persona.user_location.as_deref(), 40, false),
             },
             Field {
                 label: "occupation",
                 placeholder: "what do you do? (optional)",
-                value: text(settings.user_occupation.as_deref(), 40, false),
+                value: text(persona.user_occupation.as_deref(), 40, false),
             },
             Field {
                 label: "interests",
                 placeholder: "what do you love? (optional)",
-                value: text(settings.user_interests.as_deref(), 80, false),
+                value: text(persona.user_interests.as_deref(), 80, false),
             },
             // --- page 2: Pixy's own persona ---
             Field {
@@ -278,8 +278,8 @@ impl PersonaForm {
             self.focus = USER_FIELD_COUNT;
             return PersonaFormAction::Continue;
         }
-        match self.build_settings() {
-            Some(settings) => PersonaFormAction::Submitted(Box::new(settings)),
+        match self.build_persona() {
+            Some(persona) => PersonaFormAction::Submitted(Box::new(persona)),
             None => {
                 self.focus = 0;
                 self.error = Some("pixy needs at least a name~".to_string());
@@ -290,7 +290,7 @@ impl PersonaForm {
 
     /// Assemble the profile from the field buffers; `None` when the required
     /// name is blank.
-    fn build_settings(&self) -> Option<Settings> {
+    fn build_persona(&self) -> Option<Persona> {
         let field_text = |i: usize| -> Option<String> {
             match &self.fields[i].value {
                 FieldValue::Text(tf) => {
@@ -317,16 +317,15 @@ impl PersonaForm {
             behavior: field_text(10),
             appearance: field_text(11),
         };
-        Some(Settings {
+        Some(Persona {
             user_name: Some(user_name),
             user_age: field_text(1).and_then(|s| s.parse().ok()),
             user_gender: choice_text(2),
             user_location: field_text(3),
             user_occupation: field_text(4),
             user_interests: field_text(5),
-            theme: None,
             pixy,
-            pixy_setup_done: true,
+            setup_done: true,
         })
     }
 }
@@ -372,7 +371,7 @@ pub fn draw(frame: &mut Frame, area: Rect, form: &PersonaForm) {
     lines.extend(range.map(|i| field_line(&form.fields[i], i == form.focus)));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " stored locally in ~/.pixy/settings.yaml · Esc to skip setup ",
+        " stored locally in ~/.pixy/persona.yaml · Esc to skip setup ",
         theme::reasoning_gutter(),
     )));
     lines.push(Line::from(Span::styled(
@@ -457,7 +456,7 @@ mod tests {
     fn draw_renders_without_panicking() {
         use ratatui::backend::TestBackend;
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test backend");
-        let mut form = PersonaForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Persona::default());
         typed(&mut form, "Alex");
         form.handle_key(KeyCode::Tab); // move focus so all fields render
         terminal
@@ -479,13 +478,13 @@ mod tests {
 
     #[test]
     fn esc_skips_without_saving() {
-        let mut form = PersonaForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Persona::default());
         assert_eq!(form.handle_key(KeyCode::Esc), PersonaFormAction::Skipped);
     }
 
     #[test]
     fn blank_name_blocks_submit_with_error() {
-        let mut form = PersonaForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Persona::default());
         // Tab past every field triggers a submit attempt on the last one.
         next_field(&mut form, 12);
         assert_eq!(form.focus, 0);
@@ -494,7 +493,7 @@ mod tests {
 
     #[test]
     fn tab_on_last_user_field_crosses_to_pixy_page() {
-        let mut form = PersonaForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Persona::default());
         next_field(&mut form, 5); // focus = last user field (interests)
         let action = form.handle_key(KeyCode::Tab);
         assert_eq!(action, PersonaFormAction::Continue);
@@ -504,7 +503,7 @@ mod tests {
 
     #[test]
     fn age_field_rejects_letters_and_caps_length() {
-        let mut form = PersonaForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Persona::default());
         next_field(&mut form, 1); // focus = age
         typed(&mut form, "3ab0");
         let FieldValue::Text(tf) = &form.fields[1].value else {
@@ -521,7 +520,7 @@ mod tests {
 
     #[test]
     fn gender_choice_cycles_and_wraps() {
-        let mut form = PersonaForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Persona::default());
         next_field(&mut form, 2); // focus = gender
         form.handle_key(KeyCode::Right);
         form.handle_key(KeyCode::Right);
@@ -540,8 +539,8 @@ mod tests {
     }
 
     #[test]
-    fn full_submit_builds_settings() {
-        let mut form = PersonaForm::new(&Settings::default());
+    fn full_submit_builds_persona() {
+        let mut form = PersonaForm::new(&Persona::default());
         typed(&mut form, "Alex");
         next_field(&mut form, 1);
         typed(&mut form, "30");
@@ -555,22 +554,22 @@ mod tests {
         typed(&mut form, "synthwave");
         // Tab across the untouched pixy page and submit on its last field.
         let action = next_and_submit(&mut form);
-        let PersonaFormAction::Submitted(settings) = action else {
+        let PersonaFormAction::Submitted(persona) = action else {
             panic!("expected submission, got {action:?}");
         };
-        assert_eq!(settings.user_name.as_deref(), Some("Alex"));
-        assert_eq!(settings.user_age, Some(30));
-        assert_eq!(settings.user_gender.as_deref(), Some("male"));
-        assert_eq!(settings.user_location.as_deref(), Some("Berlin"));
-        assert_eq!(settings.user_occupation.as_deref(), Some("game dev"));
-        assert_eq!(settings.user_interests.as_deref(), Some("synthwave"));
-        assert_eq!(settings.pixy, PixyProfile::default());
-        assert!(settings.pixy_setup_done);
+        assert_eq!(persona.user_name.as_deref(), Some("Alex"));
+        assert_eq!(persona.user_age, Some(30));
+        assert_eq!(persona.user_gender.as_deref(), Some("male"));
+        assert_eq!(persona.user_location.as_deref(), Some("Berlin"));
+        assert_eq!(persona.user_occupation.as_deref(), Some("game dev"));
+        assert_eq!(persona.user_interests.as_deref(), Some("synthwave"));
+        assert_eq!(persona.pixy, PixyProfile::default());
+        assert!(persona.setup_done);
     }
 
     #[test]
     fn pixy_fields_build_into_profile() {
-        let mut form = PersonaForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Persona::default());
         typed(&mut form, "Alex");
         next_field(&mut form, 6); // onto the pixy page
         typed(&mut form, "22"); // age
@@ -585,33 +584,33 @@ mod tests {
         next_field(&mut form, 1);
         typed(&mut form, "gothic");
         let action = form.handle_key(KeyCode::Enter);
-        let PersonaFormAction::Submitted(settings) = action else {
+        let PersonaFormAction::Submitted(persona) = action else {
             panic!("expected submission, got {action:?}");
         };
-        assert_eq!(settings.pixy.age, Some(22));
-        assert_eq!(settings.pixy.gender.as_deref(), Some("male"));
-        assert_eq!(settings.pixy.location.as_deref(), Some("Berlin"));
-        assert_eq!(settings.pixy.interests.as_deref(), Some("neon rain"));
-        assert_eq!(settings.pixy.behavior.as_deref(), Some("calm and dry"));
-        assert_eq!(settings.pixy.appearance.as_deref(), Some("gothic"));
-        assert!(settings.pixy_setup_done);
+        assert_eq!(persona.pixy.age, Some(22));
+        assert_eq!(persona.pixy.gender.as_deref(), Some("male"));
+        assert_eq!(persona.pixy.location.as_deref(), Some("Berlin"));
+        assert_eq!(persona.pixy.interests.as_deref(), Some("neon rain"));
+        assert_eq!(persona.pixy.behavior.as_deref(), Some("calm and dry"));
+        assert_eq!(persona.pixy.appearance.as_deref(), Some("gothic"));
+        assert!(persona.setup_done);
     }
 
     #[test]
     fn gender_skip_stores_none() {
-        let mut form = PersonaForm::new(&Settings::default());
+        let mut form = PersonaForm::new(&Persona::default());
         typed(&mut form, "Jo");
         let action = next_and_submit(&mut form);
-        let PersonaFormAction::Submitted(settings) = action else {
+        let PersonaFormAction::Submitted(persona) = action else {
             panic!("expected submission");
         };
-        assert_eq!(settings.user_gender, None);
-        assert_eq!(settings.user_age, None);
+        assert_eq!(persona.user_gender, None);
+        assert_eq!(persona.user_age, None);
     }
 
     #[test]
-    fn prefills_from_existing_settings() {
-        let existing = Settings {
+    fn prefills_from_existing_persona() {
+        let existing = Persona {
             user_name: Some("Alex".to_string()),
             user_age: Some(30),
             user_gender: Some("female".to_string()),

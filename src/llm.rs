@@ -1459,6 +1459,7 @@ mod tests {
             home: std::env::temp_dir(),
             initial_message: None,
             settings: Default::default(),
+            persona: crate::persona::Persona::default(),
         };
         let client = LlmClient::new(config);
         let ctx = client.fetch_context_window().await;
