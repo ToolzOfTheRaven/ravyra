@@ -31,6 +31,75 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// of the decoded cap so a zip bomb can't run away.
 const GZIP_RAW_MULTIPLIER: usize = 16;
 
+/// What a failed request tells us about *where* it died.
+///
+/// The retry layer needs this distinction. A request that fell over on the way
+/// through the network is worth carrying again on a different circuit; one the
+/// target refused, or that the caller described wrongly, fails identically no
+/// matter which exit delivers it — and burning two more circuits on it only
+/// makes the tool feel slow while hiding the real message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The path failed: the stream never opened, the circuit timed out while
+    /// building, or the relay hung up mid-exchange.
+    Path,
+    /// The exit answered 5xx or 429 — that specific relay is broken, busy, or
+    /// rate-limiting us.
+    Exit,
+    /// The target refused the request or the request itself was malformed.
+    Target,
+}
+
+impl FailureKind {
+    /// Whether a different circuit could plausibly produce a different answer.
+    pub fn is_retryable(self) -> bool {
+        matches!(self, FailureKind::Path | FailureKind::Exit)
+    }
+
+    /// Short label for logs and tool results.
+    pub fn label(self) -> &'static str {
+        match self {
+            FailureKind::Path => "the Tor path failed",
+            FailureKind::Exit => "the Tor exit failed",
+            FailureKind::Target => "the target refused us",
+        }
+    }
+}
+
+/// A failure carrying its [`FailureKind`], so the retry layer can decide from a
+/// typed field instead of pattern-matching an error message.
+#[derive(Debug)]
+pub struct ClassifiedFailure {
+    pub kind: FailureKind,
+    pub detail: String,
+}
+
+impl std::fmt::Display for ClassifiedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for ClassifiedFailure {}
+
+/// Reads the [`FailureKind`] attached to an error, if any.
+///
+/// An unmarked error counts as [`FailureKind::Path`]: anything refused by the
+/// target arrives as a *response* rather than an error, so an error reaching
+/// here almost always means the network path gave out underneath us.
+pub fn classify(error: &anyhow::Error) -> FailureKind {
+    error
+        .downcast_ref::<ClassifiedFailure>()
+        .map_or(FailureKind::Path, |failure| failure.kind)
+}
+
+/// The statuses that blame the *exit* rather than us: a broken relay, or one
+/// rate-limiting the whole Tor range. Both are worth a different exit; a 4xx
+/// verdict about our request is not.
+fn is_exit_failure(status: u16) -> bool {
+    status >= 500 || status == 429
+}
+
 /// A browser fingerprint: user agent plus the headers realistic browsers send.
 pub struct Fingerprint {
     pub user_agent: &'static str,
@@ -97,12 +166,17 @@ pub async fn fetch(
     .await
     {
         Ok(result) => result,
-        Err(_) => bail!(
-            "fetch of {url} timed out after {} s — the target may be slow or the Tor \
-             circuit still building; retry (the next attempt reuses the warm circuit) \
-             or raise the timeout",
-            opts.timeout.as_secs()
-        ),
+        // A timeout is the classic symptom of a circuit that never finished
+        // building or an exit that went dark, so it is tagged as a path failure
+        // and the caller may retry it somewhere else in the network.
+        Err(_) => Err(anyhow::Error::new(ClassifiedFailure {
+            kind: FailureKind::Path,
+            detail: format!(
+                "fetch of {url} timed out after {} s — the target may be slow or the Tor \
+                 circuit still building; the retry uses a fresh circuit, or raise the timeout",
+                opts.timeout.as_secs()
+            ),
+        })),
     }
 }
 
@@ -137,6 +211,28 @@ async fn fetch_with_redirects(
             .await
             .with_context(|| format!("fetching {url} through Tor"))?;
         if !is_redirect(status) {
+            // Tag the failure where we still know the URL and the status, so
+            // the retry layer can tell a broken exit from a target that simply
+            // means no. Both arrive as a response, so without this tag the
+            // caller would have to guess from the error string.
+            if is_exit_failure(status) {
+                return Err(anyhow::Error::new(ClassifiedFailure {
+                    kind: FailureKind::Exit,
+                    detail: format!(
+                        "HTTP {status} from {url} — the Tor exit answered badly; a retry \
+                         may land on a different one"
+                    ),
+                }));
+            }
+            if status >= 400 {
+                return Err(anyhow::Error::new(ClassifiedFailure {
+                    kind: FailureKind::Target,
+                    detail: format!(
+                        "HTTP {status} from {url} — the target refused this request; \
+                         retrying on another circuit would not change its answer"
+                    ),
+                }));
+            }
             return Ok(HttpResponse {
                 status,
                 headers,
@@ -457,4 +553,47 @@ fn gunzip(raw: &[u8], limit: usize) -> Result<Vec<u8>> {
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    #[test]
+    fn exit_failures_are_retryable_on_another_circuit() {
+        assert!(FailureKind::Path.is_retryable());
+        assert!(FailureKind::Exit.is_retryable());
+    }
+
+    #[test]
+    fn target_refusals_are_not_retried() {
+        assert!(!FailureKind::Target.is_retryable());
+    }
+
+    #[test]
+    fn unmarked_errors_count_as_path_failures() {
+        let err = anyhow!("stream to github.com:443 hung up");
+        assert_eq!(classify(&err), FailureKind::Path);
+    }
+
+    #[test]
+    fn a_tagged_failure_keeps_its_kind() {
+        let err = anyhow::Error::new(ClassifiedFailure {
+            kind: FailureKind::Target,
+            detail: "HTTP 403 from example.com".into(),
+        });
+        assert_eq!(classify(&err), FailureKind::Target);
+        assert_eq!(classify(&err).label(), "the target refused us");
+    }
+
+    #[test]
+    fn only_broken_or_rate_limiting_exits_blame_the_exit() {
+        assert!(is_exit_failure(500));
+        assert!(is_exit_failure(503));
+        assert!(is_exit_failure(429));
+        assert!(!is_exit_failure(403));
+        assert!(!is_exit_failure(404));
+        assert!(!is_exit_failure(200));
+    }
 }

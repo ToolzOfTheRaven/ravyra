@@ -22,7 +22,7 @@ pub use connectivity::internet_available;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use url::Url;
 
 use super::ToolContext;
@@ -45,6 +45,9 @@ pub struct TorStatus {
     pub last_result: String,
     /// Total internet requests attempted this process.
     pub requests: u64,
+    /// Circuits this process has thrown away and rebuilt after a network
+    /// failure, so the side panel can show that retries are actually rotating.
+    pub circuit_rotations: u64,
 }
 
 /// Serializes the few tests that mutate the process-wide status snapshot.
@@ -171,15 +174,79 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
             return Err(e);
         }
     };
-    let result = match action {
-        "search" => run_search(&client, call).await,
-        "fetch" => run_fetch(&client, call).await,
-        "download" => run_download(&client, ctx, call).await,
-        "video" => unreachable!("handled above"),
-        _ => unreachable!("action validated above"),
-    };
+    let result = run_on_fresh_circuits(&client, action, ctx, call).await;
     note_result(&result);
     result
+}
+
+/// How many extra circuits one `internet` call may try before giving up.
+///
+/// Two retries is the sweet spot: a single bad exit or a circuit that died
+/// mid-build is usually cleared by the next path, while a target that is down
+/// or refusing us fails the same way everywhere — and a third attempt only
+/// triples the wait before the same message comes back.
+const MAX_CIRCUIT_RETRIES: usize = 2;
+
+/// Backoff before a retry, so we do not hammer a struggling network.
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Runs one action, rebuilding the Tor circuit between attempts when the
+/// failure looks like the network's fault.
+///
+/// The point of the loop is *where* the retry goes, not how many times it
+/// tries. Each attempt after the first uses a handle from [`tor::isolated`],
+/// which shares the client's consensus and caches but carries a fresh
+/// isolation token — so its streams are built over a newly chosen path. A
+/// request that died because one exit hung up, rate-limited us, or never
+/// finished building a circuit gets a genuinely different route instead of the
+/// same broken one.
+///
+/// Failures that blame the target (a 4xx verdict, a malformed URL) are returned
+/// immediately and unrotated: no path in the network can change those, and
+/// burning two circuits on them would bury the real error under retries.
+async fn run_on_fresh_circuits(
+    client: &Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
+    action: &str,
+    ctx: &mut ToolContext,
+    call: &Value,
+) -> Result<Value> {
+    let mut client = Arc::clone(client);
+    for attempt in 0..=MAX_CIRCUIT_RETRIES {
+        let result = match action {
+            "search" => run_search(&client, call).await,
+            "fetch" => run_fetch(&client, call).await,
+            "download" => run_download(&client, ctx, call).await,
+            "video" => unreachable!("handled above"),
+            _ => unreachable!("action validated above"),
+        };
+        let Err(error) = result else {
+            return result;
+        };
+        let kind = http::classify(&error);
+        let last_attempt = attempt == MAX_CIRCUIT_RETRIES;
+        if !kind.is_retryable() || last_attempt {
+            return Err(error);
+        }
+        note_rotation(kind, (attempt + 1) as u64);
+        client = tor::isolated(&client);
+        tokio::time::sleep(RETRY_PAUSE).await;
+    }
+    unreachable!("the loop returns on the last attempt")
+}
+
+/// Record in the side panel that this call is being retried on a new circuit.
+fn note_rotation(kind: http::FailureKind, attempt: u64) {
+    update_status(|s| {
+        s.circuit_rotations = tor::rotations();
+        s.last_result = format!(
+            "retry {attempt}/{} on a fresh circuit ({})", 
+            MAX_CIRCUIT_RETRIES,
+            kind.label()
+        );
+    });
+    eprintln!(
+        "pixy: internet {kind:?} — retrying on a fresh Tor circuit ({attempt}/{MAX_CIRCUIT_RETRIES})"
+    );
 }
 
 /// The `video` action: hand a media URL to yt-dlp over the Tor relay.
@@ -381,5 +448,37 @@ mod tests {
             .expect("fetch example.com");
         assert!(report.status < 500);
         assert!(report.page.markdown.to_lowercase().contains("example"));
+    }
+}
+
+#[cfg(test)]
+mod circuit_rotation_tests {
+    use super::*;
+
+    /// A real Tor client, a real fetch, and a real rotation: proves the retry
+    /// handle is usable and that a fresh isolation really does hand out a new
+    /// client rather than the same one again.
+    #[tokio::test]
+    #[ignore]
+    async fn a_rotated_circuit_is_a_different_client_and_still_reaches_the_network() {
+        let home = std::env::temp_dir().join("pixy-tor-smoke");
+        std::fs::create_dir_all(&home).unwrap();
+        let client = tor::bootstrap(&home).await.expect("bootstrap tor");
+        let before = tor::rotations();
+
+        let rotated = tor::isolated(&client);
+        assert_eq!(tor::rotations(), before + 1, "rotation was not counted");
+        assert!(
+            !Arc::ptr_eq(&client, &rotated),
+            "isolated_client handed back the same client"
+        );
+
+        // The whole point of the rotation: the new handle still works, so a
+        // retry lands somewhere usable instead of being dead on arrival.
+        let url = Url::parse("https://example.com/").unwrap();
+        let report = page::fetch_page(&rotated, url, 60, 512 * 1024)
+            .await
+            .expect("fetch over the rotated circuit");
+        assert!(report.status < 500);
     }
 }

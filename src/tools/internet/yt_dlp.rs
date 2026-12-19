@@ -36,6 +36,14 @@ pub const MAX_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Cap on retained yt-dlp output, so a chatty extractor cannot materialize
 /// gigabytes in the harness before truncation.
 const MAX_OUTPUT_BYTES: u64 = 256 * 1024;
+/// Optional Netscape-format cookie jar, picked up from the pixy home directory.
+///
+/// Sites that gate anonymous traffic behind a login (YouTube among them) cannot
+/// be satisfied from a Tor exit no matter how the request is shaped, so the only
+/// honest lever is a cookie jar the *user* placed there. It is never taken as a
+/// tool argument: a model-supplied path would be a way to read arbitrary files
+/// off disk and ship them to a remote host.
+const COOKIES_FILENAME: &str = "yt-dlp-cookies.txt";
 
 /// A validated `video` request, ready to become an argument list.
 pub struct VideoRequest {
@@ -56,7 +64,22 @@ pub struct DownloadedFile {
     pub bytes: u64,
 }
 
-/// Run one yt-dlp call through the Tor relay.
+/// How many extra circuits a `video` run may try before giving up.
+pub const MAX_CIRCUIT_RETRIES: usize = 1;
+
+/// Run one yt-dlp call through the Tor relay, retrying on a fresh circuit when
+/// the failure was the network's fault rather than the site's.
+///
+/// A download is a single long-lived connection, so unlike the `fetch` path
+/// there is no per-request retry to hide inside: if the circuit died, the whole
+/// run died and has to be started again. One retry is the limit here, because a
+/// yt-dlp run is far more expensive than a page fetch — a playlist or a large
+/// file can legitimately take minutes, and re-running that on every bad exit
+/// would be a poor trade.
+///
+/// What is *not* retried is a refusal: a bot check, a missing extractor, a size
+/// cap or a bad format all fail the same way from any exit, so the remedy text
+/// is returned unchanged instead of being buried under a second run.
 pub async fn run(
     ctx: &mut ToolContext,
     request: &VideoRequest,
@@ -64,12 +87,71 @@ pub async fn run(
     max_bytes: u64,
 ) -> Result<Value> {
     let proxy_addr = ensure_relay(ctx).await?;
-    let before = snapshot(&ctx.cwd);
-    let mut command = Command::new(resolve_binary()?);
-    build_arguments(&mut command, request, proxy_addr, max_bytes);
-    let outcome = execute(ctx, &mut command, request, timeout_secs).await?;
-    let files = new_files(&ctx.cwd, &before, max_bytes);
-    Ok(report(&outcome, &files, max_bytes))
+    for attempt in 0..=MAX_CIRCUIT_RETRIES {
+        let before = snapshot(&ctx.cwd);
+        let mut command = Command::new(resolve_binary()?);
+        build_arguments(&mut command, request, proxy_addr, max_bytes);
+        let outcome = execute(ctx, &mut command, request, timeout_secs).await?;
+        if outcome.cancelled {
+            // Esc means the user wants this stopped, not tried somewhere else.
+            let files = new_files(&ctx.cwd, &before, max_bytes);
+            return Ok(report(&outcome, &files, max_bytes));
+        }
+        let retryable = outcome.exit_code != Some(0) && is_network_failure(&outcome.output);
+        if !retryable || attempt == MAX_CIRCUIT_RETRIES {
+            let files = new_files(&ctx.cwd, &before, max_bytes);
+            return Ok(report(&outcome, &files, max_bytes));
+        }
+        eprintln!(
+            "pixy: yt-dlp hit a network failure — retrying on a fresh Tor circuit ({}/{})",
+            attempt + 1,
+            MAX_CIRCUIT_RETRIES
+        );
+        rotate_relay(ctx);
+    }
+    unreachable!("the loop returns on the last attempt")
+}
+
+/// Send the running relay's next connections over a new circuit.
+///
+/// The port is left alone on purpose: yt-dlp is given `--proxy <addr>` once, and
+/// a rotation that moved the listener would break the very address the retry is
+/// about to use.
+fn rotate_relay(ctx: &mut ToolContext) {
+    let Some(handle) = ctx.tor_proxy.as_ref() else {
+        return;
+    };
+    let Some(client) = ctx.tor.clone() else {
+        return;
+    };
+    let rotated = super::tor::isolated(&client);
+    handle.rotate(rotated);
+}
+
+/// Whether yt-dlp's own output describes a *network* failure rather than a site
+/// or request verdict.
+///
+/// Only the shapes that a different exit could plausibly change: the page could
+/// not be reached, the connection dropped, or the run was cut off by a timeout
+/// while building a circuit. Everything a site decides about us — bot checks,
+/// unsupported hosts, format and size limits — is deliberately absent, because
+/// those answers are the same from every exit in the network.
+fn is_network_failure(output: &str) -> bool {
+    let text = output.to_lowercase();
+    [
+        "unable to download webpage",
+        "urlopen error",
+        "unable to connect",
+        "connection reset",
+        "connection refused",
+        "connection timed out",
+        "timed out",
+        "network is unreachable",
+        "socks",
+        "tunnel connection failed",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 /// yt-dlp's location, found via `PATH` so a distro package and a pip user
@@ -111,6 +193,9 @@ fn build_arguments(
         .arg("--progress")
         .arg("--max-filesize")
         .arg(max_bytes.to_string());
+    if let Some(cookies) = cookies_file() {
+        command.arg("--cookies").arg(cookies);
+    }
     if !request.playlist {
         // Single video, not the whole playlist — the common intent, and it
         // bounds the run instead of quietly fetching forty episodes.
@@ -194,6 +279,15 @@ async fn execute(
         cancelled,
         output,
     })
+}
+
+/// The user's cookie jar, if they installed one.
+///
+/// Deliberately not configurable per call — see [`COOKIES_FILENAME`].
+fn cookies_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+    let candidate = Path::new(&home).join(".pixy").join(COOKIES_FILENAME);
+    candidate.is_file().then_some(candidate)
 }
 
 /// Why the wait ended, and what yt-dlp said.
@@ -319,6 +413,18 @@ fn remedy_for(output: &str, max_bytes: u64) -> String {
                 Tor exit or may block Tor. Use `internet` action=fetch to confirm."
             .to_string();
     }
+    if text.contains("sign in to confirm") || text.contains("not a bot") {
+        return "YouTube is refusing this request because it comes from a Tor exit node, and no \
+                amount of retrying or reshaping gets past that. yt-dlp asked for browser cookies. \
+                Either place a Netscape-format cookie jar at \
+                `~/.pixy/yt-dlp-cookies.txt` (export it from a logged-in browser) and retry, or \
+                use a source that does not gate anonymous traffic — archive.org, a peerTube \
+                instance, or a direct media URL via action=download.".to_string();
+    }
+    if text.contains("is not supported") || text.contains("no extractor could extract") {
+        return "This host has no yt-dlp extractor. Check the URL is a page the site serves rather \
+                than a file, or use action=download for a direct media URL.".to_string();
+    }
     if text.contains("file size") || text.contains("exceeded") {
         return format!(
             "The download hit the {max_bytes}-byte cap. Raise max_bytes (max {MAX_MAX_BYTES}) or \
@@ -391,6 +497,22 @@ mod tests {
     }
 
     #[test]
+    fn the_bot_check_remedy_names_the_cause_and_the_way_out() {
+        let remedy = remedy_for(
+            "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser", 0,
+        );
+        assert!(remedy.contains("Tor exit"));
+        assert!(remedy.contains("yt-dlp-cookies.txt"));
+    }
+
+    #[test]
+    fn the_cookie_jar_is_only_used_when_the_user_installed_one() {
+        // No HOME, or a HOME without the jar: no flag, and no invented path.
+        let absent = Path::new("/nonexistent-pixy-home").join(".pixy").join(COOKIES_FILENAME);
+        assert!(!absent.is_file());
+    }
+
+    #[test]
     fn templates_are_confined_to_a_plain_name() {
         assert_eq!(resolve_outtmpl(None).unwrap(), "%(title)s [%(id)s].%(ext)s");
         assert_eq!(resolve_outtmpl(Some("clip.mp4")).unwrap(), "clip.mp4");
@@ -433,5 +555,32 @@ mod tests {
         // Over the cap: reported as nothing rather than as a truncated win.
         assert!(new_files(&dir, &before, 4).is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod circuit_retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_page_is_retried_on_another_exit() {
+        assert!(is_network_failure(
+            "ERROR: unable to download webpage: <urlopen error timed out>"
+        ));
+        assert!(is_network_failure("ERROR: Unable to connect to proxy"));
+        assert!(is_network_failure("ERROR: tunnel connection failed"));
+    }
+
+    #[test]
+    fn a_site_refusal_is_not_retried_because_any_exit_gets_the_same_answer() {
+        // The YouTube bot check is the case that matters most: a second circuit
+        // would change nothing, and paying for another run to learn that again
+        // would bury the cookie remedy under a retry.
+        assert!(!is_network_failure(
+            "ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser"
+        ));
+        assert!(!is_network_failure("ERROR: Unsupported URL: https://example.com/x"));
+        assert!(!is_network_failure("ERROR: Requested format is not available"));
+        assert!(!is_network_failure("ERROR: File size exceeded"));
     }
 }

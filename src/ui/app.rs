@@ -1886,6 +1886,7 @@ impl App {
                     tor_last_target: &tor.last_target,
                     tor_last_result: &tor.last_result,
                     tor_requests: tor.requests,
+                    tor_rotations: tor.circuit_rotations,
                 },
             );
         }

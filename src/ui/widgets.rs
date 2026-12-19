@@ -79,6 +79,8 @@ pub struct SidePanelInfo<'a> {
     pub tor_last_target: &'a str,
     pub tor_last_result: &'a str,
     pub tor_requests: u64,
+    /// Circuits thrown away and rebuilt after a network failure this process.
+    pub tor_rotations: u64,
 }
 
 /// Draw the right-side info panel: model/context details and connection status
@@ -192,6 +194,14 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
             label("reqs: "),
             value(info.tor_requests.to_string()),
         ]));
+        // Only worth a line once something actually rotated: a permanent "0"
+        // would advertise retry machinery that is simply unused.
+        if info.tor_rotations > 0 {
+            lines.push(Line::from(vec![
+                label("rotations: "),
+                value(info.tor_rotations.to_string()),
+            ]));
+        }
         if !info.tor_last_action.is_empty() {
             lines.push(Line::from(vec![
                 label("last: "),
@@ -742,6 +752,7 @@ mod tests {
             tor_last_target: "",
             tor_last_result: "",
             tor_requests: 0,
+            tor_rotations: 0,
         }
     }
 
@@ -778,6 +789,26 @@ mod tests {
             !text.contains("Offline Mode"),
             "offline label leaked: {text}"
         );
+    }
+
+    #[test]
+    fn side_panel_hides_rotations_until_a_circuit_was_actually_rotated() {
+        // A permanent "rotations: 0" would advertise retry machinery the
+        // session never used, so the line must stay absent until it matters.
+        let text = side_panel_text(&sample_info(false));
+        assert!(
+            !text.contains("rotations"),
+            "rotation line leaked at zero: {text}"
+        );
+
+        let mut rotated = sample_info(false);
+        rotated.tor_rotations = 2;
+        let text = side_panel_text(&rotated);
+        assert!(
+            text.contains("rotations"),
+            "missing rotation line: {text}"
+        );
+        assert!(text.contains('2'), "missing rotation count: {text}");
     }
 
     #[test]
