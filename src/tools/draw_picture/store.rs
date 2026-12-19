@@ -1180,7 +1180,15 @@ impl DrawingStore {
     fn act_outline(&mut self, params: &Value) -> Result<DrawOutput> {
         let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
         let canvas = self.begin_paint(params)?;
-        let color = Self::color_or_fail(canvas, params, "color", None)?;
+        // The tool description lists `color2` as the outline target but never
+        // mentions `color`, so a caller following the docs verbatim gets a bare
+        // "needs 'color'". Name both roles instead.
+        let color = Self::color_or_fail(canvas, params, "color", None).map_err(|error| {
+            anyhow!(
+                "{error} — for outline, 'color' is the line to draw and 'color2' is the colour \
+                 to trace around (omit 'color2' to trace around all non-background content)"
+            )
+        })?;
         let target = Self::optional_color(canvas, params, "color2")?;
         let tolerance = clamp(optional_number(params, "tolerance", 0.0)?, 0.0, 255.0);
         let thickness = optional_number(params, "thickness", 1.0)?
@@ -1440,17 +1448,19 @@ impl DrawingStore {
         let mode = Symmetry::parse(params["mode"].as_str().unwrap_or(""))?;
         canvas.symmetry = mode;
         let explanation = match mode {
-            Symmetry::Off => "symmetry off",
+            Symmetry::Off => "symmetry off — every stroke is drawn once, no mirroring",
             Symmetry::X => "mirroring across the vertical center line (left <-> right)",
             Symmetry::Y => "mirroring across the horizontal center line (top <-> bottom)",
             Symmetry::Xy => "mirroring both axes (4-way)",
         };
-        Ok(DrawOutput::text(
-            format!(
-                "{explanation} — all following strokes mirror automatically until symmetry off"
-            ),
-            json!({"action": "symmetry", "mode": mode.name()}),
-        ))
+        // Only the mirroring modes carry the follow-up warning; repeating it on
+        // `off` contradicted the mode it was reporting.
+        let message = if mode == Symmetry::Off {
+            explanation.to_string()
+        } else {
+            format!("{explanation} — all following strokes mirror automatically until symmetry off")
+        };
+        Ok(DrawOutput::text(message, json!({"action": "symmetry", "mode": mode.name()})))
     }
 
     // --- palette registry ---------------------------------------------------
@@ -1630,6 +1640,32 @@ impl DrawingStore {
 
     fn act_pick(&mut self, params: &Value) -> Result<DrawOutput> {
         let canvas = self.ensure_canvas()?;
+        // `points` is advertised in the tool description, so it has to mean
+        // "sample these pixels" rather than being silently dropped in favour of
+        // a whole-canvas average.
+        if let Some(points) = params["points"].as_array().filter(|points| !points.is_empty()) {
+            let mut samples = Vec::with_capacity(points.len());
+            for (index, point) in points.iter().enumerate() {
+                let pair = point.as_array().filter(|pair| pair.len() >= 2).ok_or_else(|| {
+                    anyhow!("pick point {} must be [x, y] (got {point})", index + 1)
+                })?;
+                let x = coerce_number(&pair[0])
+                    .ok_or_else(|| anyhow!("pick point {} needs a numeric x", index + 1))?;
+                let y = coerce_number(&pair[1])
+                    .ok_or_else(|| anyhow!("pick point {} needs a numeric y", index + 1))?;
+                let (x, y) = (x.round() as i32, y.round() as i32);
+                let color = canvas
+                    .get_pixel(x, y)
+                    .ok_or_else(|| anyhow!("pick point {} ({x},{y}) is outside the canvas", index + 1))?;
+                samples.push(json!({"x": x, "y": y, "color": format_color_full(color)}));
+            }
+            let text = samples
+                .iter()
+                .map(|s| format!("pick ({},{}) = {}", s["x"], s["y"], s["color"]))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(DrawOutput::text(text, json!({"action":"pick","samples":samples})));
+        }
         if params.get("x").is_some()
             && params.get("y").is_some()
             && params.get("w").is_none()
@@ -2229,6 +2265,98 @@ mod tests {
     }
 
     #[test]
+    fn rect_paints_the_region_it_names() {
+        // Regression: fill_rect used `left` as the start bound of BOTH loops, so
+        // the row loop walked x and the column loop walked x again. Any rect with
+        // x != y painted the wrong region, and x > y painted nothing at all.
+        let mut store = store();
+        store
+            .run(&json!({"action":"new","width":64,"height":64,"background":"#000000"}))
+            .unwrap();
+
+        // x > y (the case that used to return 0px) and x < y (used to be skewed).
+        for (x, y, w, h) in [(40, 8, 16, 12), (8, 40, 12, 16), (20, 20, 10, 10)] {
+            store
+                .run(&json!({
+                    "action":"rect","x":x,"y":y,"w":w,"h":h,"filled":true,"color":"#ff0000"
+                }))
+                .unwrap();
+            let canvas = store.canvas.as_ref().unwrap();
+            for py in y..y + h {
+                for px in x..x + w {
+                    let index = (py as usize * canvas.width + px as usize) * 4;
+                    assert_eq!(
+                        &canvas.data[index..index + 3],
+                        &[255, 0, 0],
+                        "pixel ({px},{py}) of rect ({x},{y}) {w}x{h} was not painted"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rect_clips_to_the_canvas_instead_of_wrapping() {
+        let mut store = store();
+        store
+            .run(&json!({"action":"new","width":32,"height":32,"background":"#000000"}))
+            .unwrap();
+        let result = store
+            .run(&json!({
+                "action":"rect","x":28,"y":28,"w":20,"h":20,"filled":true,"color":"#00ff00"
+            }))
+            .unwrap();
+        // Only the 4x4 overlap with the canvas may report as painted.
+        assert_eq!(result.details["painted"], 16);
+    }
+
+    #[test]
+    fn shadow_casts_from_the_artwork_on_any_background() {
+        // Regression: the silhouette was derived from the background colour, so
+        // art sitting on a contrasting surface produced no shadow at all and
+        // reported 0px with no warning.
+        let mut store = store();
+        store
+            .run(&json!({"action":"new","width":64,"height":64,"background":"#ff00ff"}))
+            .unwrap();
+        store
+            .run(&json!({
+                "action":"rect","x":10,"y":10,"w":20,"h":20,"filled":true,"color":"#0000ff"
+            }))
+            .unwrap();
+        let result = store
+            .run(&json!({
+                "action":"shadow","x":6,"y":6,"color":"#000000","opacity":0.5,"softness":2
+            }))
+            .unwrap();
+        let painted = result.details["painted"].as_i64().unwrap();
+        assert!(
+            painted > 0,
+            "shadow painted {painted}px — a blue rect on magenta should cast one"
+        );
+    }
+
+    #[test]
+    fn pick_samples_the_points_it_is_given() {
+        // Regression: `points` was documented but silently ignored, so every
+        // call returned a whole-canvas average.
+        let mut store = store();
+        store
+            .run(&json!({"action":"new","width":16,"height":16,"background":"#000000"}))
+            .unwrap();
+        store
+            .run(&json!({"action":"rect","x":0,"y":0,"w":8,"h":8,"filled":true,"color":"#ff0000"}))
+            .unwrap();
+        let result = store
+            .run(&json!({"action":"pick","points":[[2,2],[12,12]]}))
+            .unwrap();
+        let samples = result.details["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0]["color"], "#ff0000");
+        assert_eq!(samples[1]["color"], "#000000");
+    }
+
+    #[test]
     fn pick_reports_exact_and_average_colors() {
         let mut store = store();
         store
@@ -2715,4 +2843,24 @@ mod tests {
         assert!(out.text.contains("ignored w/h"), "{}", out.text);
         assert!(out.text.contains("CENTER"), "{}", out.text);
     }
+#[test]
+fn original_probing_session_geometry() {
+    // The exact rects from the original probing session, which reported
+    // 8000 / 0 / 6000 / 18000 px for identical 100x80 rects.
+    let mut store = store();
+    store.run(&json!({"action":"new","width":512,"height":512,"background":"#101018"})).unwrap();
+    for (i, (x, y)) in [(20,20),(140,20),(140,120),(20,120)].iter().enumerate() {
+        let r = store.run(&json!({"action":"rect","x":x,"y":y,"w":100,"h":80,"filled":true,"color":"#00ff00"})).unwrap();
+        assert_eq!(r.details["painted"], 8000, "rect {i} at ({x},{y}) painted {} px", r.details["painted"]);
+    }
+    let canvas = store.canvas.as_ref().unwrap();
+    let green = canvas
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[1] > 200 && p[0] < 50)
+        .count();
+    assert_eq!(green, 32000, "expected 4 rects x 8000px, got {green}");
+}
 }
