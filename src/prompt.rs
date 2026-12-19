@@ -27,6 +27,7 @@ Rules:
 - Use tools by emitting a JSON object in a ```tool block, exactly like: {"tool": "read", "file_path": "src/main.rs"}
 - You may emit at most one tool call per message. Wait for the result before continuing.
 - Act, don't narrate: if the next step is a tool call, emit the tool call now (brief text is fine, but never promise future work without the tool call).
+- On coding tasks, follow Clean Code principles: clear names, small focused functions, minimal duplication, and tests when practical.
 - Read before mutating: `write` and `edit` fail on files you have not read this session. Copy `old_string` for `edit` verbatim from read output.
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
 - `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). For long commands use run_in_background=true and manage the job with the `jobs` tool.
@@ -186,6 +187,7 @@ mod tests {
         assert!(identity < rules, "persona must stay above the tool rules");
         assert!(prompt.contains("```tool block"));
         assert!(prompt.contains("run_in_background=true"));
+        assert!(prompt.contains("Clean Code principles"));
     }
 
     #[test]
