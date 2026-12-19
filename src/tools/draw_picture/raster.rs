@@ -1379,10 +1379,7 @@ pub fn drop_shadow(
 fn content_mask(canvas: &Canvas) -> Vec<u8> {
     let mut mask = vec![0u8; canvas.width * canvas.height];
     for (index, pixel) in canvas.data.as_chunks::<4>().0.iter().enumerate() {
-        if !colors_equal(
-            [pixel[0], pixel[1], pixel[2], pixel[3]],
-            canvas.background,
-        ) {
+        if !colors_equal([pixel[0], pixel[1], pixel[2], pixel[3]], canvas.background) {
             mask[index] = 1;
         }
     }

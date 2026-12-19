@@ -1460,7 +1460,10 @@ impl DrawingStore {
         } else {
             format!("{explanation} — all following strokes mirror automatically until symmetry off")
         };
-        Ok(DrawOutput::text(message, json!({"action": "symmetry", "mode": mode.name()})))
+        Ok(DrawOutput::text(
+            message,
+            json!({"action": "symmetry", "mode": mode.name()}),
+        ))
     }
 
     // --- palette registry ---------------------------------------------------
@@ -1643,20 +1646,26 @@ impl DrawingStore {
         // `points` is advertised in the tool description, so it has to mean
         // "sample these pixels" rather than being silently dropped in favour of
         // a whole-canvas average.
-        if let Some(points) = params["points"].as_array().filter(|points| !points.is_empty()) {
+        if let Some(points) = params["points"]
+            .as_array()
+            .filter(|points| !points.is_empty())
+        {
             let mut samples = Vec::with_capacity(points.len());
             for (index, point) in points.iter().enumerate() {
-                let pair = point.as_array().filter(|pair| pair.len() >= 2).ok_or_else(|| {
-                    anyhow!("pick point {} must be [x, y] (got {point})", index + 1)
-                })?;
+                let pair = point
+                    .as_array()
+                    .filter(|pair| pair.len() >= 2)
+                    .ok_or_else(|| {
+                        anyhow!("pick point {} must be [x, y] (got {point})", index + 1)
+                    })?;
                 let x = coerce_number(&pair[0])
                     .ok_or_else(|| anyhow!("pick point {} needs a numeric x", index + 1))?;
                 let y = coerce_number(&pair[1])
                     .ok_or_else(|| anyhow!("pick point {} needs a numeric y", index + 1))?;
                 let (x, y) = (x.round() as i32, y.round() as i32);
-                let color = canvas
-                    .get_pixel(x, y)
-                    .ok_or_else(|| anyhow!("pick point {} ({x},{y}) is outside the canvas", index + 1))?;
+                let color = canvas.get_pixel(x, y).ok_or_else(|| {
+                    anyhow!("pick point {} ({x},{y}) is outside the canvas", index + 1)
+                })?;
                 samples.push(json!({"x": x, "y": y, "color": format_color_full(color)}));
             }
             let text = samples
@@ -1664,7 +1673,10 @@ impl DrawingStore {
                 .map(|s| format!("pick ({},{}) = {}", s["x"], s["y"], s["color"]))
                 .collect::<Vec<_>>()
                 .join("\n");
-            return Ok(DrawOutput::text(text, json!({"action":"pick","samples":samples})));
+            return Ok(DrawOutput::text(
+                text,
+                json!({"action":"pick","samples":samples}),
+            ));
         }
         if params.get("x").is_some()
             && params.get("y").is_some()
@@ -2843,24 +2855,33 @@ mod tests {
         assert!(out.text.contains("ignored w/h"), "{}", out.text);
         assert!(out.text.contains("CENTER"), "{}", out.text);
     }
-#[test]
-fn original_probing_session_geometry() {
-    // The exact rects from the original probing session, which reported
-    // 8000 / 0 / 6000 / 18000 px for identical 100x80 rects.
-    let mut store = store();
-    store.run(&json!({"action":"new","width":512,"height":512,"background":"#101018"})).unwrap();
-    for (i, (x, y)) in [(20,20),(140,20),(140,120),(20,120)].iter().enumerate() {
-        let r = store.run(&json!({"action":"rect","x":x,"y":y,"w":100,"h":80,"filled":true,"color":"#00ff00"})).unwrap();
-        assert_eq!(r.details["painted"], 8000, "rect {i} at ({x},{y}) painted {} px", r.details["painted"]);
+    #[test]
+    fn original_probing_session_geometry() {
+        // The exact rects from the original probing session, which reported
+        // 8000 / 0 / 6000 / 18000 px for identical 100x80 rects.
+        let mut store = store();
+        store
+            .run(&json!({"action":"new","width":512,"height":512,"background":"#101018"}))
+            .unwrap();
+        for (i, (x, y)) in [(20, 20), (140, 20), (140, 120), (20, 120)]
+            .iter()
+            .enumerate()
+        {
+            let r = store.run(&json!({"action":"rect","x":x,"y":y,"w":100,"h":80,"filled":true,"color":"#00ff00"})).unwrap();
+            assert_eq!(
+                r.details["painted"], 8000,
+                "rect {i} at ({x},{y}) painted {} px",
+                r.details["painted"]
+            );
+        }
+        let canvas = store.canvas.as_ref().unwrap();
+        let green = canvas
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1] > 200 && p[0] < 50)
+            .count();
+        assert_eq!(green, 32000, "expected 4 rects x 8000px, got {green}");
     }
-    let canvas = store.canvas.as_ref().unwrap();
-    let green = canvas
-        .data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|p| p[1] > 200 && p[0] < 50)
-        .count();
-    assert_eq!(green, 32000, "expected 4 rects x 8000px, got {green}");
-}
 }

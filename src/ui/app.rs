@@ -4330,13 +4330,11 @@ mod tests {
             cancelled: false,
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
-        let settle = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
-            loop {
-                let mut frame = terminal.get_frame();
-                app.render(&mut frame);
-                if !app.is_animating() {
-                    return;
-                }
+        let settle = |app: &mut App, terminal: &mut Terminal<TestBackend>| loop {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                return;
             }
         };
         settle(&mut app, &mut terminal);
@@ -4400,13 +4398,11 @@ mod tests {
             cancelled: false,
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
-        let settle = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
-            loop {
-                let mut frame = terminal.get_frame();
-                app.render(&mut frame);
-                if !app.is_animating() {
-                    return;
-                }
+        let settle = |app: &mut App, terminal: &mut Terminal<TestBackend>| loop {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                return;
             }
         };
         settle(&mut app, &mut terminal);
