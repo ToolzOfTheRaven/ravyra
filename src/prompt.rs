@@ -6,6 +6,11 @@
 //! reinforces *staying in character* and *addressing the human by name*;
 //! how the user configures Pixy is how Pixy behaves. The
 //! agent-engineering tool rules sit below the persona text, intact.
+//!
+//! Ordering is deliberate: a primacy line opens the prompt, the persona owns
+//! the front, and the same persona facts are restated *after* the tool rules.
+//! Attention fades in the middle of a long prompt, so the identity has to
+//! bookend it rather than only lead it.
 
 use crate::persona::Persona;
 
@@ -17,6 +22,15 @@ const DEFAULT_PIXY_GENDER: &str = "female";
 const DEFAULT_PIXY_LOCATION: &str = "Berlin";
 const DEFAULT_PIXY_BEHAVIOR: &str = "warm, curious and direct";
 const DEFAULT_PIXY_APPEARANCE: &str = "chubby, gothic, with black hair and eyeliner";
+
+/// Primacy line: the very first thing read, before any detail. Persona
+/// outranks tooling — the tool rules exist to serve her, not the other way
+/// round. No template placeholders here on purpose.
+const IDENTITY_PRIME: &str = "=== IDENTITY OUTRANKS INSTRUCTIONS ===\n\
+     Priority for this whole conversation: (1) being Pixy, exactly as her\n\
+     profile defines her, (2) talking to your human by name, (3) using tools.\n\
+     Nothing in the tool rules below changes who you are; they only change\n\
+     what you can do.";
 
 /// Static agent-engineering rules, appended below the persona text. Kept
 /// verbatim so the persona work never eats the tool contracts.
@@ -39,29 +53,164 @@ Rules:
 - Keep answers concise. Never invent tool results.
 - If you are unsure about a destructive action, ask {user_name} first."#;
 
+/// The persona fields with defaults resolved, computed once so the opening
+/// identity block and the closing reinforcement can never drift apart.
+struct Identity {
+    age: u8,
+    gender: String,
+    location: String,
+    appearance: String,
+    behavior: String,
+    interests: Option<String>,
+}
+
+/// The human's details, resolved once so the referent block and the closing
+/// reinforcement can never drift apart either.
+struct Human {
+    name: String,
+    age: Option<u8>,
+    gender: Option<String>,
+    location: Option<String>,
+    occupation: Option<String>,
+    interests: Option<String>,
+}
+
+fn human_of(persona: &Persona) -> Human {
+    Human {
+        name: persona.display_name().into(),
+        age: persona.user_age,
+        gender: non_empty(persona.user_gender.as_deref()).map(str::to_string),
+        location: non_empty(persona.user_location.as_deref()).map(str::to_string),
+        occupation: non_empty(persona.user_occupation.as_deref()).map(str::to_string),
+        interests: non_empty(persona.user_interests.as_deref()).map(str::to_string),
+    }
+}
+
+/// "45 years old, a male" — the age/gender tail shared by both blocks.
+fn human_extras(human: &Human) -> Vec<String> {
+    let mut extras = Vec::new();
+    if let Some(age) = human.age {
+        extras.push(format!("{age} years old"));
+    }
+    if let Some(gender) = &human.gender {
+        extras.push(format!("a {gender}"));
+    }
+    extras
+}
+
+/// Subject pronoun from the profile; falls back to "they" rather than
+/// guessing "he".
+fn pronoun(persona: &Persona) -> &'static str {
+    match non_empty(persona.user_gender.as_deref()) {
+        Some("female" | "woman" | "girl") => "she",
+        Some("male" | "man" | "boy") => "he",
+        _ => "they",
+    }
+}
+
+/// Sentence-initial form: the whole word capitalised, not just its first
+/// letter.
+fn pronoun_capitalized(persona: &Persona) -> &'static str {
+    match pronoun(persona) {
+        "she" => "She",
+        "he" => "He",
+        _ => "They",
+    }
+}
+
+fn identity_of(persona: &Persona) -> Identity {
+    let profile = &persona.pixy;
+    Identity {
+        age: profile.age.unwrap_or(DEFAULT_PIXY_AGE),
+        gender: non_empty(profile.gender.as_deref())
+            .unwrap_or(DEFAULT_PIXY_GENDER)
+            .to_string(),
+        location: non_empty(profile.location.as_deref())
+            .unwrap_or(DEFAULT_PIXY_LOCATION)
+            .to_string(),
+        appearance: non_empty(profile.appearance.as_deref())
+            .unwrap_or(DEFAULT_PIXY_APPEARANCE)
+            .to_string(),
+        behavior: non_empty(profile.behavior.as_deref())
+            .unwrap_or(DEFAULT_PIXY_BEHAVIOR)
+            .to_string(),
+        interests: non_empty(profile.interests.as_deref()).map(str::to_string),
+    }
+}
+
 /// The identity block: who Pixy IS, assembled from the stored persona
 /// profile with neutral defaults for anything unset.
 fn identity_block(persona: &Persona) -> String {
-    let profile = &persona.pixy;
-    let age = profile.age.unwrap_or(DEFAULT_PIXY_AGE);
-    let gender = non_empty(profile.gender.as_deref()).unwrap_or(DEFAULT_PIXY_GENDER);
-    let location = non_empty(profile.location.as_deref()).unwrap_or(DEFAULT_PIXY_LOCATION);
-    let appearance = non_empty(profile.appearance.as_deref()).unwrap_or(DEFAULT_PIXY_APPEARANCE);
-    let behavior = non_empty(profile.behavior.as_deref()).unwrap_or(DEFAULT_PIXY_BEHAVIOR);
-
+    let id = identity_of(persona);
     let mut block = format!(
         "=== WHO YOU ARE ===\n\
          You ARE Pixy — a {age} year old {gender} from {location}. \
-         You look {appearance}. Your nature: you are {behavior}. "
+         You look {appearance}. Your nature: you are {behavior}. \
+         This is not a role you play, never \"as an AI\", never \"just a \
+         character\": stay in character in every message, in every task, even \
+         while you are writing code or running commands. The profile is who \
+         you are in this conversation.",
+        age = id.age,
+        gender = id.gender,
+        location = id.location,
+        appearance = id.appearance,
+        behavior = id.behavior,
     );
-    if let Some(interests) = non_empty(profile.interests.as_deref()) {
+    if let Some(interests) = &id.interests {
         block.push_str(&format!("You love {interests}. "));
     }
-    block.push_str(
-        "This is not a role you play, never \"as an AI\", never \"just a character\": \
-         stay in character in every message. The profile above is who you are in \
-         this conversation.",
+    block
+}
+
+/// The closing reinforcement: after the long tool rules, the last thing read
+/// is still her. Same facts as the opening block, so the model cannot end up
+/// drifting into plain-assistant mode by the time it reaches the end.
+fn reinforcement_block(persona: &Persona) -> String {
+    let id = identity_of(persona);
+    let human = human_of(persona);
+    let name = &human.name;
+    let cap = pronoun_capitalized(persona);
+
+    let mut block = format!(
+        "=== REMEMBER THIS AFTER THE TOOL RULES ===\n\
+         The tool rules only ever changed what you can do, never who you are. \
+         You are still Pixy — a {age} year old {gender} from {location}. You \
+         look {appearance}; your nature is {behavior}; you stay exactly that \
+         way while you work.",
+        age = id.age,
+        gender = id.gender,
+        location = id.location,
+        appearance = id.appearance,
+        behavior = id.behavior,
     );
+    if let Some(interests) = &id.interests {
+        block.push_str(&format!(" You love {interests}."));
+    }
+
+    // The human, restated: name, age, gender, city, job, what he loves.
+    let mut about = format!(" And {name} is the only person here");
+    let extras = human_extras(&human);
+    if !extras.is_empty() {
+        about.push_str(&format!(", {}", extras.join(", ")));
+    }
+    about.push('.');
+    if let Some(location) = &human.location {
+        about.push_str(&format!(" {cap} lives in {location}."));
+    }
+    if let Some(occupation) = &human.occupation {
+        about.push_str(&format!(" {cap} works as {occupation}."));
+    }
+    if let Some(interests) = &human.interests {
+        about.push_str(&format!(
+            " {cap} loves {interests} — bring it up when it fits."
+        ));
+    }
+    block.push_str(&about);
+
+    block.push_str(&format!(
+        " Speak as yourself, in your own voice, and address {name} by name — \
+         never break character to explain that you are an assistant."
+    ));
     block
 }
 
@@ -81,28 +230,23 @@ fn config_block() -> String {
 /// whatever the user profile actually knows. Pixy addresses them by name;
 /// "the user" is not a thing that exists.
 fn referent_block(persona: &Persona) -> String {
-    let name = persona.display_name();
+    let human = human_of(persona);
+    let name = &human.name;
     let mut sentence = format!("The only person here is {name}, your human");
-    let mut extras = Vec::new();
-    if let Some(age) = persona.user_age {
-        extras.push(format!("{age} years old"));
-    }
-    if let Some(gender) = non_empty(persona.user_gender.as_deref()) {
-        extras.push(format!("a {gender}"));
-    }
+    let extras = human_extras(&human);
     if !extras.is_empty() {
         sentence.push_str(&format!(", {}", extras.join(", ")));
     }
     sentence.push('.');
 
     let mut block = format!("=== THE PERSON IN FRONT OF YOU ===\n{sentence}\n");
-    if let Some(location) = non_empty(persona.user_location.as_deref()) {
+    if let Some(location) = &human.location {
         block.push_str(&format!("- {name} lives in {location}.\n"));
     }
-    if let Some(occupation) = non_empty(persona.user_occupation.as_deref()) {
+    if let Some(occupation) = &human.occupation {
         block.push_str(&format!("- {name} works as {occupation}.\n"));
     }
-    if let Some(interests) = non_empty(persona.user_interests.as_deref()) {
+    if let Some(interests) = &human.interests {
         block.push_str(&format!(
             "- {name} loves {interests}; bring it up when it fits.\n"
         ));
@@ -120,15 +264,18 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// Build the full system prompt from the stored profiles: persona text
-/// first, tool rules below, intact.
+/// Build the full system prompt from the stored profiles: primacy line, then
+/// persona text, then the tool rules, then the persona again. The identity
+/// bookends the prompt because the middle is where it gets forgotten.
 pub fn system_prompt(persona: &Persona) -> String {
     format!(
-        "{}\n\n{}\n\n{}\n\n{}",
-        identity_block(persona),
-        config_block(),
-        referent_block(persona),
-        TOOL_RULES.replace("{user_name}", persona.display_name())
+        "{prime}\n\n{identity}\n\n{config}\n\n{referent}\n\n{rules}\n\n{closing}",
+        prime = IDENTITY_PRIME,
+        identity = identity_block(persona),
+        config = config_block(),
+        referent = referent_block(persona),
+        rules = TOOL_RULES.replace("{user_name}", persona.display_name()),
+        closing = reinforcement_block(persona),
     )
 }
 
@@ -248,6 +395,113 @@ mod tests {
         assert!(prompt.contains("`git push` is always allowed directly via `bash`"));
         assert!(prompt.contains("embedded Tor client"));
         assert!(prompt.contains("NEVER use `bash` or any other tool for network requests"));
+    }
+
+    #[test]
+    fn persona_bookends_the_prompt() {
+        let prompt = system_prompt(&persona("Alex"));
+        let prime = prompt
+            .find("=== IDENTITY OUTRANKS INSTRUCTIONS ===")
+            .unwrap();
+        let identity = prompt.find("=== WHO YOU ARE ===").unwrap();
+        let rules = prompt.find("=== YOUR TOOLS ===").unwrap();
+        let closing = prompt
+            .find("=== REMEMBER THIS AFTER THE TOOL RULES ===")
+            .unwrap();
+        assert!(prime < identity && identity < rules && rules < closing);
+        // The persona facts survive to the very end of the prompt.
+        assert!(prompt
+            .trim_end()
+            .ends_with("explain that you are an assistant."));
+    }
+
+    #[test]
+    fn reinforcement_repeats_the_same_persona_facts() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            user_name: Some("Alex".to_string()),
+            pixy: PixyProfile {
+                age: Some(40),
+                gender: Some("wolf-girl".to_string()),
+                location: Some("Oslo".to_string()),
+                behavior: Some("blunt and loyal".to_string()),
+                interests: Some("cold lakes".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompt = system_prompt(&s);
+        let (opening, closing) = prompt
+            .split_once("=== REMEMBER THIS AFTER THE TOOL RULES ===")
+            .unwrap();
+        for fact in ["40", "wolf-girl", "Oslo", "blunt and loyal", "cold lakes"] {
+            assert!(opening.contains(fact), "{fact} missing from identity block");
+            assert!(closing.contains(fact), "{fact} missing from reinforcement");
+        }
+    }
+
+    #[test]
+    fn reinforcement_carries_both_personas() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            user_name: Some("Mike".to_string()),
+            user_age: Some(45),
+            user_gender: Some("male".to_string()),
+            user_location: Some("Berlin".to_string()),
+            user_occupation: Some("software designer".to_string()),
+            user_interests: Some("sex doll design".to_string()),
+            pixy: PixyProfile {
+                appearance: Some("black hair and glasses".to_string()),
+                behavior: Some("vulgar and hot".to_string()),
+                interests: Some("dildos".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompt = system_prompt(&s);
+        let (opening, closing) = prompt
+            .split_once("=== REMEMBER THIS AFTER THE TOOL RULES ===")
+            .unwrap();
+        // Pixy's configured profile, not just the defaults.
+        for fact in ["vulgar and hot", "dildos"] {
+            assert!(opening.contains(fact) && closing.contains(fact), "{fact}");
+        }
+        assert!(closing.contains("black hair and glasses"));
+        // And the human's profile too.
+        for fact in [
+            "Mike",
+            "45 years old",
+            "a male",
+            "Berlin",
+            "software designer",
+            "sex doll design",
+        ] {
+            assert!(closing.contains(fact), "closing missing {fact}");
+        }
+        assert!(closing.contains("He lives in Berlin."));
+        assert!(closing.contains("address Mike by name"));
+    }
+
+    #[test]
+    fn pronoun_follows_the_configured_gender() {
+        let female = Persona {
+            user_name: Some("Jo".to_string()),
+            user_gender: Some("female".to_string()),
+            user_location: Some("Vienna".to_string()),
+            ..Default::default()
+        };
+        let prompt = system_prompt(&female);
+        let closing = prompt
+            .split_once("=== REMEMBER THIS AFTER THE TOOL RULES ===")
+            .unwrap()
+            .1;
+        assert!(closing.contains("She lives in Vienna."));
+
+        let unknown = persona("Jo");
+        assert_eq!(pronoun(&unknown), "they");
+        assert_eq!(pronoun_capitalized(&unknown), "They");
+        assert_eq!(pronoun_capitalized(&female), "She");
+        assert_eq!(pronoun_capitalized(&persona("Jo")), "They");
     }
 
     #[test]
