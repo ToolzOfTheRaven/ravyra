@@ -20,6 +20,23 @@ use store::DrawingStore;
 /// State file inside `Config::home` (not the pi-agent location).
 const STATE_FILE: &str = "draw-picture-state.json";
 
+/// Artist's fundamentals appended to the tool description.
+///
+/// The tool contract says *how* to drive the canvas; this says *what to draw*.
+/// It lives here rather than in the global system prompt because it only
+/// matters at the moment a picture is being made, and because it belongs next
+/// to the actions these rules lean on (`batch`, `view`, `symmetry`). Kept terse
+/// on purpose: every rule has to earn its tokens.
+const ART_RULES: &str = "
+
+=== ART RULES ===
+Workflow, in passes: block-in big silhouettes -> break into solids (sphere/box/cylinder/egg) -> refine the silhouette out of them -> lay in 3-5 values -> detail last and sparing. Squint to check the value masses. Fix proportion errors early; detail never hides a broken structure.
+Light: pick ONE direction before anything else and keep it. Light side lightest, core shadow next, cast shadow darkest. Warm light with cool shadows, or the reverse - never grey.
+Faces (Loomis): skull = ball + jaw wedge, cranium centre high. Eyes sit at the VERTICAL MIDPOINT of the head, not the top. Five eyes across, one eye-width of gap. Nose base about halfway eyes-to-chin, mouth about 1/3 down from nose to chin. Draw a brow+midline cross-curve to place both eyes when the head tilts. Draw far-side features first. Hair is one mass shape, not strands.
+Animals: egg ribcage + box/sphere pelvis + tube neck, then refine. Anchor with the spine curve and limb joints, not the outline. Front legs bend back, hind legs bend forward. Fur and feathers follow the form in sweeps - never a fuzzy outline hugging the edge. Silhouette plus ear/tail/muzzle ratio carries the species; settle head shape and eye placement before detail.
+Plants: one master axis curve first, then grow branches along it. Plants are asymmetrical - never mirror them. Leaves alternate along the stem, grouped in clusters of 3 and overlapping so they read as masses. Vary line weight: thick stems to thin tips. Bark is short vertical broken lines. Darker and denser behind, lighter and sparser in front.
+`symmetry` is for machines only. Faces, animals and plants are not mirror-symmetric - mirroring them is the fastest way to make a picture look fake.";
+
 /// Lazily load the drawing studio and run one draw action.
 ///
 /// The returned object follows Pixy's tool-result contract: `output` holds the
@@ -213,7 +230,57 @@ pub fn schema() -> Value {
 
     json!({
         "tool": "draw_picture",
-        "description": "Paint a persistent RGBA raster canvas op by op — shapes (incl. round_rect/arc), gradients, textures (incl. spray), sprites, text, effects (incl. vignette), transforms (incl. resize/crop/import), color picking, undo/redo and PNG export. Use it for ANY drawing or painting request, not just pixel art. Start with action=new and choose width/height yourself to fit the subject (32-64 icon, 64-128 sprite, 256-512 scene, up to 1024 for detail). Then build the picture in a few LARGE batch calls: background/block-in → detail → view → corrective batch → save. batch applies up to 500 actions in one call with one undo step; it is the cheapest way to get high detail. Coordinates: origin top-left, x right, y down. Colors: hex (#rgb/#rrggbb/#rrggbbaa), a name (red, skin, transparent...), or a palette key. view attaches a PNG when the model supports images; otherwise use save. status/inspect report layout and colors. Errors name the violated rule and the exact fix. The canvas persists across sessions in ~/.pixy.",
+        "description": format!(
+            "Paint a persistent RGBA raster canvas op by op — shapes (incl. round_rect/arc), gradients, textures (incl. spray), sprites, text, effects (incl. vignette), transforms (incl. resize/crop/import), color picking, undo/redo and PNG export. Use it for ANY drawing or painting request, not just pixel art. Start with action=new and choose width/height yourself to fit the subject (32-64 icon, 64-128 sprite, 256-512 scene, up to 1024 for detail). Then build the picture in a few LARGE batch calls: background/block-in → detail → view → corrective batch → save. batch applies up to 500 actions in one call with one undo step; it is the cheapest way to get high detail. Coordinates: origin top-left, x right, y down. Colors: hex (#rgb/#rrggbb/#rrggbbaa), a name (red, skin, transparent...), or a palette key. view attaches a PNG when the model supports images; otherwise use save. status/inspect report layout and colors. Errors name the violated rule and the exact fix. The canvas persists across sessions in ~/.pixy.{ART_RULES}"
+        ),
         "parameters": parameters,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The description a model actually sees, with `{ART_RULES}` interpolated.
+    fn description() -> String {
+        schema()["description"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn description_carries_the_art_fundamentals() {
+        let description = description();
+        for rule in [
+            "=== ART RULES ===",
+            "block-in big silhouettes",
+            "Eyes sit at the VERTICAL MIDPOINT",
+            "Front legs bend back",
+            "Plants are asymmetrical",
+        ] {
+            assert!(description.contains(rule), "missing rule: {rule}");
+        }
+    }
+
+    #[test]
+    fn art_rules_warn_against_mirroring_organic_subjects() {
+        assert!(description().contains("`symmetry` is for machines only"));
+    }
+
+    #[test]
+    fn tool_contract_still_comes_first() {
+        // Mechanics before aesthetics: a model skimming the schema has to meet
+        // the interface contract before the artist rules.
+        let description = description();
+        let contract = description.find("Paint a persistent RGBA").unwrap();
+        let rules = description.find("=== ART RULES ===").unwrap();
+        assert!(contract < rules);
+    }
+
+    #[test]
+    fn art_rules_are_interpolated_not_leaked_as_a_placeholder() {
+        let description = description();
+        assert!(
+            !description.contains("{ART_RULES}"),
+            "the format! placeholder leaked into the description"
+        );
+    }
 }
