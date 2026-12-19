@@ -536,7 +536,10 @@ impl Worker {
                 // resend a valid tool call instead of silently dropping the turn.
                 if crate::llm::has_tool_block(&turn.content) && tool_rounds < 200 {
                     empty_visible_replies += 1;
-                    self.session.push("assistant", &crate::llm::text_without_thinking(&turn.content))?;
+                    self.session.push(
+                        "assistant",
+                        &crate::llm::text_without_thinking(&turn.content),
+                    )?;
                     if empty_visible_replies > 2 {
                         let _ = self.events.send(UiEvent::Error(
                             "model emitted an unparsable tool call repeatedly".to_string(),
@@ -575,10 +578,7 @@ impl Worker {
                 // instead of the next tool call or a real final answer. When we've
                 // already done tool work this turn, nudge the model to continue a
                 // few times so the user doesn't have to type "continue".
-                if tool_rounds > 0
-                    && intermediate_nudges < 3
-                    && looks_incomplete_reply(&visible)
-                {
+                if tool_rounds > 0 && intermediate_nudges < 3 && looks_incomplete_reply(&visible) {
                     intermediate_nudges += 1;
                     self.session.push("assistant", &visible)?;
                     self.session.push_message(json!({
@@ -685,7 +685,10 @@ async fn conversation_loop(
         let Some(call) = turn.tool_call else {
             if crate::llm::has_tool_block(&turn.content) && tool_rounds < 200 {
                 empty_visible_replies += 1;
-                session.push("assistant", &crate::llm::text_without_thinking(&turn.content))?;
+                session.push(
+                    "assistant",
+                    &crate::llm::text_without_thinking(&turn.content),
+                )?;
                 if empty_visible_replies > 2 {
                     anyhow::bail!("model emitted an unparsable tool call after multiple retries");
                 }
@@ -1829,11 +1832,21 @@ mod tests {
     fn incomplete_reply_detects_mid_task_pause() {
         assert!(looks_incomplete_reply("Let me check the tests next."));
         assert!(looks_incomplete_reply("Now I'll fix the remaining issue:"));
-        assert!(looks_incomplete_reply("Next, I need to update the parser..."));
-        assert!(looks_incomplete_reply("Okay, I see the problem. Let us patch it."));
-        assert!(!looks_incomplete_reply("Done. I fixed the parser and the tests pass."));
-        assert!(!looks_incomplete_reply("All done! Here's what I changed:\n- fixed parser"));
-        assert!(!looks_incomplete_reply("The bug was in anchor_for_block; it now clips bottom overflow."));
+        assert!(looks_incomplete_reply(
+            "Next, I need to update the parser..."
+        ));
+        assert!(looks_incomplete_reply(
+            "Okay, I see the problem. Let us patch it."
+        ));
+        assert!(!looks_incomplete_reply(
+            "Done. I fixed the parser and the tests pass."
+        ));
+        assert!(!looks_incomplete_reply(
+            "All done! Here's what I changed:\n- fixed parser"
+        ));
+        assert!(!looks_incomplete_reply(
+            "The bug was in anchor_for_block; it now clips bottom overflow."
+        ));
     }
 
     #[test]

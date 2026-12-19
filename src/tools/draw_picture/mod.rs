@@ -72,7 +72,7 @@ pub fn schema() -> Value {
         parameters.insert(key.to_string(), json!(description));
     };
 
-    add("action", "string, required — one of: new, pixel, pixels, rect, line, polyline, curve, circle, ellipse, polygon, fill, gradient, dither, noise, sprite, text, outline, shadow, blur, adjust, copy, flip, rotate, replace, symmetry, palette, palette_preset, palette_show, palette_clear, inspect, status, view, save, clear, undo, redo, batch. Start with new; view to inspect; save to write a PNG.");
+    add("action", "string, required — one of: new, pixel, pixels, rect, round_rect, line, polyline, curve, arc, circle, ellipse, polygon, fill, gradient, dither, noise, spray, sprite, text, outline, shadow, blur, adjust, copy, flip, rotate, replace, symmetry, resize, crop, import, pick, vignette, settings, palette, palette_preset, palette_show, palette_clear, inspect, status, view, save, clear, undo, redo, batch. Start with new; view to inspect; save to write a PNG.");
     add("ops", "array, for batch — full draw-action objects, e.g. [{\"action\":\"rect\",...}]; max 500; cannot contain batch/undo/redo/view/save/status/inspect/palette_show. A failing op rolls the whole batch back.");
     add("width", "integer 8-1024, for new — canvas width; choose from the subject (256-512 scene, up to 1024 detailed)");
     add(
@@ -200,11 +200,20 @@ pub fn schema() -> Value {
     add("contrast", "number -100..100, for adjust");
     add("saturation", "number -100..100, for adjust");
     add("hue", "number degrees, for adjust — hue rotation");
+    add("smooth", "boolean — for resize/import: bilinear sampling (default true); false = nearest-neighbor for pixel art");
+    add(
+        "start",
+        "number degrees, for arc — start angle (0 = right; positive angles go clockwise on screen)",
+    );
+    add(
+        "end",
+        "number degrees, for arc — end angle (default 360; start/end make a full ring)",
+    );
     drop(add);
 
     json!({
         "tool": "draw_picture",
-        "description": "Paint a persistent RGBA raster canvas op by op — shapes, gradients, textures, sprites, text, effects, transforms, undo/redo and PNG export. Use it for ANY drawing or painting request, not just pixel art. Start with action=new and choose width/height yourself to fit the subject (32-64 icon, 64-128 sprite, 256-512 scene, up to 1024 for detail). Then build the picture in a few LARGE batch calls: background/block-in → detail → view → corrective batch → save. batch applies up to 500 actions in one call with one undo step; it is the cheapest way to get high detail. Coordinates: origin top-left, x right, y down. Colors: hex (#rgb/#rrggbb/#rrggbbaa), a name (red, skin, transparent...), or a palette key. view attaches a PNG when the model supports images; otherwise use save. status/inspect report layout and colors. Errors name the violated rule and the exact fix. The canvas persists across sessions in ~/.pixy.",
+        "description": "Paint a persistent RGBA raster canvas op by op — shapes (incl. round_rect/arc), gradients, textures (incl. spray), sprites, text, effects (incl. vignette), transforms (incl. resize/crop/import), color picking, undo/redo and PNG export. Use it for ANY drawing or painting request, not just pixel art. Start with action=new and choose width/height yourself to fit the subject (32-64 icon, 64-128 sprite, 256-512 scene, up to 1024 for detail). Then build the picture in a few LARGE batch calls: background/block-in → detail → view → corrective batch → save. batch applies up to 500 actions in one call with one undo step; it is the cheapest way to get high detail. Coordinates: origin top-left, x right, y down. Colors: hex (#rgb/#rrggbb/#rrggbbaa), a name (red, skin, transparent...), or a palette key. view attaches a PNG when the model supports images; otherwise use save. status/inspect report layout and colors. Errors name the violated rule and the exact fix. The canvas persists across sessions in ~/.pixy.",
         "parameters": parameters,
     })
 }
