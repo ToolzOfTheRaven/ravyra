@@ -17,7 +17,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -43,11 +43,19 @@ mod reply {
 }
 
 /// One relay: the shared Tor client plus its counters.
+///
+/// The client sits behind a lock rather than being fixed at start-up, because a
+/// relay whose exit has gone bad has to be *pointed* somewhere else: see
+/// [`Relay::rotate_client`]. The lock is held only for the instant a connection
+/// clones its handle, never across a relayed byte, so the pump pays nothing.
 pub struct Relay {
-    client: Arc<TorClient<PreferredRuntime>>,
+    client: RwLock<Arc<TorClient<PreferredRuntime>>>,
     accepted: AtomicU64,
     failed: AtomicU64,
     stopped: AtomicBool,
+    /// Serialises rotations against each other, so two concurrent retries
+    /// cannot swap the client twice and count one rotation.
+    rotation: Mutex<()>,
 }
 
 /// A running relay: the bound address, the counters, and the accept task.
@@ -67,15 +75,24 @@ impl RelayHandle {
         self.relay.stop();
         self.accept_task.abort();
     }
+
+    /// Send the relay's next connections over a fresh Tor circuit.
+    ///
+    /// The port does not change, so a proxy address already handed to a child
+    /// process stays valid; only the route underneath it is new.
+    pub fn rotate(&self, client: Arc<TorClient<PreferredRuntime>>) {
+        self.relay.rotate_client(client);
+    }
 }
 
 impl Relay {
     fn new(client: Arc<TorClient<PreferredRuntime>>) -> Self {
         Self {
-            client,
+            client: RwLock::new(client),
             accepted: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            rotation: Mutex::new(()),
         }
     }
 
@@ -110,6 +127,19 @@ impl Relay {
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
+
+    /// Point every *new* connection at a client with a fresh isolation token.
+    ///
+    /// Streams already pumping keep the client they cloned, which is right: a
+    /// download in progress must not be yanked out from under the caller. What
+    /// changes is where the next yt-dlp run lands — a different circuit, hence a
+    /// different route and usually a different exit. The listener and its port
+    /// are untouched, so the proxy address yt-dlp was already given stays valid.
+    pub fn rotate_client(&self, client: Arc<TorClient<PreferredRuntime>>) {
+        let _guard = self.rotation.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.client.write().unwrap_or_else(|e| e.into_inner());
+        *slot = client;
+    }
 }
 
 /// Accept connections until the relay is stopped or the listener dies.
@@ -125,7 +155,15 @@ async fn accept_loop(relay: Arc<Relay>, listener: TcpListener) {
                 // The peer address is deliberately not logged — the relay has no
                 // business keeping a record of who connected through it.
                 let relay = Arc::clone(&relay);
-                let client = Arc::clone(&relay.client);
+                // Read the *current* client per connection rather than capturing
+                // one at start-up: that is what lets a rotation take effect on
+                // the next connection without disturbing this one.
+                let client = Arc::clone(
+                    &relay
+                        .client
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
                 tokio::spawn(async move {
                     if serve_connection(client, stream).await.is_err() {
                         relay.failed.fetch_add(1, Ordering::Relaxed);
@@ -174,9 +212,7 @@ async fn serve_connection(
             }
         };
 
-    stream
-        .write_all(&[reply::SUCCEEDED, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await?;
+    stream.write_all(&reply_bytes(reply::SUCCEEDED)).await?;
     stream.flush().await?;
     pump(stream, upstream).await
 }
@@ -292,13 +328,32 @@ fn format_ip(ip: IpAddr) -> String {
     }
 }
 
+/// A SOCKS5 CONNECT reply: VER, RSV, RSP, ATYP, then a zeroed bound address.
+///
+/// The leading `0x05` is the version byte a client checks before it looks at
+/// anything else. Sending the reply code first makes the client read `0x00` as
+/// the version and abort the connection — even though the relay reached the
+/// target and the circuit is perfectly good. The bound address is left zeroed
+/// because the relay does not know one: the client is told nothing about the
+/// far end on purpose.
+fn reply_bytes(code: u8) -> [u8; 10] {
+    [
+        0x05, // VER
+        0x00, // RSV
+        code, // RSP
+        0x01, // ATYP: IPv4
+        0, 0, 0, 0, // BND.ADDR
+        0, 0, // BND.PORT
+    ]
+}
+
 /// Reply with a failure code and close.
 async fn relay_failure<S>(stream: &mut S, target: &str, reason: &str) -> Result<()>
 where
     S: AsyncWrite + Unpin,
 {
     eprintln!("pixy: SOCKS5 relay refusing {target}: {reason}");
-    let response = [reply::HOST_UNREACHABLE, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    let response = reply_bytes(reply::HOST_UNREACHABLE);
     let _ = stream.write_all(&response).await;
     let _ = stream.flush().await;
     Ok(())
@@ -467,6 +522,16 @@ mod tests {
         assert!(read_request(&mut relay).await.unwrap().is_none());
     }
 
+    #[test]
+    fn a_reply_carries_the_version_byte_before_the_code() {
+        // Regression: the reply used to start with RSP, so every client read the
+        // code as the version and failed with "wrong version" even though the
+        // Tor circuit had opened fine.
+        let reply = reply_bytes(reply::SUCCEEDED);
+        assert_eq!(reply, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(reply_bytes(reply::HOST_UNREACHABLE)[2], reply::HOST_UNREACHABLE);
+    }
+
     #[tokio::test]
     async fn a_failure_reply_names_the_target_and_carries_the_code() {
         let (mut relay, mut client) = duplex_pair();
@@ -479,6 +544,10 @@ mod tests {
             reply
         });
         let reply = task.await.unwrap();
-        assert_eq!(reply[0], reply::HOST_UNREACHABLE);
+        // VER first, then the code: a client validates the version byte before
+        // it ever looks at RSP.
+        assert_eq!(reply[0], 0x05);
+        assert_eq!(reply[2], reply::HOST_UNREACHABLE);
     }
 }
+
