@@ -31,10 +31,31 @@ pub const MAX_PLACEHOLDER_ROWS: u16 = 60;
 /// Fallback cell metrics when the terminal reports zeros (typical 1:2 mono).
 const FALLBACK_CELL: (u16, u16) = (8, 16);
 
+/// Source rectangle of an image placement, in pixels. `FULL` omits the crop
+/// keys and displays the whole image; clipped placements select a slice so a
+/// partially visible image keeps its scale instead of shrinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageCrop {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl ImageCrop {
+    /// Display the entire transmitted image (no x/y/w/h keys).
+    pub const FULL: Self = Self {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+}
+
 /// Where an image layer should sit on screen, in 0-based terminal cell
 /// coordinates. Produced by the app each frame from the reserved placeholder
 /// rows; `cols`/`rows` scale the image to that cell rect (the terminal
-/// preserves aspect inside it).
+/// preserves aspect inside it) and `crop` selects the source pixels shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageAnchor {
     /// Tool-card id — doubles as the Kitty image id (unique per session).
@@ -47,6 +68,8 @@ pub struct ImageAnchor {
     pub cols: u16,
     /// Height of the cell rect the image scales to.
     pub rows: u16,
+    /// Source pixels displayed inside that rect.
+    pub crop: ImageCrop,
 }
 
 /// Whether this terminal can show inline images, resolved once per process
@@ -146,13 +169,19 @@ pub fn transmit_chunk(image_id: u64, payload: &[u8], first: bool, last: bool) ->
 }
 
 /// Place (or re-place, which replaces without flicker) image `image_id` at
-/// the cell rect. CUP first because the protocol places at the current
-/// cursor; `C=1` keeps the cursor untouched so ratatui's diffing stays valid.
-/// `q=2` silences the placement ack — without it Ghostty writes
-/// `ESC_Gi=…,p=…;OK ESC\` onto stdin, which crossterm reads as key events.
-pub fn place(image_id: u64, row: u16, col: u16, cols: u16, rows: u16) -> String {
+/// the cell rect, showing only `crop` from the source image. CUP first because
+/// the protocol places at the current cursor; `C=1` keeps the cursor untouched
+/// so ratatui's diffing stays valid. `q=2` silences the placement ack — without
+/// it Ghostty writes `ESC_Gi=…,p=…;OK ESC\` onto stdin, which crossterm reads
+/// as key events.
+pub fn place(image_id: u64, row: u16, col: u16, cols: u16, rows: u16, crop: ImageCrop) -> String {
     let cup = format!("\x1b[{};{}H", row as u32 + 1, col as u32 + 1);
-    format!("{cup}{APC_START}a=p,i={image_id},q=2,p=1,c={cols},r={rows},C=1{APC_END}")
+    let crop_keys = if crop == ImageCrop::FULL {
+        String::new()
+    } else {
+        format!(",x={},y={},w={},h={}", crop.x, crop.y, crop.w, crop.h)
+    };
+    format!("{cup}{APC_START}a=p,i={image_id},q=2,p=1{crop_keys},c={cols},r={rows},C=1{APC_END}")
 }
 
 /// Delete one placement, keeping the image data in the terminal for a later
@@ -174,10 +203,10 @@ pub struct Graphics {
     /// terminal keeps the data for re-placement until it is freed).
     pending: HashMap<u64, Vec<u8>>,
     transmitted: HashSet<u64>,
-    /// card_id -> currently placed cell rect (row, col, cols, rows); drives
-    /// the place/delete diff. Cols/rows are tracked so a layout/width change
-    /// re-places instead of leaving a stale-sized image overlapping the UI.
-    placed: HashMap<u64, (u16, u16, u16, u16)>,
+    /// card_id -> last placed anchor; drives the place/delete diff. Full
+    /// anchors are tracked so a moved, resized or differently cropped image
+    /// re-places instead of leaving a stale layer overlapping the UI.
+    placed: HashMap<u64, ImageAnchor>,
     /// Guards against a double delete-all (explicit cleanup + Drop on unwind).
     cleaned: bool,
 }
@@ -239,8 +268,7 @@ impl Graphics {
                 // Never registered (e.g. restored session) — nothing to show.
                 continue;
             }
-            let rect = (anchor.row, anchor.col, anchor.cols, anchor.rows);
-            if self.placed.get(&anchor.card_id).copied() != Some(rect) {
+            if self.placed.get(&anchor.card_id).copied() != Some(*anchor) {
                 write!(
                     buf,
                     "{}",
@@ -249,10 +277,11 @@ impl Graphics {
                         anchor.row,
                         anchor.col,
                         anchor.cols,
-                        anchor.rows
+                        anchor.rows,
+                        anchor.crop,
                     )
                 )?;
-                self.placed.insert(anchor.card_id, rect);
+                self.placed.insert(anchor.card_id, *anchor);
             }
         }
         self.delete_missing(anchors, &mut buf)?;
@@ -428,9 +457,22 @@ mod tests {
 
     #[test]
     fn place_uses_one_based_cup_and_cursor_policy() {
-        let seq = place(9, 12, 3, 40, 10);
+        let seq = place(9, 12, 3, 40, 10, ImageCrop::FULL);
         assert!(seq.starts_with("\x1b[13;4H")); // row/col + 1
         assert!(seq.contains("a=p,i=9,q=2,p=1,c=40,r=10,C=1"));
+        assert!(!seq.contains(",x=")); // FULL sends no crop keys
+    }
+
+    #[test]
+    fn place_emits_source_crop_for_partially_visible_images() {
+        let crop = ImageCrop {
+            x: 0,
+            y: 40,
+            w: 160,
+            h: 20,
+        };
+        let seq = place(9, 12, 3, 40, 5, crop);
+        assert!(seq.contains(",x=0,y=40,w=160,h=20,c=40,r=5,C=1"));
     }
 
     #[test]
@@ -471,6 +513,7 @@ mod tests {
             col: 2,
             cols: 30,
             rows: 8,
+            crop: ImageCrop::FULL,
         }];
         let mut out = Vec::new();
         g.sync_to(&anchors, &mut out).unwrap();
@@ -493,13 +536,34 @@ mod tests {
             col: 2,
             cols: 30,
             rows: 8,
+            crop: ImageCrop::FULL,
         }];
         let mut out3 = Vec::new();
         g.sync_to(&moved, &mut out3).unwrap();
         assert!(String::from_utf8(out3).unwrap().contains("\x1b[21;3H"));
+        // Same row/cols but a different visible slice (scrolling part of the
+        // image into view) must re-place with crop keys — never a stale layer.
+        let cropped = [ImageAnchor {
+            card_id: 5,
+            row: moved[0].row,
+            col: moved[0].col,
+            cols: moved[0].cols,
+            rows: 4,
+            crop: ImageCrop {
+                x: 0,
+                y: 40,
+                w: 160,
+                h: 20,
+            },
+        }];
         let mut out4 = Vec::new();
-        g.sync_to(&[], &mut out4).unwrap();
+        g.sync_to(&cropped, &mut out4).unwrap();
         assert!(String::from_utf8(out4)
+            .unwrap()
+            .contains(",x=0,y=40,w=160,h=20,c=30,r=4,C=1"));
+        let mut out5 = Vec::new();
+        g.sync_to(&[], &mut out5).unwrap();
+        assert!(String::from_utf8(out5)
             .unwrap()
             .contains("a=d,d=i,i=5,q=2,p=1"));
     }
@@ -519,6 +583,7 @@ mod tests {
             col: 1,
             cols: 10,
             rows: 5,
+            crop: ImageCrop::FULL,
         }];
         let mut out = Vec::new();
         g.sync_to(&anchors, &mut out).unwrap();
