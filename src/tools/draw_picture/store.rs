@@ -38,8 +38,13 @@ impl DrawOutput {
     }
 }
 
-const UNDO_LIMIT: usize = 16;
-const UNDO_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// Undo depth is per-pass in practice: a pass-based workflow (block-in ->
+/// solids -> values -> detail) wants to step back several passes when a
+/// structure is wrong. 16 steps / 32MB ran out after roughly one and a half
+/// real passes on a portrait-sized canvas, which forced repainting mistakes
+/// instead of stepping back past them.
+const UNDO_LIMIT: usize = 64;
+const UNDO_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const PREVIEW_COLS: usize = 72;
 const MAX_BATCH_OPS: usize = 500;
 
@@ -48,6 +53,7 @@ const ACTIONS: &[&str] = &[
     "pixel",
     "pixels",
     "rect",
+    "erase",
     "line",
     "polyline",
     "curve",
@@ -96,6 +102,7 @@ const MUTATING_ACTIONS: &[&str] = &[
     "pixel",
     "pixels",
     "rect",
+    "erase",
     "line",
     "polyline",
     "curve",
@@ -271,6 +278,7 @@ impl DrawingStore {
             "pixel" => self.act_pixel(params),
             "pixels" => self.act_pixels(params),
             "rect" => self.act_rect(params),
+            "erase" => self.act_erase(params),
             "line" => self.act_line(params),
             "polyline" => self.act_polyline(params),
             "curve" => self.act_curve(params),
@@ -512,6 +520,23 @@ impl DrawingStore {
         canvas.resolve_color(raw)
     }
 
+    /// Resolve a color from `primary`, falling back to the legacy `alias` key.
+    ///
+    /// The gradient schema once documented `from`/`to` while the implementation
+    /// only read `color`/`color2`, so a model that followed the docs lost a turn
+    /// to a rollback. Both names work now, and a missing color names both.
+    fn color_or_alias(canvas: &Canvas, params: &Value, primary: &str, alias: &str) -> Result<Rgba> {
+        let action = action_str(params).unwrap_or("?");
+        for key in [primary, alias] {
+            if let Some(raw) = params[key].as_str() {
+                return canvas.resolve_color(raw);
+            }
+        }
+        anyhow::bail!(
+            "action '{action}' needs '{primary}' (alias '{alias}'): hex like #ff00aa, a color name, or a palette key"
+        )
+    }
+
     fn optional_color(canvas: &Canvas, params: &Value, key: &str) -> Result<Option<Rgba>> {
         match params[key].as_str() {
             Some(raw) => Ok(Some(canvas.resolve_color(raw)?)),
@@ -745,6 +770,40 @@ impl DrawingStore {
         ))
     }
 
+    /// Restore the background over a region - the one way to *remove* something.
+    ///
+    /// Without this a mis-placed shape can only be painted over, which leaves
+    /// tonal seams and forces repeated repaints of the same area. Painted with
+    /// `Replace` at full opacity so blend/opacity left over from earlier calls
+    /// cannot leave a ghost of the erased shape behind.
+    fn act_erase(&mut self, params: &Value) -> Result<DrawOutput> {
+        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let canvas = self.begin_paint(params)?;
+        let background = canvas.background;
+        canvas.blend = BlendMode::Replace;
+        canvas.opacity = 1.0;
+        let painted = canvas.fill_rect(
+            rect.x as f64,
+            rect.y as f64,
+            rect.w as f64,
+            rect.h as f64,
+            background,
+            true,
+            1.0,
+        );
+        Ok(DrawOutput::text(
+            format!(
+                "erased ({},{}) {}x{} back to background {}, {painted}px",
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                format_color_full(background)
+            ),
+            json!({"action": "erase", "painted": painted}),
+        ))
+    }
+
     fn act_line(&mut self, params: &Value) -> Result<DrawOutput> {
         let canvas = self.begin_paint(params)?;
         let x = Self::number_or_fail(params, "x", "line", None, None)?;
@@ -816,20 +875,48 @@ impl DrawingStore {
         let canvas = self.begin_paint(params)?;
         let x = Self::number_or_fail(params, "x", "circle", None, None)?;
         let y = Self::number_or_fail(params, "y", "circle", None, None)?;
-        let radius = Self::number_or_fail(params, "radius", "circle", Some(1.0), None)?;
+        // `rx`/`ry` are accepted so circle and ellipse share one parameter
+        // surface: reaching for them on a circle should give a shape, not a
+        // rollback. Unequal radii make it an oval, which is what was asked.
+        // No radius at all must still fail loudly: a silent 1px dot is worse
+        // than an error, because it looks like the shape was drawn.
+        if ["radius", "rx", "ry"]
+            .iter()
+            .all(|key| params.get(*key).is_none())
+        {
+            anyhow::bail!(
+                "action 'circle' needs 'radius' (or 'rx'/'ry' for an oval) — pass a number >= 1"
+            );
+        }
+        let radius = optional_number(params, "radius", 1.0)?;
+        let rx = optional_number(params, "rx", radius)?;
+        let ry = optional_number(params, "ry", radius)?;
+        if rx < 1.0 || ry < 1.0 {
+            anyhow::bail!(
+                "action 'circle' needs a radius >= 1 (got rx={rx}, ry={ry}) - pass radius, or rx/ry for an oval"
+            );
+        }
         let color = Self::color_or_fail(canvas, params, "color", None)?;
         let filled = params["filled"].as_bool().unwrap_or(false);
-        let painted = canvas.draw_circle(
+        let angle = optional_number(params, "angle", 0.0)?;
+        let painted = canvas.draw_ellipse(
             x as f64,
             y as f64,
-            radius as f64,
+            rx,
+            ry,
             color,
             filled,
             thickness_or_fail(params)?,
+            angle,
         );
+        let oval = if rx != ry {
+            format!(" rx={rx} ry={ry}")
+        } else {
+            format!(" r={rx}")
+        };
         Ok(DrawOutput::text(
             format!(
-                "{} circle ({x},{y}) r={radius} -> {}, {painted}px",
+                "{} circle ({x},{y}){oval} -> {}, {painted}px",
                 if filled { "filled" } else { "outline" },
                 format_color_full(color)
             ),
@@ -936,8 +1023,8 @@ impl DrawingStore {
     fn act_gradient(&mut self, params: &Value) -> Result<DrawOutput> {
         let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
         let canvas = self.begin_paint(params)?;
-        let from = Self::color_or_fail(canvas, params, "color", None)?;
-        let to = Self::color_or_fail(canvas, params, "color2", None)?;
+        let from = Self::color_or_alias(canvas, params, "color", "from")?;
+        let to = Self::color_or_alias(canvas, params, "color2", "to")?;
         let direction = params["direction"].as_str().unwrap_or("horizontal");
         if !["horizontal", "vertical", "diagonal", "radial"].contains(&direction) {
             anyhow::bail!("gradient direction must be one of horizontal|vertical|diagonal|radial, got '{direction}'");
@@ -2192,6 +2279,129 @@ mod tests {
         let undone = store.run(&json!({"action": "undo"})).unwrap();
         assert!(undone.text.contains("undid last edit"));
         assert!(store.undo.is_empty());
+    }
+
+    /// The gradient schema once documented `from`/`to` while the code only read
+    /// `color`/`color2`. Both spellings must work, or a model that follows the
+    /// docs loses a turn to a rollback.
+    #[test]
+    fn gradient_accepts_both_color_spellings() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32}))
+            .unwrap();
+        for colors in [
+            json!({"color": "#ff0000", "color2": "#0000ff"}),
+            json!({"from": "#ff0000", "to": "#0000ff"}),
+            json!({"from": "#ff0000", "color2": "#0000ff"}),
+        ] {
+            let mut call = json!({"action": "gradient", "x": 0, "y": 0, "w": 32, "h": 32});
+            call.as_object_mut()
+                .unwrap()
+                .extend(colors.as_object().unwrap().clone());
+            let out = store.run(&call).unwrap_or_else(|e| panic!("{colors}: {e}"));
+            assert!(out.text.contains("gradient"), "{}", out.text);
+        }
+        // A gradient with no colors still says which keys it wanted.
+        let error = store
+            .run(&json!({"action": "gradient", "x": 0, "y": 0, "w": 8, "h": 8}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'color'"), "{error}");
+        assert!(error.contains("alias 'from'"), "{error}");
+    }
+
+    /// `circle` shares the radius surface with `ellipse`: `rx`/`ry` must not be
+    /// rejected, and unequal radii must give an oval.
+    #[test]
+    fn circle_accepts_rx_and_ry() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 64, "height": 64}))
+            .unwrap();
+        let oval = store
+            .run(&json!({
+                "action": "circle", "x": 32, "y": 32, "rx": 20, "ry": 10,
+                "filled": true, "color": "red"
+            }))
+            .unwrap();
+        assert!(oval.text.contains("rx=20"), "{}", oval.text);
+        // `radius` alone still works and stays circular.
+        let round = store
+            .run(&json!({
+                "action": "circle", "x": 32, "y": 32, "radius": 8, "filled": true, "color": "red"
+            }))
+            .unwrap();
+        assert!(round.text.contains("r=8"), "{}", round.text);
+        // No radius at all is still an error, not a silent 1px dot.
+        let error = store
+            .run(&json!({
+                "action": "circle", "x": 32, "y": 32, "filled": true, "color": "red"
+            }))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs 'radius'"), "{error}");
+    }
+
+    /// `erase` is the only way to remove something: it must restore the
+    /// background even when blend/opacity were left in a non-default state.
+    #[test]
+    fn erase_restores_the_background() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+            .unwrap();
+        store
+            .run(&json!({
+                "action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "filled": true, "color": "red"
+            }))
+            .unwrap();
+        // A leftover low-opacity multiply blend must not ghost through.
+        store
+            .run(&json!({"action": "rect", "x": 0, "y": 0, "w": 32, "h": 32, "filled": true, "color": "red", "blend": "multiply", "opacity": 0.1}))
+            .unwrap();
+        let out = store
+            .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+            .unwrap();
+        assert!(out.text.contains("erased"), "{}", out.text);
+        let background = [0x10u8, 0x10, 0x20, 0xff];
+        assert_eq!(
+            store.canvas.as_ref().unwrap().get_pixel(8, 8),
+            Some(background)
+        );
+        // Erasing is undoable like any other mutation.
+        store.run(&json!({"action": "undo"})).unwrap();
+        assert_ne!(
+            store.canvas.as_ref().unwrap().get_pixel(8, 8),
+            Some(background)
+        );
+    }
+
+    /// Undo has to reach back several passes, not one and a half.
+    #[test]
+    fn undo_reaches_back_across_many_steps() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32}))
+            .unwrap();
+        for index in 0..20 {
+            store
+                .run(&json!({
+                    "action": "rect", "x": index, "y": 0, "w": 2, "h": 2,
+                    "filled": true, "color": "red"
+                }))
+                .unwrap();
+        }
+        assert!(
+            store.undo.len() >= 20,
+            "20 steps must be undoable, got {}",
+            store.undo.len()
+        );
+        for _ in 0..20 {
+            store.run(&json!({"action": "undo"})).unwrap();
+        }
+        assert!(store.undo.is_empty());
+        assert_eq!(store.canvas.as_ref().unwrap().content_bounds(), None);
     }
 
     #[test]

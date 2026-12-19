@@ -89,7 +89,7 @@ pub fn schema() -> Value {
         parameters.insert(key.to_string(), json!(description));
     };
 
-    add("action", "string, required — one of: new, pixel, pixels, rect, round_rect, line, polyline, curve, arc, circle, ellipse, polygon, fill, gradient, dither, noise, spray, sprite, text, outline, shadow, blur, adjust, copy, flip, rotate, replace, symmetry, resize, crop, import, pick, vignette, settings, palette, palette_preset, palette_show, palette_clear, inspect, status, view, save, clear, undo, redo, batch. Start with new; view to inspect; save to write a PNG.");
+    add("action", "string, required — one of: new, pixel, pixels, rect, erase, round_rect, line, polyline, curve, arc, circle, ellipse, polygon, fill, gradient, dither, noise, spray, sprite, text, outline, shadow, blur, adjust, copy, flip, rotate, replace, symmetry, resize, crop, import, pick, vignette, settings, palette, palette_preset, palette_show, palette_clear, inspect, status, view, save, clear, undo, redo, batch. Start with new; view to inspect; save to write a PNG. Shapes have no ids and cannot be deleted — use `erase` to paint a region back to the background instead of repainting over a mistake.");
     add("ops", "array, for batch — full draw-action objects, e.g. [{\"action\":\"rect\",...}]; max 500; cannot contain batch/undo/redo/view/save/status/inspect/palette_show. A failing op rolls the whole batch back.");
     add("width", "integer 8-1024, for new — canvas width; choose from the subject (256-512 scene, up to 1024 detailed)");
     add(
@@ -100,10 +100,10 @@ pub fn schema() -> Value {
         "background",
         "string, for new — background color, default #101018; palette keys work",
     );
-    add("x", "number — x coordinate (top-left origin); for shadow: horizontal offset; for spray: brush CENTER (not a region); for gradient/noise/dither/blur/outline/inspect: region origin");
+    add("x", "number — ANCHOR POINT, and it differs per op: rect/round_rect/text/sprite/pixel = top-LEFT corner; circle/ellipse = CENTER; gradient/noise/dither/blur/outline/inspect/vignette = region origin (top-left); spray = brush CENTER; shadow = horizontal offset only");
     add(
         "y",
-        "number — y coordinate (grows down); for shadow: vertical offset",
+        "number — ANCHOR POINT (grows down); same per-op meaning as x: top-left for rect/text/sprite, CENTER for circle/ellipse, region origin for the region actions, vertical offset for shadow",
     );
     add("x2", "number, for line — end x; for copy — destination x");
     add("y2", "number, for line — end y; for copy — destination y");
@@ -114,24 +114,24 @@ pub fn schema() -> Value {
     );
     add(
         "rx",
-        "number, for ellipse — horizontal radius (defaults to radius)",
+        "number, for circle/ellipse — horizontal radius; on circle it defaults to radius, and rx != ry makes an oval",
     );
     add(
         "ry",
-        "number, for ellipse — vertical radius (defaults to radius)",
+        "number, for circle/ellipse — vertical radius; on circle it defaults to radius",
     );
     add(
         "radius",
-        "number >= 1, for circle/ellipse; for spray: brush radius (default 8); for blur: softness fallback",
+        "number >= 1, for circle (required) / ellipse (defaults rx and ry); for spray: brush radius (default 8); for blur: softness fallback",
     );
     add(
         "angle",
         "number degrees — ellipse rotation; gradient linear direction; rotate arbitrary rotation",
     );
-    add("color", "string — paint color: hex, name, or palette key. Required by rect/circle/line/polygon/gradient(from)/dither/noise/spray/text/sprite.");
+    add("color", "string — paint color: hex, name, or palette key. Required by rect/circle/line/polygon/gradient/dither/noise/spray/text/sprite. gradient also accepts `from` as an alias.");
     add(
         "color2",
-        "string — second color: gradient(to)/replace destination, outline/shadow target. Optional for dither (defaults to the background).",
+        "string — second color: gradient end / replace destination, outline/shadow target. gradient also accepts `to` as an alias. Optional for dither (defaults to the background).",
     );
     add(
         "direction",
