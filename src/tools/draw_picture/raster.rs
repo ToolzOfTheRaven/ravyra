@@ -284,8 +284,16 @@ impl Canvas {
             return self.stroke_polyline(&points, color, thickness, false, false);
         }
         let mut painted = 0;
-        for py in left.max(0)..bottom.min(self.height as i32) {
-            for px in left.max(0)..right.min(self.width as i32) {
+        // Clip against the canvas on each axis independently: the row loop walks
+        // y between top/bottom, the column loop walks x between left/right.
+        // Sharing `left` as both bounds silently painted the wrong region for
+        // any rect with x != y, and nothing at all once x > y.
+        let y0 = top.max(0);
+        let y1 = bottom.min(self.height as i32);
+        let x0 = left.max(0);
+        let x1 = right.min(self.width as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
                 if self.set_pixel(px as f64, py as f64, color, 1.0) {
                     painted += 1;
                 }
@@ -1319,13 +1327,26 @@ pub fn drop_shadow(
     target: Option<Rgba>,
     tolerance: f64,
 ) -> i32 {
+    // A shadow is cast by the artwork, not by "everything not equal to the
+    // background". Deriving the silhouette from the background colour made the
+    // op paint nothing at all on a canvas whose background differs from the
+    // surface it sits on (e.g. art on a magenta canvas), and reported 0px
+    // without explaining itself.
+    let content = content_mask(canvas);
     let rect = Rect {
         x: 0,
         y: 0,
         w: canvas.width as i32,
         h: canvas.height as i32,
     };
-    let mask = silhouette_mask(canvas, rect, target, tolerance);
+    let mask: Vec<u8> = match target {
+        Some(target) => silhouette_mask(canvas, rect, Some(target), tolerance)
+            .iter()
+            .zip(content.iter())
+            .map(|(hit, drawn)| if *hit == 1 && *drawn == 1 { 1 } else { 0 })
+            .collect(),
+        None => content,
+    };
     let weights: Vec<f32> = mask.iter().map(|v| *v as f32).collect();
     let radius = softness.round().clamp(1.0, 32.0) as usize;
     let blurred = blur_mask(&weights, canvas.width, canvas.height, radius);
@@ -1347,6 +1368,25 @@ pub fn drop_shadow(
         }
     }
     painted
+}
+
+/// Which pixels hold artwork, ignoring what the background happens to be.
+///
+/// `silhouette_mask` answers "is this pixel that colour?"; shadowing needs
+/// "is this pixel part of the picture?". The canvas is opaque-backed, so the
+/// background is written into every pixel at full alpha and alpha alone cannot
+/// separate paper from paint — compare against the recorded background instead.
+fn content_mask(canvas: &Canvas) -> Vec<u8> {
+    let mut mask = vec![0u8; canvas.width * canvas.height];
+    for (index, pixel) in canvas.data.as_chunks::<4>().0.iter().enumerate() {
+        if !colors_equal(
+            [pixel[0], pixel[1], pixel[2], pixel[3]],
+            canvas.background,
+        ) {
+            mask[index] = 1;
+        }
+    }
+    mask
 }
 
 /// Gaussian-like box blur of a region, premultiplied to keep transparent edges clean.
