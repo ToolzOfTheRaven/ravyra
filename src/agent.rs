@@ -476,6 +476,7 @@ impl Worker {
         let mut empty_visible_replies = 0usize;
         let mut intermediate_nudges = 0usize;
         let mut tool_rounds = 0usize;
+        let mut loop_guard = LoopGuard::default();
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -653,9 +654,33 @@ impl Worker {
             let result_json =
                 result.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
             self.session.push_message(tool_result_message(
-                result_json,
+                result_json.clone(),
                 self.tools.config.model_supports_images,
             ))?;
+
+            // Loop protection runs on the completed call: identical arguments
+            // are fine when the result changes (polls, edits, re-reads). Only
+            // unchanged results count as no-progress repetition.
+            match loop_guard.check(&call, &result_json) {
+                LoopVerdict::Ok => {}
+                LoopVerdict::Warn(note) => {
+                    let _ = self.events.send(UiEvent::Note(note.clone()));
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": note
+                    }))?;
+                    continue;
+                }
+                LoopVerdict::Stop(msg) => {
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": format!("SYSTEM_NOTE: {msg}")
+                    }))?;
+                    // The worker turns an Err into one UiEvent::Error and no
+                    // TurnDone, so the UI stays in its error state.
+                    return Err(anyhow::anyhow!(msg));
+                }
+            }
 
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -678,6 +703,7 @@ async fn conversation_loop(
     let mut intermediate_nudges = 0usize;
     let mut tool_rounds = 0usize;
     let mut gate = CompactionGate::default();
+    let mut loop_guard = LoopGuard::default();
     loop {
         compact_if_needed(client, &never, policy, session, &mut gate, 0).await;
         let turn = client.chat(&session.messages, &never).await?;
@@ -741,9 +767,27 @@ async fn conversation_loop(
             Err(error) => json!({"ok": false, "error": error.to_string()}),
         };
         session.push_message(tool_result_message(
-            result,
+            result.clone(),
             ctx.config.model_supports_images,
         ))?;
+
+        match loop_guard.check(&call, &result) {
+            LoopVerdict::Ok => {}
+            LoopVerdict::Warn(note) => {
+                session.push_message(json!({
+                    "role": "user",
+                    "content": note
+                }))?;
+                continue;
+            }
+            LoopVerdict::Stop(msg) => {
+                session.push_message(json!({
+                    "role": "user",
+                    "content": format!("SYSTEM_NOTE: {msg}")
+                }))?;
+                anyhow::bail!(msg);
+            }
+        }
     }
 }
 
@@ -828,6 +872,231 @@ fn settle_compaction(
             outcome.note
         ),
     }
+}
+
+/// Guard against a model stuck repeating the same tool call pattern.
+///
+/// This is loop *protection*, not a round cap: it detects no-progress
+/// repetition (identical calls returning identical results, or short cycles
+/// of them) and tells the model to change approach. A legitimate workflow
+/// that polls a job or makes many different calls is unaffected.
+#[derive(Default)]
+struct LoopGuard {
+    /// Recent (call, result) signatures, newest at the back.
+    recent: std::collections::VecDeque<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoopVerdict {
+    /// No repetition detected.
+    Ok,
+    /// Repetition detected; warn the model and let it try a different call.
+    Warn(String),
+    /// Repetition persisted; stop the turn.
+    Stop(String),
+}
+
+impl LoopGuard {
+    const WINDOW: usize = 12;
+    const WARN_RUN: usize = 4;
+    const STOP_RUN: usize = 8;
+    const CYCLE_REPEATS: usize = 3;
+
+    /// Record one completed tool call and return a verdict about whether the
+    /// model is looping. Calls whose results change are progress, not a loop.
+    fn check(&mut self, call: &Value, result: &Value) -> LoopVerdict {
+        if loop_guard_exempt(call) {
+            return LoopVerdict::Ok;
+        }
+        let sig = format!(
+            "{}\u{0}{}",
+            tool_call_signature(call),
+            tool_result_signature(result)
+        );
+        self.recent.push_back(sig);
+        while self.recent.len() > Self::WINDOW {
+            self.recent.pop_front();
+        }
+
+        let run = self.trailing_run_len();
+        if run >= Self::STOP_RUN {
+            return LoopVerdict::Stop(format!(
+                "model loop protection: the same tool call returned the same result {run} times in a row \
+                 ({}). Stopping to avoid an infinite loop. Try a different approach or report \
+                 what is blocking progress.",
+                short_call_label(call)
+            ));
+        }
+        if run == Self::WARN_RUN {
+            return LoopVerdict::Warn(format!(
+                "SYSTEM_NOTE: Model loop protection: you have called {} {run} times in a row and received \
+                 the same result each time. Do not repeat it again. Change your arguments or approach, \
+                 use a different tool, or answer the user with what you found and what is blocking you.",
+                short_call_label(call)
+            ));
+        }
+
+        if let Some(period) = self.repeating_cycle_period() {
+            let repeats = self.cycle_repeats(period);
+            if repeats >= Self::CYCLE_REPEATS {
+                let names = self.cycle_label(period);
+                if repeats > Self::CYCLE_REPEATS {
+                    return LoopVerdict::Stop(format!(
+                        "model loop protection: detected a repeating {period}-call cycle ({names}) \
+                         with unchanged results, repeated {repeats} times. Stopping to avoid an infinite \
+                         loop. Try a different approach or report what is blocking progress."
+                    ));
+                }
+                return LoopVerdict::Warn(format!(
+                    "SYSTEM_NOTE: Model loop protection: detected a repeating {period}-call cycle ({names}) \
+                     with unchanged results, repeated {repeats} times. Do not keep repeating this pattern. \
+                     Change your approach, or answer the user with what you found and what is blocking you."
+                ));
+            }
+        }
+
+        LoopVerdict::Ok
+    }
+
+    /// Length of the trailing run of identical (call, result) signatures.
+    fn trailing_run_len(&self) -> usize {
+        let Some(last) = self.recent.back() else {
+            return 0;
+        };
+        let mut n = 0usize;
+        for sig in self.recent.iter().rev() {
+            if sig == last {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        n
+    }
+
+    fn repeating_cycle_period(&self) -> Option<usize> {
+        for period in [2usize, 3, 4] {
+            let needed = period * Self::CYCLE_REPEATS;
+            if self.recent.len() < needed {
+                continue;
+            }
+            let tail: Vec<&String> = self.recent.iter().rev().take(needed).collect();
+            let mut ok = true;
+            for i in 0..(needed - period) {
+                if tail[i] != tail[i + period] {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            // A constant run is handled by trailing_run_len; require actual
+            // alternation here so the two detectors don't overlap.
+            if tail.iter().take(period).all(|s| *s == tail[0]) {
+                continue;
+            }
+            return Some(period);
+        }
+        None
+    }
+
+    fn cycle_repeats(&self, period: usize) -> usize {
+        if self.recent.len() < period {
+            return 0;
+        }
+        let tail: Vec<&String> = self.recent.iter().rev().collect();
+        let mut repeats = 1usize;
+        while tail.len() >= (repeats + 1) * period {
+            let mut same = true;
+            for i in 0..period {
+                if tail[repeats * period + i] != tail[i] {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                repeats += 1;
+            } else {
+                break;
+            }
+        }
+        repeats
+    }
+
+    fn cycle_label(&self, period: usize) -> String {
+        let mut labels: Vec<String> = Vec::new();
+        let start = self.recent.len().saturating_sub(period);
+        for sig in self.recent.iter().skip(start) {
+            labels.push(short_sig_label(sig));
+        }
+        labels.join(" -> ")
+    }
+}
+
+/// Calls where repetition is the intended behavior, not a loop: polling a
+/// background job or re-viewing a canvas after an edit can legitimately
+/// return the same result several times while the world outside the tool
+/// changes.
+fn loop_guard_exempt(call: &Value) -> bool {
+    match call["tool"].as_str() {
+        Some("jobs") => true,
+        Some("draw_picture") => call["action"].as_str() == Some("view"),
+        _ => false,
+    }
+}
+
+/// Stable signature for a tool call, used by loop detection.
+fn tool_call_signature(call: &Value) -> String {
+    serde_json::to_string(call).unwrap_or_else(|_| format!("{call:?}"))
+}
+
+/// Stable fingerprint of a tool result. Hashed so a large image payload
+/// never gets copied into the guard's history.
+fn tool_result_signature(result: &Value) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(result)
+        .unwrap_or_else(|_| format!("{result:?}"))
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Short human label for a tool call (tool name + key arg) for diagnostics.
+fn short_call_label(call: &Value) -> String {
+    let tool = call["tool"].as_str().unwrap_or("?");
+    let arg = [
+        "file_path",
+        "path",
+        "command",
+        "query",
+        "url",
+        "action",
+        "name",
+    ]
+    .iter()
+    .find_map(|k| call.get(*k).and_then(Value::as_str))
+    .unwrap_or("");
+    if arg.is_empty() {
+        tool.to_string()
+    } else {
+        let arg = if arg.chars().count() > 80 {
+            let mut s: String = arg.chars().take(80).collect();
+            s.push('…');
+            s
+        } else {
+            arg.to_string()
+        };
+        format!("{tool} {arg}")
+    }
+}
+
+/// Label for a stored JSON call signature (best-effort).
+fn short_sig_label(sig: &str) -> String {
+    serde_json::from_str::<Value>(sig)
+        .ok()
+        .map(|v| short_call_label(&v))
+        .unwrap_or_else(|| "?".to_string())
 }
 
 /// Heuristic: model produced a visible reply after tool work, but it reads like
@@ -1861,6 +2130,121 @@ mod tests {
         let head = capped.split("\n[... diff").next().unwrap();
         assert!(head.len() <= DIFF_CONTENT_CAP);
         assert!(head.len().is_multiple_of(2)); // no split multi-byte char
+    }
+
+    fn tool_call(tool: &str, path: &str) -> Value {
+        json!({"tool": tool, "file_path": path})
+    }
+
+    fn fixed_result() -> Value {
+        json!({"ok": true, "output": "same output"})
+    }
+
+    #[test]
+    fn loop_guard_warns_then_stops_on_unchanged_repeats() {
+        let mut guard = LoopGuard::default();
+        let call = tool_call("read", "src/main.rs");
+        let result = fixed_result();
+        for _ in 0..3 {
+            assert_eq!(guard.check(&call, &result), LoopVerdict::Ok);
+        }
+        match guard.check(&call, &result) {
+            LoopVerdict::Warn(msg) => {
+                assert!(msg.contains("4 times in a row"), "actual: {msg}");
+                assert!(msg.contains("read src/main.rs"), "actual: {msg}");
+            }
+            other => panic!("expected Warn, got {other:?}"),
+        }
+        for _ in 0..3 {
+            assert_eq!(guard.check(&call, &result), LoopVerdict::Ok);
+        }
+        match guard.check(&call, &result) {
+            LoopVerdict::Stop(msg) => {
+                assert!(msg.contains("8 times in a row"), "actual: {msg}");
+                assert!(msg.contains("infinite loop"), "actual: {msg}");
+            }
+            other => panic!("expected Stop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn loop_guard_treats_changing_results_as_progress() {
+        let mut guard = LoopGuard::default();
+        let call = tool_call("bash", "cargo test");
+        for i in 0..20 {
+            let result = json!({"ok": true, "output": format!("test {i}")});
+            assert_eq!(
+                guard.check(&call, &result),
+                LoopVerdict::Ok,
+                "a changed result is progress even with the same call"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_guard_allows_varied_calls() {
+        let mut guard = LoopGuard::default();
+        for i in 0..20 {
+            let call = tool_call("read", &format!("src/file{i}.rs"));
+            assert_eq!(
+                guard.check(&call, &fixed_result()),
+                LoopVerdict::Ok,
+                "varied calls must not trip guard"
+            );
+        }
+    }
+
+    #[test]
+    fn loop_guard_exempts_polling_and_canvas_view() {
+        let mut guard = LoopGuard::default();
+        let jobs = json!({"tool": "jobs", "action": "poll", "id": "job-1"});
+        let view = json!({"tool": "draw_picture", "action": "view"});
+        for _ in 0..20 {
+            assert_eq!(guard.check(&jobs, &fixed_result()), LoopVerdict::Ok);
+            assert_eq!(guard.check(&view, &fixed_result()), LoopVerdict::Ok);
+        }
+    }
+
+    #[test]
+    fn loop_guard_detects_alternating_cycle() {
+        let mut guard = LoopGuard::default();
+        let a = tool_call("read", "a.rs");
+        let b = tool_call("read", "b.rs");
+        let result_a = json!({"ok": true, "output": "a"});
+        let result_b = json!({"ok": true, "output": "b"});
+        let mut saw_warn = false;
+        let mut saw_stop = false;
+        for _ in 0..8 {
+            match guard.check(&a, &result_a) {
+                LoopVerdict::Warn(_) => saw_warn = true,
+                LoopVerdict::Stop(_) => {
+                    saw_stop = true;
+                    break;
+                }
+                LoopVerdict::Ok => {}
+            }
+            match guard.check(&b, &result_b) {
+                LoopVerdict::Warn(_) => saw_warn = true,
+                LoopVerdict::Stop(_) => {
+                    saw_stop = true;
+                    break;
+                }
+                LoopVerdict::Ok => {}
+            }
+        }
+        assert!(saw_warn, "alternating cycle should warn");
+        assert!(saw_stop, "persisting alternating cycle should stop");
+    }
+
+    #[test]
+    fn tool_call_signature_is_stable_for_same_call() {
+        let a = json!({"tool":"bash","command":"cargo test"});
+        let b = json!({"tool":"bash","command":"cargo test"});
+        assert_eq!(tool_call_signature(&a), tool_call_signature(&b));
+        let c = json!({"tool":"bash","command":"cargo build"});
+        assert_ne!(tool_call_signature(&a), tool_call_signature(&c));
+        assert_eq!(tool_result_signature(&a), tool_result_signature(&b));
+        assert_ne!(tool_result_signature(&a), tool_result_signature(&c));
     }
 
     /// A tool result carrying an image becomes a multimodal user message when
