@@ -1836,11 +1836,12 @@ impl App {
         kitty::cell_rect(image.width, image.height, cell_w, cell_h, width)
     }
 
-    /// Terminal-absolute anchors for every image block fully inside the chat
+    /// Terminal-absolute anchors for every image block intersecting the chat
     /// viewport. An image block is a label row followed by blank rows owned
     /// by the same card; the scan walks the owner map and keeps blank runs
     /// whose preceding row is that card's label. Blocks cut by a viewport
-    /// edge get no anchor — the layer is deleted, never bled over a border.
+    /// edge get a source-cropped anchor, never a shrunken one, so scrolling
+    /// reveals the hidden part of the image at its original scale.
     fn image_anchors_for(
         &self,
         lines: &[Line<'static>],
@@ -1880,13 +1881,13 @@ impl App {
         anchors
     }
 
-    /// Anchor for one image block when visible. Visibility is decided in
-    /// transcript indices *before* any screen row exists. A block whose top is
-    /// above the viewport is hidden (placing it at the top row would pin a
-    /// stale image there while the transcript scrolls past — the frozen-image
-    /// bug). A block cut by the bottom edge is shown clipped to the visible
-    /// rows so images don't disappear until they fully fit; cols/rows are
-    /// scaled proportionally to preserve aspect.
+    /// Anchor for one image block when any of its rows are visible. Visibility
+    /// is decided in transcript indices *before* any screen row exists: the
+    /// bottom edge crops the source height, the top edge advances the source
+    /// y offset. The destination keeps the image's full width; only its height
+    /// follows the visible rows. Scaling the destination down made images
+    /// shrink while scrolling, so the hidden part is selected in source pixels
+    /// instead and displayed at the same scale.
     fn anchor_for_block(
         &self,
         card_id: u64,
@@ -1904,32 +1905,50 @@ impl App {
         let top = main_area.y + 1;
         let inner_height = main_area.height.saturating_sub(2);
         // The viewport shows transcript rows [scroll, scroll + inner_height).
-        // Keep the top-clipped case hidden (frozen-image bug), but allow
-        // bottom clipping so an image becomes visible as soon as its top row
-        // enters the viewport.
-        let viewport_end = scroll as usize + inner_height as usize;
+        let viewport_start = scroll as usize;
+        let viewport_end = viewport_start + inner_height as usize;
         let block_end = line_idx + rows as usize;
-        if line_idx < scroll as usize || line_idx >= viewport_end {
+        let visible_start = line_idx.max(viewport_start);
+        let visible_end = block_end.min(viewport_end);
+        if visible_start >= visible_end {
             return None;
         }
-        let visible_rows = (viewport_end.min(block_end) - line_idx) as u16;
-        if visible_rows == 0 {
-            return None;
-        }
-        let (visible_cols, visible_rows) = if visible_rows < rows {
-            let scaled_cols = ((cols as u32 * visible_rows as u32) / rows as u32).max(1) as u16;
-            (scaled_cols, visible_rows)
-        } else {
-            (cols, rows)
-        };
-        let offset = (line_idx - scroll as usize) as u16;
+        let skip_rows = (visible_start - line_idx) as u16;
+        let visible_rows = (visible_end - visible_start) as u16;
         Some(kitty::ImageAnchor {
             card_id,
-            row: top + offset,
+            row: top + (visible_start - viewport_start) as u16,
             col: main_area.x + 1,
-            cols: visible_cols,
+            cols,
             rows: visible_rows,
+            crop: Self::image_crop(image, rows, skip_rows, visible_rows),
         })
+    }
+
+    /// Source-pixel crop matching `skip_rows..skip_rows + visible_rows` of a
+    /// placeholder block. `FULL` avoids emitting crop keys for the common case
+    /// so a fully visible image is placed exactly as before.
+    fn image_crop(
+        image: &ToolImage,
+        rows: u16,
+        skip_rows: u16,
+        visible_rows: u16,
+    ) -> kitty::ImageCrop {
+        let rows = rows.max(1) as u64;
+        if skip_rows == 0 && visible_rows as u64 == rows {
+            return kitty::ImageCrop::FULL;
+        }
+        let height = image.height.max(1) as u64;
+        let y0 = (height * skip_rows as u64 / rows).min(height - 1);
+        let y1 = (height * (skip_rows as u64 + visible_rows as u64) / rows)
+            .max(y0 + 1)
+            .min(height);
+        kitty::ImageCrop {
+            x: 0,
+            y: y0 as u32,
+            w: image.width.max(1),
+            h: (y1 - y0) as u32,
+        }
     }
 
     /// Prefix marking an image block's label row. The anchor scan uses it to
@@ -3137,18 +3156,16 @@ mod tests {
         assert!(anchors[0].row >= 4);
     }
 
-    /// Regression guard for the frozen-image bug: a block above the viewport
-    /// must lose its anchor instead of pinning to the pane's first row, and a
-    /// fully visible block must track the scroll one row per transcript line.
+    /// A partially visible image must keep its width and crop the visible
+    /// slice; only a fully off-screen block loses its anchor. Scaling the
+    /// destination down here made images shrink while scrolling.
     #[test]
-    fn image_anchor_tracks_scroll_and_drops_above_the_viewport() {
+    fn image_anchor_crops_while_partially_visible_and_drops_when_gone() {
         let mut app = image_app(160, 160);
         app.inline_images = true;
-        // Filler above and below the card: enough rows to scroll the block into
-        // view, track it, and finally past the top edge. Without filler below,
-        // `chat_scroll` would clamp the off-screen positions back into view and
-        // the regression would hide.
-        let filler = (0..30)
+        // Filler above and below the card keeps every scroll position reachable
+        // instead of letting `chat_scroll` clamp the off-screen cases away.
+        let filler = (0..50)
             .map(|i| format!("filler paragraph {i}"))
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -3180,60 +3197,91 @@ mod tests {
             .expect("label row");
         let block_idx = (label_idx + 1) as u16;
         let (cell_w, cell_h) = kitty::cell_size();
-        let (_, block_rows) = kitty::cell_rect(160, 160, cell_w, cell_h, chat_width);
+        let (cols, block_rows) = kitty::cell_rect(160, 160, cell_w, cell_h, chat_width);
         let inner_height = app.chat_area.height.saturating_sub(2);
         let top = app.chat_area.y + 1;
         assert!(
             block_rows <= inner_height,
             "test needs the block to fit one viewport: {block_rows} > {inner_height}"
         );
+
+        fn rendered_anchor(
+            app: &mut App,
+            terminal: &mut Terminal<TestBackend>,
+        ) -> Option<kitty::ImageAnchor> {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            app.image_anchors().first().copied()
+        }
+
         // Below the viewport at scroll 0: no anchor.
         app.scroll = 0;
-        {
-            let mut frame = terminal.get_frame();
-            app.render(&mut frame);
-        }
-        assert!(app.image_anchors().is_empty());
-        // Fully visible: the anchor tracks the scroll one row per line.
+        assert!(rendered_anchor(&mut app, &mut terminal).is_none());
+
+        // Top entering from the bottom: the block tracks the scroll and any
+        // bottom clipping crops source pixels instead of shrinking the image.
         for delta in [0u16, 1, 2] {
-            app.scroll = block_idx - delta;
-            {
-                let mut frame = terminal.get_frame();
-                app.render(&mut frame);
+            app.scroll = block_idx.saturating_sub(delta);
+            let anchor = rendered_anchor(&mut app, &mut terminal)
+                .expect("image should be visible from the bottom edge");
+            let expected_rows = block_rows.min(inner_height.saturating_sub(delta));
+            assert_eq!(anchor.row, top + delta, "scroll = block - {delta}");
+            assert_eq!(anchor.cols, cols, "partial images must not shrink");
+            assert_eq!(anchor.rows, expected_rows);
+            if expected_rows < block_rows {
+                assert_eq!(anchor.crop.y, 0);
+                assert!(anchor.crop.h > 0 && anchor.crop.h < 160);
             }
-            let rows: Vec<u16> = app.image_anchors().iter().map(|a| a.row).collect();
-            assert_eq!(rows, vec![top + delta], "scroll = block - {delta}");
         }
-        // Cut by the top edge, then fully above it: the layer is deleted, never
-        // pinned to the pane's first row (the frozen-image bug).
-        for delta in [1u16, 10] {
+
+        // Bottom edge: force only the image's first row into the last visible
+        // transcript row. It must keep its full width and crop its source, not
+        // shrink to a tiny thumbnail.
+        let bottom_scroll = block_idx.saturating_sub(inner_height.saturating_sub(1));
+        app.scroll = bottom_scroll;
+        let anchor = rendered_anchor(&mut app, &mut terminal)
+            .expect("image should be visible from the bottom edge");
+        assert_eq!(anchor.row, top + inner_height - 1);
+        assert_eq!(anchor.cols, cols, "bottom-clipped image must not shrink");
+        assert_eq!(anchor.rows, 1);
+        assert_eq!(anchor.crop.y, 0);
+        assert!(anchor.crop.h > 0 && anchor.crop.h < 160);
+
+        // Top above the viewport: crop the lower slice at the pane's first row
+        // instead of pinning (or shrinking) the whole image there.
+        for delta in [1u16, block_rows.saturating_sub(1)] {
+            if delta == 0 || delta >= block_rows {
+                continue;
+            }
             app.scroll = block_idx + delta;
-            {
-                let mut frame = terminal.get_frame();
-                app.render(&mut frame);
-            }
+            let anchor = rendered_anchor(&mut app, &mut terminal)
+                .expect("image should stay visible while any row overlaps");
+            assert_eq!(anchor.row, top, "top-clipped image anchors at pane top");
+            assert_eq!(anchor.cols, cols, "partial images must not shrink");
+            assert_eq!(anchor.rows, block_rows.saturating_sub(delta));
             assert!(
-                app.image_anchors().is_empty(),
-                "block {delta} lines past its first row must lose its anchor"
+                anchor.crop.y > 0,
+                "top-clipped slice starts lower in source"
             );
+            assert!(anchor.crop.h > 0 && anchor.crop.h < 160);
         }
+
+        // Fully above it: the layer is deleted, never pinned at the top row.
+        let gone = block_idx + block_rows + 1;
+        app.scroll = gone;
+        assert!(rendered_anchor(&mut app, &mut terminal).is_none());
         assert!(
-            app.max_scroll > block_idx + 10,
+            app.max_scroll > gone,
             "filler must keep the off-screen positions reachable"
         );
-        // Re-entering the viewport re-anchors.
+
+        // Re-entering the viewport re-anchors the full image.
         app.scroll = block_idx;
-        {
-            let mut frame = terminal.get_frame();
-            app.render(&mut frame);
-        }
-        assert_eq!(
-            app.image_anchors()
-                .iter()
-                .map(|a| a.row)
-                .collect::<Vec<u16>>(),
-            vec![top]
-        );
+        let anchor = rendered_anchor(&mut app, &mut terminal).expect("re-entered image");
+        assert_eq!(anchor.row, top);
+        assert_eq!(anchor.cols, cols);
+        assert_eq!(anchor.rows, block_rows);
+        assert_eq!(anchor.crop, kitty::ImageCrop::FULL);
     }
 
     /// With the command palette open over the chat, image anchors are cleared
