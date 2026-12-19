@@ -16,8 +16,8 @@ use ratatui::{
 };
 
 use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, VisionMode};
+use crate::persona::Persona;
 use crate::session::SessionInfo;
-use crate::settings::Settings;
 use crate::ui::persona::{self, PersonaForm};
 use crate::ui::{glyphs, theme};
 
@@ -42,8 +42,8 @@ pub enum DialogAction {
     Theme(theme::ThemeName),
     /// Resume the chosen session (already loaded by the picker's owner).
     Restore(SessionInfo),
-    /// The persona form was submitted: persist these settings.
-    Persona(Box<Settings>),
+    /// The persona form was submitted: persist these personas.
+    Persona(Box<Persona>),
 }
 
 /// Editable value of one dialog field.

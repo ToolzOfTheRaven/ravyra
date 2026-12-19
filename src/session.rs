@@ -313,6 +313,7 @@ mod tests {
             home: home.to_path_buf(),
             initial_message: None,
             settings: crate::settings::Settings::default(),
+            persona: crate::persona::Persona::default(),
         }
     }
 

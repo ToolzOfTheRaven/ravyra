@@ -21,7 +21,7 @@ use crate::agent::{self, WorkerCommand};
 use crate::compaction;
 use crate::config::Config;
 use crate::llm::LlmClient;
-use crate::settings::Settings;
+use crate::persona::Persona;
 use crate::tools::ToolContext;
 use crate::ui::app::{App, InputAction, UiEvent};
 use crate::ui::kitty::Graphics;
@@ -60,12 +60,12 @@ type Screen = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdo
 
 /// First-run gate: pop the two-page persona form whenever the user name
 /// or Pixy's own persona profile is missing, persist the completed profile
-/// to `settings.yaml`, and adopt it into the config. Skipping (Esc) leaves
-/// settings untouched, so the form reappears next start.
+/// to `persona.yaml`, and adopt it into the config. Skipping (Esc) leaves
+/// the stored personas untouched, so the form reappears next start.
 fn ensure_user_profile(terminal: &mut Screen, config: &mut Config) -> Result<()> {
-    let stored = Settings::load(&config.home).context("loading user settings")?;
-    config.settings = stored.clone();
-    if stored.user_name.is_some() && stored.pixy_setup_done {
+    let stored = Persona::load(&config.home).context("loading personas")?;
+    config.persona = stored.clone();
+    if stored.user_name.is_some() && stored.setup_done {
         return Ok(());
     }
     let mut form = PersonaForm::new(&stored);
@@ -85,11 +85,9 @@ fn ensure_user_profile(terminal: &mut Screen, config: &mut Config) -> Result<()>
         match form.handle_key(key.code) {
             PersonaFormAction::Continue => {}
             PersonaFormAction::Skipped => return Ok(()),
-            PersonaFormAction::Submitted(settings) => {
-                settings
-                    .save(&config.home)
-                    .context("saving user settings")?;
-                config.settings = *settings;
+            PersonaFormAction::Submitted(persona) => {
+                persona.save(&config.home).context("saving personas")?;
+                config.persona = *persona;
                 return Ok(());
             }
         }
