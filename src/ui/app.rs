@@ -3039,9 +3039,6 @@ fn common_prefix(items: &[String]) -> String {
     first[..cut].to_string()
 }
 
-/// Rows moved per wheel notch (§2).
-const WHEEL_STEP: u16 = 3;
-
 /// Clipboard helpers tried in order when a path-like line is clicked (§2).
 const CLIPBOARD_TOOLS: &[(&str, &[&str])] = &[
     ("wl-copy", &[]),
