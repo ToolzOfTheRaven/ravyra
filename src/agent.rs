@@ -196,6 +196,8 @@ struct Worker {
 }
 
 /// Background agent task: owns the session, streams events to the TUI.
+/// The cancel flag is owned by the caller (the TUI) so it can interrupt a
+/// stuck stream from outside — e.g. on quit, before the bounded join.
 pub async fn worker(
     client: LlmClient,
     tools: ToolContext,
@@ -203,6 +205,7 @@ pub async fn worker(
     context_window: usize,
     mut commands: mpsc::UnboundedReceiver<WorkerCommand>,
     events: mpsc::UnboundedSender<UiEvent>,
+    cancel: Arc<AtomicBool>,
 ) {
     let mut worker = Worker {
         client,
@@ -212,7 +215,7 @@ pub async fn worker(
         plan_mode: false,
         compaction_gate: CompactionGate::default(),
         events,
-        cancel: Arc::new(AtomicBool::new(false)),
+        cancel,
         next_tool_id: 1,
     };
 
@@ -1946,6 +1949,7 @@ mod tests {
             32_768,
             cmd_rx,
             events,
+            Arc::new(AtomicBool::new(false)),
         ));
         commands.send(WorkerCommand::SetPlanMode(true)).unwrap();
         commands.send(WorkerCommand::Shutdown).unwrap();

@@ -3,6 +3,8 @@
 //! Owns the alternate screen / raw mode lifecycle, mouse + bracketed-paste
 //! capture, resize handling, and a dirty-flag render loop throttled to ~30 fps.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -13,7 +15,7 @@ use crossterm::event::{
 use crossterm::{execute, terminal};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TryRecvError};
 
 use crate::agent::{self, WorkerCommand};
 use crate::compaction;
@@ -30,6 +32,13 @@ use crate::ui::persona::{self, PersonaForm, PersonaFormAction};
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 /// How long to wait for terminal events before re-checking dirty state.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Grace period for the worker to unwind after `Shutdown` + cancel before we
+/// abort it. A wedged worker must never freeze the quit path — the terminal
+/// gets restored one way or the other.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// Note shown when the agent worker task is gone (panic or early exit). The
+/// UI must unstick from `Thinking` instead of hanging silently forever.
+const WORKER_DEAD: &str = "agent worker died unexpectedly — restart pixy to continue";
 
 /// Enter the alternate screen, run the TUI, restore the terminal.
 pub async fn run_tui(config: Config, tools: ToolContext) -> Result<()> {
@@ -168,6 +177,10 @@ async fn event_loop(
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    // The TUI owns the cancel flag so quit can interrupt a stuck stream from
+    // outside (the `chat_stream` cancel watcher wakes on it) before the
+    // bounded join below.
+    let cancel = Arc::new(AtomicBool::new(false));
     let worker = tokio::spawn(agent::worker(
         client,
         tools,
@@ -175,8 +188,10 @@ async fn event_loop(
         context_window,
         cmd_rx,
         ev_tx,
+        cancel.clone(),
     ));
 
+    let mut worker_dead = false;
     let mut app = App::new_with_vision(
         config.model.clone(),
         config.base_url.clone(),
@@ -193,18 +208,28 @@ async fn event_loop(
     let mut should_quit = false;
 
     while !should_quit {
-        if drain_events(&mut ev_rx, &mut app, graphics) {
-            dirty = true;
+        if !worker_dead {
+            let (applied, dead) = drain_events(&mut ev_rx, &mut app, graphics);
+            worker_dead = dead;
+            if applied {
+                dirty = true;
+            }
         }
 
         // Deliver queued messages once the agent goes idle (§6 queue flush).
-        if !app.is_busy() {
+        // A dead worker never flushes: the queue stays intact for a restart.
+        if !worker_dead && !app.is_busy() {
             let queued = app.take_queued();
             if !queued.is_empty() {
                 for text in queued {
                     app.push_user(&text);
                     app.begin_turn();
-                    let _ = cmd_tx.send(WorkerCommand::Message(text));
+                    send_command(
+                        &cmd_tx,
+                        WorkerCommand::Message(text),
+                        &mut app,
+                        &mut worker_dead,
+                    );
                 }
                 dirty = true;
             }
@@ -232,22 +257,52 @@ async fn event_loop(
                         InputAction::Send(text) => {
                             app.push_user(&text);
                             app.begin_turn();
-                            let _ = cmd_tx.send(WorkerCommand::Message(text));
+                            send_command(
+                                &cmd_tx,
+                                WorkerCommand::Message(text),
+                                &mut app,
+                                &mut worker_dead,
+                            );
                         }
                         InputAction::SetModel(cfg) => {
-                            let _ = cmd_tx.send(WorkerCommand::SetModel(cfg));
+                            send_command(
+                                &cmd_tx,
+                                WorkerCommand::SetModel(cfg),
+                                &mut app,
+                                &mut worker_dead,
+                            );
                         }
                         InputAction::SetPlanMode(enabled) => {
-                            let _ = cmd_tx.send(WorkerCommand::SetPlanMode(enabled));
+                            send_command(
+                                &cmd_tx,
+                                WorkerCommand::SetPlanMode(enabled),
+                                &mut app,
+                                &mut worker_dead,
+                            );
                         }
                         InputAction::ListModels => {
-                            let _ = cmd_tx.send(WorkerCommand::ListModels);
+                            send_command(
+                                &cmd_tx,
+                                WorkerCommand::ListModels,
+                                &mut app,
+                                &mut worker_dead,
+                            );
                         }
                         InputAction::RestoreSession(session) => {
-                            let _ = cmd_tx.send(WorkerCommand::RestoreSession(session));
+                            send_command(
+                                &cmd_tx,
+                                WorkerCommand::RestoreSession(session),
+                                &mut app,
+                                &mut worker_dead,
+                            );
                         }
                         InputAction::Cancel => {
-                            let _ = cmd_tx.send(WorkerCommand::Cancel);
+                            send_command(
+                                &cmd_tx,
+                                WorkerCommand::Cancel,
+                                &mut app,
+                                &mut worker_dead,
+                            );
                         }
                         InputAction::Quit => should_quit = true,
                         InputAction::None => {}
@@ -284,39 +339,162 @@ async fn event_loop(
                 Ok(Event::FocusGained) | Ok(Event::FocusLost) => {}
                 Ok(_) => {}
                 Err(error) => {
-                    let _ = cmd_tx.send(WorkerCommand::Shutdown);
-                    let _ = worker.await;
+                    shutdown_worker(&cancel, &cmd_tx, worker).await;
                     return Err(error).context("reading terminal events");
                 }
             }
         }
     }
 
-    let _ = cmd_tx.send(WorkerCommand::Shutdown);
-    let _ = worker.await;
+    shutdown_worker(&cancel, &cmd_tx, worker).await;
     Ok(())
+}
+
+/// Ask the worker to stop, then join it with a bounded grace period.
+///
+/// The cancel flag is set first so an in-flight stream breaks out immediately
+/// (the `chat_stream` cancel watcher wakes on it); the timeout + abort is the
+/// backstop for anything that ignores cancel (a long tool call, a blocked
+/// filesystem op). Without this bound, a wedged worker freezes the quit path
+/// and `restore_terminal()` never runs.
+async fn shutdown_worker(
+    cancel: &AtomicBool,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    mut worker: tokio::task::JoinHandle<()>,
+) {
+    cancel.store(true, Ordering::Relaxed);
+    let _ = cmd_tx.send(WorkerCommand::Shutdown);
+    if tokio::time::timeout(SHUTDOWN_GRACE, &mut worker)
+        .await
+        .is_err()
+    {
+        worker.abort();
+        let _ = worker.await; // reap the aborted task
+    }
 }
 
 /// Forward every pending agent event into the app state, caching image
 /// payloads for the graphics layer on the way through.
-/// Returns true if at least one event was applied (frame becomes dirty).
+///
+/// Returns `(applied, worker_dead)`: `applied` means at least one event
+/// changed state (frame becomes dirty); `worker_dead` means the event channel
+/// was dropped with no live sender — the worker task is gone, the app gets an
+/// error note so it can never strand in `Thinking` forever.
 fn drain_events(
     rx: &mut mpsc::UnboundedReceiver<UiEvent>,
     app: &mut App,
     graphics: &mut Graphics,
-) -> bool {
+) -> (bool, bool) {
     let mut applied = false;
-    while let Ok(event) = rx.try_recv() {
-        if let UiEvent::ToolOutput {
-            id,
-            image: Some(image),
-            ..
-        } = &event
-        {
-            graphics.register(*id, image.png.clone());
+    let mut dead = false;
+    loop {
+        match rx.try_recv() {
+            Ok(event) => {
+                if let UiEvent::ToolOutput {
+                    id,
+                    image: Some(image),
+                    ..
+                } = &event
+                {
+                    graphics.register(*id, image.png.clone());
+                }
+                app.apply_event(event);
+                applied = true;
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                dead = true;
+                break;
+            }
         }
-        app.apply_event(event);
+    }
+    if dead {
+        app.apply_event(UiEvent::Error(WORKER_DEAD.to_string()));
         applied = true;
     }
-    applied
+    (applied, dead)
+}
+
+/// Send a command to the worker. A dead channel means the worker task is
+/// gone: instead of swallowing the `SendError` (which would strand the UI in
+/// `Thinking`), flag the worker dead and surface a visible error note.
+fn send_command(
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    command: WorkerCommand,
+    app: &mut App,
+    worker_dead: &mut bool,
+) {
+    if cmd_tx.send(command).is_ok() {
+        return;
+    }
+    *worker_dead = true;
+    app.apply_event(UiEvent::Error(WORKER_DEAD.to_string()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Minimal app for event-plumbing tests: no server, no transcript.
+    fn test_app() -> App {
+        App::new_with_vision(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            crate::models::VisionMode::Off,
+            PathBuf::from("."),
+            PathBuf::from("."),
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn drain_events_noop_when_empty() {
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = test_app();
+        let mut graphics = Graphics::new();
+        assert_eq!(
+            drain_events(&mut rx, &mut app, &mut graphics),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn drain_events_unsticks_app_when_worker_dies() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = test_app();
+        let mut graphics = Graphics::new();
+        app.begin_turn();
+        assert!(app.is_busy(), "begin_turn must put the app in a busy state");
+        drop(tx); // the worker task is gone
+        let (applied, dead) = drain_events(&mut rx, &mut app, &mut graphics);
+        assert!(applied && dead, "death must surface as applied + dead");
+        assert!(
+            !app.is_busy(),
+            "the error note must unstick the app from Thinking"
+        );
+    }
+
+    #[test]
+    fn send_command_flags_worker_when_channel_is_dead() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let mut app = test_app();
+        let mut dead = false;
+        send_command(&tx, WorkerCommand::Cancel, &mut app, &mut dead);
+        assert!(dead, "a failed send must flag the worker dead");
+        assert!(!app.is_busy(), "the error note unsticks the app");
+    }
+
+    #[test]
+    fn send_command_succeeds_while_worker_alive() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut app = test_app();
+        let mut dead = false;
+        send_command(&tx, WorkerCommand::Cancel, &mut app, &mut dead);
+        assert!(!dead);
+        drop(rx);
+    }
 }

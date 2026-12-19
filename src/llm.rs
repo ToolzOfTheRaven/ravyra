@@ -4,6 +4,20 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Upper bound on waiting for response headers after the request is sent.
+/// Body streaming is governed by `STREAM_IDLE_TIMEOUT` instead, so this only
+/// covers "server accepted the connection but never answered".
+const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum silence tolerated between SSE chunks. A live server always makes
+/// progress eventually; minutes of total silence mean the socket is dead
+/// (half-open TCP, wedged server). Esc cancels long before this fires —
+/// this is the no-one-pressed-anything backstop.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Poll interval of the cancel watcher; bounds Esc latency against a silent
+/// stream (the watcher is raced against every chunk read).
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 use crate::config::Config;
 use crate::models::{normalize_base_url, ModelConfig, ThinkingMode};
@@ -23,11 +37,12 @@ pub struct AssistantTurn {
 
 impl LlmClient {
     pub fn new(config: Config) -> Self {
-        // Review (Low): bound the connect phase so an unreachable server
-        // fails fast instead of hanging the turn. Streaming stays unbounded
-        // on purpose — a quiet model must not be killed mid-generation.
+        // Bound the connect phase so an unreachable server fails fast instead
+        // of hanging the turn. Header wait and inter-chunk silence get their
+        // own bounds in `chat_stream` (RESPONSE_HEADER_TIMEOUT /
+        // STREAM_IDLE_TIMEOUT) so a wedged server can never freeze a turn.
         let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { http, config }
@@ -127,8 +142,11 @@ impl LlmClient {
 
     /// Streaming chat: invoke `on_delta` for every content token as it
     /// arrives, then return the complete assistant turn. Stops early (with
-    /// whatever arrived so far) when `cancel` is set. Generic over the
-    /// callback so the returned future stays `Send` when the closure is.
+    /// whatever arrived so far) when `cancel` is set — the cancel watcher is
+    /// raced against every chunk read, so Esc works even while the socket is
+    /// silent. Fails loudly if the server stops sending chunks for
+    /// `STREAM_IDLE_TIMEOUT`. Generic over the callback so the returned
+    /// future stays `Send` when the closure is.
     pub async fn chat_stream<F>(
         &self,
         messages: &[Value],
@@ -146,13 +164,19 @@ impl LlmClient {
         });
         apply_thinking_mode(&mut body, self.config.thinking);
 
-        let response = self
-            .http
-            .post(format!("{}/chat/completions", self.config.base_url))
-            .json(&body)
-            .send()
-            .await
-            .context("chat/completions request failed")?;
+        let response = tokio::time::timeout(
+            RESPONSE_HEADER_TIMEOUT,
+            self.http
+                .post(format!("{}/chat/completions", self.config.base_url))
+                .json(&body)
+                .send(),
+        )
+        .await
+        .context(format!(
+            "server did not answer chat/completions within {}s — is the model or server wedged?",
+            RESPONSE_HEADER_TIMEOUT.as_secs()
+        ))?
+        .context("chat/completions request failed")?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -165,18 +189,32 @@ impl LlmClient {
         let mut full = String::new();
         let mut reasoning_open = false;
 
-        while let Some(chunk) = stream.next().await {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let chunk = chunk.context("reading stream chunk")?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+        loop {
+            // Race the cancel watcher against one chunk read: Esc breaks out
+            // even when the socket has gone silent, and a genuinely dead
+            // connection surfaces as an error instead of an infinite hang.
+            let next = tokio::select! {
+                _ = wait_for_cancel(cancel) => break,
+                chunk = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => chunk,
+            };
+            match next {
+                Err(_elapsed) => anyhow::bail!(
+                    "LLM server went silent for {}s mid-stream — the connection is dead. \
+                     Check the server (is the model still loaded?) and retry.",
+                    STREAM_IDLE_TIMEOUT.as_secs()
+                ),
+                Ok(None) => break, // stream ended (EOF)
+                Ok(Some(chunk)) => {
+                    let chunk = chunk.context("reading stream chunk")?;
+                    buffer.push_str(&String::from_utf8_lossy(&chunk));
 
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer.drain(..=pos);
-                if let Some(delta) = parse_sse_delta(&line) {
-                    absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
+                    while let Some(pos) = buffer.find('\n') {
+                        let line = buffer[..pos].trim().to_string();
+                        buffer.drain(..=pos);
+                        if let Some(delta) = parse_sse_delta(&line) {
+                            absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
+                        }
+                    }
                 }
             }
         }
@@ -198,6 +236,16 @@ impl LlmClient {
             tool_call: extract_tool_call(&full),
             content: full,
         })
+    }
+}
+
+/// Resolve when `cancel` is set. An `AtomicBool` can only be *polled*, so
+/// this bridges it into a future `tokio::select!` can race against the
+/// stream — the difference between "Esc works" and "Esc is ignored while a
+/// hung socket swallows the turn".
+async fn wait_for_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
     }
 }
 
@@ -969,6 +1017,9 @@ mod tests {
         WRAPPER_OPEN,
     };
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn strips_every_closed_tool_block() {
@@ -1413,5 +1464,29 @@ mod tests {
         let ctx = client.fetch_context_window().await;
         eprintln!("live context window: {ctx:?}");
         assert_eq!(ctx, Some(131_072));
+    }
+
+    #[tokio::test]
+    async fn cancel_watcher_returns_immediately_when_flag_set() {
+        let flag = AtomicBool::new(true);
+        tokio::time::timeout(Duration::from_secs(1), super::wait_for_cancel(&flag))
+            .await
+            .expect("flag already set — watcher must not sleep");
+    }
+
+    #[tokio::test]
+    async fn cancel_watcher_resolves_when_flag_set_later() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let flag = flag.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                flag.store(true, Ordering::Relaxed);
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), super::wait_for_cancel(&flag))
+            .await
+            .expect("flag set after 20ms — watcher must wake well within 5s");
+        setter.await.unwrap();
     }
 }
