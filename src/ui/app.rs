@@ -86,6 +86,8 @@ pub struct ToolDiff {
 pub enum DisplayRole {
     User,
     Error,
+    /// A harness-level notice (session stopped), drawn in the error colour.
+    System,
 }
 
 /// The agent-loop state machine (design notes §6).
@@ -122,9 +124,15 @@ impl ToolStatus {
 /// One entry of the append-only transcript.
 pub enum TranscriptItem {
     User(String),
-    Assistant { content: String, cancelled: bool },
+    Assistant {
+        content: String,
+        cancelled: bool,
+    },
     Tool(ToolCard),
     Error(String),
+    /// A harness-level notice printed in the error colour — e.g. the red
+    /// "session stopped" line Esc puts on the chat.
+    System(String),
     Note(String),
 }
 
@@ -298,6 +306,9 @@ pub struct App {
     /// Set when a cancel left `queue` waiting: the session is paused, and the
     /// queued messages resume with the next message the user sends.
     queue_on_hold: bool,
+    /// True from the moment Esc is pressed until the next message is sent.
+    /// The UI is already stopped; late worker events must not revive it.
+    cancel_pending: bool,
     input: String,
     /// Byte offset of the cursor within `input` (multi-line aware, §7).
     cursor: usize,
@@ -392,6 +403,7 @@ impl App {
             transcript: Vec::new(),
             queue: Vec::new(),
             queue_on_hold: false,
+            cancel_pending: false,
             input: String::new(),
             cursor: 0,
             attachments: Vec::new(),
@@ -486,7 +498,9 @@ impl App {
         );
         match event {
             UiEvent::Delta(delta) => {
-                self.state = AgentState::Thinking;
+                if !self.cancel_pending {
+                    self.state = AgentState::Thinking;
+                }
                 let est = delta.chars().count() / 4;
                 // Per-turn output estimate for the spinner only. The context
                 // meter is driven by ContextUsage, not by this accumulator —
@@ -524,7 +538,9 @@ impl App {
                     started: Instant::now(),
                     finished: None,
                 }));
-                self.state = AgentState::Running;
+                if !self.cancel_pending {
+                    self.state = AgentState::Running;
+                }
             }
             UiEvent::ToolRunning { id } => {
                 if let Some(card) = self.tool_card_mut(id) {
@@ -574,10 +590,14 @@ impl App {
                 self.compacting = false;
                 self.compaction_started = None;
                 self.flush_streaming(true);
-                self.transcript.push(TranscriptItem::Note(format!(
-                    "{} turn cancelled — partial output kept",
-                    glyphs::cancelled()
-                )));
+                // Esc already put the red "session stopped" line on the chat;
+                // this event only confirms it, so never print a second notice.
+                if !self.cancel_pending {
+                    self.transcript.push(TranscriptItem::Note(format!(
+                        "{} turn cancelled — partial output kept",
+                        glyphs::cancelled()
+                    )));
+                }
                 self.state = AgentState::Cancelled;
                 self.hold_queue_after_cancel();
             }
@@ -1155,6 +1175,7 @@ impl App {
     /// Layered Esc: cancel stream > clear input.
     fn handle_esc(&mut self) -> InputAction {
         if self.is_busy() {
+            self.stop_now();
             return InputAction::Cancel;
         }
         if !self.input.is_empty() || !self.attachments.is_empty() {
@@ -1163,6 +1184,28 @@ impl App {
             self.cursor = 0;
         }
         InputAction::None
+    }
+
+    /// Stop the turn locally, the instant Esc is pressed.
+    ///
+    /// The worker needs a round-trip to notice the cancel flag (and a running
+    /// command even longer); the UI must not keep the spinner and the live
+    /// THINKING block up until then. So the thinking buffer is dropped here,
+    /// the state goes to `Cancelled`, and the red stop line lands on the chat —
+    /// all before the `Cancel` command is even sent.
+    fn stop_now(&mut self) {
+        self.cancel_pending = true;
+        // Drop the live thinking/reply tail: it is no longer being produced.
+        self.flush_streaming(true);
+        self.streaming = None;
+        self.compacting = false;
+        self.compaction_started = None;
+        self.state = AgentState::Cancelled;
+        self.transcript.push(TranscriptItem::System(format!(
+            "{} session stopped — press Enter with a new message to continue",
+            glyphs::cancelled()
+        )));
+        self.auto_scroll = true;
     }
 
     fn handle_enter(&mut self) -> InputAction {
@@ -1190,6 +1233,8 @@ impl App {
         }
         let sent = self.compose_message(&text);
         self.reset_input();
+        // A new message lifts the stop: the session resumes, it is not paused.
+        self.cancel_pending = false;
         self.history.push(text);
         self.history_pos = None;
         self.auto_scroll = true;
@@ -2223,6 +2268,12 @@ impl App {
                         text.clone(),
                     )));
                 }
+                TranscriptItem::System(text) => {
+                    rows.push(TranscriptRow::plain(Self::message_line(
+                        DisplayRole::System,
+                        text.clone(),
+                    )));
+                }
                 TranscriptItem::Note(text) => {
                     rows.push(TranscriptRow::plain(Line::from(Span::styled(
                         text.clone(),
@@ -2738,6 +2789,11 @@ impl App {
             ),
             DisplayRole::Error => (
                 format!("[ERROR] {} > ", glyphs::err()),
+                theme::error_text(),
+                theme::error_text(),
+            ),
+            DisplayRole::System => (
+                format!("[SYSTEM] {} > ", glyphs::cancelled()),
                 theme::error_text(),
                 theme::error_text(),
             ),
@@ -4071,6 +4127,103 @@ mod tests {
             app.handle_key(key(KeyCode::Enter)),
             InputAction::None
         ));
+    }
+
+    /// Esc must end the thinking *locally and immediately*: the live THINKING
+    /// block is gone, the spinner is off, and a red system line says the
+    /// session stopped — all before the worker confirms anything.
+    #[test]
+    fn esc_stops_thinking_at_once_and_prints_a_red_stop_line() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("esc-stop"),
+            None,
+        );
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("<thinking>pondering".to_string()));
+        assert!(app.streaming.is_some(), "the live thinking block is up");
+
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Esc)),
+            InputAction::Cancel
+        ));
+
+        assert!(
+            app.streaming.is_none(),
+            "the live thinking block must vanish on Esc"
+        );
+        assert!(!app.is_busy(), "the spinner must stop on Esc");
+        assert!(
+            app.transcript.iter().any(|item| matches!(
+                item,
+                TranscriptItem::System(text) if text.contains("session stopped")
+            )),
+            "the red stop line must be on the chat"
+        );
+
+        // Late worker events must not revive the stopped turn.
+        app.apply_event(UiEvent::Delta("late token".to_string()));
+        assert!(!app.is_busy(), "a late delta must not restart the spinner");
+        // … and the worker's confirmation must not print a second notice.
+        app.apply_event(UiEvent::Cancelled);
+        assert_eq!(
+            app.transcript
+                .iter()
+                .filter(|item| matches!(item, TranscriptItem::System(_)))
+                .count(),
+            1,
+            "exactly one stop line"
+        );
+    }
+
+    /// The stop notice must reach the actual screen, not just the transcript:
+    /// render into a real buffer and check the text and the red colour land.
+    #[test]
+    fn the_stop_line_reaches_the_screen_in_red() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("esc-render"),
+            None,
+        );
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("<thinking>pondering".to_string()));
+        app.handle_key(key(KeyCode::Esc));
+
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let painted: String = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            painted.contains("session stopped"),
+            "the stop notice must be visible on screen"
+        );
+        assert!(
+            !painted.contains("THINKING (live)"),
+            "the live thinking block must be gone from the screen"
+        );
+        // The line carries the error colour somewhere on its row.
+        let red = theme::error_text().fg.expect("error style has a colour");
+        let row_with_stop = (0..24).find(|row| {
+            (0..80).any(|col| {
+                buffer[(col, *row)].fg == red && buffer[(col, *row)].symbol().contains('s')
+            })
+        });
+        assert!(
+            row_with_stop.is_some(),
+            "the stop line must be drawn in the error colour"
+        );
     }
 
     /// A paused session holds its queue: Esc stops the turn *and* the queued
