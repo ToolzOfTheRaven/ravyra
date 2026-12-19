@@ -804,10 +804,7 @@ mod tests {
         let mut rotated = sample_info(false);
         rotated.tor_rotations = 2;
         let text = side_panel_text(&rotated);
-        assert!(
-            text.contains("rotations"),
-            "missing rotation line: {text}"
-        );
+        assert!(text.contains("rotations"), "missing rotation line: {text}");
         assert!(text.contains('2'), "missing rotation count: {text}");
     }
 

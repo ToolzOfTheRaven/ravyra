@@ -158,12 +158,7 @@ async fn accept_loop(relay: Arc<Relay>, listener: TcpListener) {
                 // Read the *current* client per connection rather than capturing
                 // one at start-up: that is what lets a rotation take effect on
                 // the next connection without disturbing this one.
-                let client = Arc::clone(
-                    &relay
-                        .client
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner()),
-                );
+                let client = Arc::clone(&relay.client.read().unwrap_or_else(|e| e.into_inner()));
                 tokio::spawn(async move {
                     if serve_connection(client, stream).await.is_err() {
                         relay.failed.fetch_add(1, Ordering::Relaxed);
@@ -529,7 +524,10 @@ mod tests {
         // Tor circuit had opened fine.
         let reply = reply_bytes(reply::SUCCEEDED);
         assert_eq!(reply, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(reply_bytes(reply::HOST_UNREACHABLE)[2], reply::HOST_UNREACHABLE);
+        assert_eq!(
+            reply_bytes(reply::HOST_UNREACHABLE)[2],
+            reply::HOST_UNREACHABLE
+        );
     }
 
     #[tokio::test]
@@ -550,4 +548,3 @@ mod tests {
         assert_eq!(reply[2], reply::HOST_UNREACHABLE);
     }
 }
-
