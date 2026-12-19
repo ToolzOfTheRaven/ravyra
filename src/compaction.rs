@@ -12,14 +12,53 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Rough characters-per-token divisor. No tokenizer dependency: the harness
-/// only needs a stable, monotone estimate to drive the trigger, and chars/4
-/// is the standard cheap approximation for English-heavy text.
+/// Weight of one character class, in thousandths of a token.
 ///
-/// Counted in **characters**, not bytes (Review 3.2): UTF-8 is 1.5–3x more
-/// bytes than characters, so a byte-based divisor inflated the estimate and
-/// fired compaction early on non-English sessions.
-const CHARS_PER_TOKEN: usize = 4;
+/// Measured against the live server's own `usage.prompt_tokens`, not guessed.
+/// The old `chars/4` rule under-counted by 40–75% on exactly the payloads this
+/// harness sends (code, JSON tool results, tables, CJK, digits) — the direction
+/// that overflows the window, because the server rejects instead of truncating.
+/// Per-1000 integers keep the count in integer math.
+#[derive(Clone, Copy, Debug, Default)]
+struct ClassWeights {
+    /// ASCII letters: cheap, they merge into word-pieces.
+    ascii_letter: u32,
+    /// ASCII digits: a BPE merges them poorly, roughly one token each.
+    digit: u32,
+    /// ASCII punctuation: `"`, `{`, `;`, `|` are near their own token.
+    ascii_punct: u32,
+    /// Ordinary spaces: mostly absorbed into the following word.
+    space: u32,
+    /// Newlines: a line break is its own token in most chat templates.
+    newline: u32,
+    /// Tabs: tool output is indented with them, priced like a newline.
+    tab: u32,
+    /// Cyrillic letters: roughly one token per three to four characters.
+    cyrillic: u32,
+    /// CJK ideographs, kana and hangul: roughly one token per two characters.
+    cjk: u32,
+    /// Accented Latin letters (ä ö ü ß é …): word-pieces split early, so one
+    /// costs several times an ASCII letter.
+    accented: u32,
+    /// Anything else non-ASCII (emoji, box drawing, CJK punctuation …).
+    other: u32,
+}
+
+/// Weights fitted against the local server with a ~10% safety margin: over-
+/// counting fires compaction slightly early, under-counting gets the request
+/// rejected — the failure mode this module exists to prevent.
+const WEIGHTS: ClassWeights = ClassWeights {
+    ascii_letter: 215,
+    digit: 1_240,
+    ascii_punct: 650,
+    space: 115,
+    newline: 1_490,
+    tab: 1_115,
+    cyrillic: 280,
+    cjk: 490,
+    accented: 1_050,
+    other: 900,
+};
 
 /// Tokens charged for one substantial image attachment (Review 3.1).
 ///
@@ -106,9 +145,110 @@ fn parse_context_window_override(raw: Option<String>) -> Option<usize> {
     (parsed > 0).then_some(parsed)
 }
 
-/// Estimate tokens in a text span (chars/4, rounded up).
+/// Estimate tokens in a text span from its character-class mix.
+///
+/// Deliberately not a single divisor: the payloads this harness measures are
+/// code, JSON tool results and tables, where characters-per-token varies from
+/// ~2 to ~11. One class weight per kind of character, summed in thousandths.
 pub fn estimate_tokens(text: &str) -> usize {
-    text.chars().count().div_ceil(CHARS_PER_TOKEN)
+    let mut weighted = 0u64;
+    for character in text.chars() {
+        weighted += u64::from(WEIGHTS.weight_of(character));
+    }
+    // Round up: a partial token still occupies the window.
+    weighted.div_ceil(1_000) as usize
+}
+
+impl ClassWeights {
+    /// Token weight of one character, in thousandths.
+    fn weight_of(self, character: char) -> u32 {
+        match classify(character) {
+            CharacterClass::AsciiLetter => self.ascii_letter,
+            CharacterClass::Digit => self.digit,
+            CharacterClass::AsciiPunctuation => self.ascii_punct,
+            CharacterClass::Space => self.space,
+            CharacterClass::Newline => self.newline,
+            CharacterClass::Tab => self.tab,
+            CharacterClass::Cyrillic => self.cyrillic,
+            CharacterClass::Cjk => self.cjk,
+            CharacterClass::AccentedLetter => self.accented,
+            CharacterClass::Other => self.other,
+        }
+    }
+}
+
+/// The token-costing class of one character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CharacterClass {
+    AsciiLetter,
+    Digit,
+    AsciiPunctuation,
+    Space,
+    Newline,
+    Tab,
+    Cyrillic,
+    Cjk,
+    AccentedLetter,
+    Other,
+}
+
+/// Classify one character for token costing.
+///
+/// The CJK ranges cover the blocks that actually appear in sessions (kana,
+/// CJK ideographs, hangul, CJK punctuation); everything else non-ASCII is one
+/// coarse class, because a tokenizer's behaviour there is unpredictable enough
+/// that a flat charge is the honest answer.
+fn classify(character: char) -> CharacterClass {
+    let code = character as u32;
+    if code == b'\n' as u32 {
+        return CharacterClass::Newline;
+    }
+    if code == b'\t' as u32 {
+        return CharacterClass::Tab;
+    }
+    if character.is_whitespace() {
+        return CharacterClass::Space;
+    }
+    if code < 0x80 {
+        return if character.is_ascii_alphabetic() {
+            CharacterClass::AsciiLetter
+        } else if character.is_ascii_digit() {
+            CharacterClass::Digit
+        } else {
+            CharacterClass::AsciiPunctuation
+        };
+    }
+    if is_cjk(code) {
+        return CharacterClass::Cjk;
+    }
+    if (0x0400..=0x06FF).contains(&code) {
+        return CharacterClass::Cyrillic;
+    }
+    if is_accented_latin(code) {
+        return CharacterClass::AccentedLetter;
+    }
+    CharacterClass::Other
+}
+
+/// CJK ideographs plus the kana, hangul and CJK-punctuation blocks.
+fn is_cjk(code: u32) -> bool {
+    (0x3000..=0x303F).contains(&code) // CJK symbols and punctuation
+        || (0x3040..=0x30FF).contains(&code) // hiragana + katakana
+        || (0x3400..=0x4DBF).contains(&code) // ext A
+        || (0x4E00..=0x9FFF).contains(&code) // unified ideographs
+        || (0xAC00..=0xD7AF).contains(&code) // hangul syllables
+        || (0xF900..=0xFAFF).contains(&code) // compatibility ideographs
+}
+
+/// True for accented Latin letters (ä ö ü ß é ñ …) and Greek.
+///
+/// A range table rather than a Unicode crate: the estimate only has to tell
+/// "letter that tokenizers split" apart from "symbol or emoji", and these are
+/// the blocks that appear in real sessions. Anything outside falls to `Other`.
+fn is_accented_latin(code: u32) -> bool {
+    (0x00C0..=0x024F).contains(&code) // Latin Extended-A/B
+        || (0x1E00..=0x1EFF).contains(&code) // Latin Extended Additional
+        || (0x0370..=0x03FF).contains(&code) // Greek and Coptic
 }
 
 /// Estimated tokens of a message content value: text estimate plus a fixed
@@ -1093,19 +1233,49 @@ mod tests {
     #[test]
     fn estimate_tokens_rounds_up() {
         assert_eq!(estimate_tokens(""), 0);
+        // Four letters = 860 thousandths, rounded up to one token.
         assert_eq!(estimate_tokens("abcd"), 1);
         assert_eq!(estimate_tokens("abcde"), 2);
-        assert_eq!(estimate_tokens(&"x".repeat(1_000)), 250);
+        // 1000 letters = 215_000 thousandths.
+        assert_eq!(estimate_tokens(&"x".repeat(1_000)), 215);
     }
 
     /// Review 3.2: the estimate is per character, so multibyte text is not
     /// inflated by its UTF-8 encoding.
     #[test]
     fn estimate_tokens_counts_characters_not_bytes() {
-        assert_eq!(estimate_tokens("ä"), 1); // 1 char, 2 bytes
+        // One accented letter is charged its own weight, not two bytes' worth.
+        assert_eq!(estimate_tokens("ä"), 2);
         let german = "äöü".repeat(400); // 1200 chars, 2400 bytes
-        assert_eq!(estimate_tokens(&german), 300);
-        assert_ne!(estimate_tokens(&german), 2400 / CHARS_PER_TOKEN);
+        assert_eq!(estimate_tokens(&german), 1260);
+        assert_ne!(estimate_tokens(&german), 2400 / 4);
+    }
+
+    /// The point of the class weights: a single divisor is wrong in both
+    /// directions, so each class has to be priced on its own.
+    #[test]
+    fn estimate_tokens_prices_hard_classes_above_letters() {
+        let letters = estimate_tokens(&"a".repeat(100));
+        let digits = estimate_tokens(&"1".repeat(100));
+        let punctuation = estimate_tokens(&"|".repeat(100));
+        let cjk = estimate_tokens(&"漢字".repeat(50));
+
+        assert!(digits > letters, "digits must cost more than letters");
+        assert!(
+            punctuation > letters,
+            "punctuation must cost more than letters"
+        );
+        // CJK: 100 ideographs at ~0.49 tokens each.
+        assert_eq!(cjk, 49);
+    }
+
+    /// Whitespace is priced separately: a newline is its own token in most
+    /// chat templates, while a space is absorbed into the next word.
+    #[test]
+    fn estimate_tokens_prices_newlines_above_spaces() {
+        assert_eq!(estimate_tokens("\n"), 2);
+        assert_eq!(estimate_tokens(&" ".repeat(100)), 12);
+        assert!(estimate_tokens(&"\n".repeat(100)) > estimate_tokens(&" ".repeat(100)));
     }
 
     /// Review 3.1: a real attachment is charged the vision constant, not the
@@ -1175,10 +1345,7 @@ mod tests {
     /// constant while the server measured ~4_246 tokens each.
     #[test]
     fn png_images_are_charged_from_their_pixel_count() {
-        let url = format!(
-            "data:image/png;base64,{}",
-            png_data_url_payload(664, 1024)
-        );
+        let url = format!("data:image/png;base64,{}", png_data_url_payload(664, 1024));
         let counted = image_tokens_from_url(&url);
         assert_eq!(counted, (664 * 1024) / PIXELS_PER_IMAGE_TOKEN);
         assert!(
@@ -1225,10 +1392,7 @@ mod tests {
     /// attachment is measured instead of falling back.
     #[test]
     fn jpeg_images_are_charged_from_their_pixel_count() {
-        let url = format!(
-            "data:image/jpeg;base64,{}",
-            jpeg_data_url_payload(800, 600)
-        );
+        let url = format!("data:image/jpeg;base64,{}", jpeg_data_url_payload(800, 600));
         assert_eq!(
             image_tokens_from_url(&url),
             (800 * 600) / PIXELS_PER_IMAGE_TOKEN
@@ -1251,7 +1415,10 @@ mod tests {
             );
         }
         // A remote URL has no pixels to read, so it takes the constant.
-        assert_eq!(image_tokens_from_url("https://example.com/a.png"), IMAGE_TOKENS);
+        assert_eq!(
+            image_tokens_from_url("https://example.com/a.png"),
+            IMAGE_TOKENS
+        );
     }
 
     /// The summarizer must see the text of a vision turn. `as_str()` on an

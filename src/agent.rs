@@ -2016,7 +2016,15 @@ mod tests {
         let mut session = init_session(&config).unwrap();
         // A system prompt that alone sits above the trigger line: no summary can
         // shrink it, so every compaction is a no-op and the trigger re-fires.
-        let huge = "x".repeat((policy.trigger_hi + 1) * 4);
+        // Sized through the estimator itself, so this fixture does not break
+        // when the token costing changes.
+        let sample = "x".repeat(1_000);
+        let sample_tokens = compaction::estimate_tokens(&sample);
+        let huge = sample.repeat((policy.trigger_hi + 1).div_ceil(sample_tokens));
+        assert!(
+            compaction::estimate_tokens(&huge) > policy.trigger_hi,
+            "the fixture must actually sit above the trigger line"
+        );
         session.messages[0]["content"] = json!(huge);
         session.push("user", "keep going").unwrap();
         session.push("assistant", "ok").unwrap();
