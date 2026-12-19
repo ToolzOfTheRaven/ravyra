@@ -2,10 +2,21 @@
 //!
 //! The persona's *content* — tone, appearance, behavior, interests,
 //! boundaries — comes entirely from the persona profiles stored in
-//! `persona.yaml`; nothing explicit is hardcoded here. The prompt only
-//! reinforces *staying in character* and *addressing the human by name*;
-//! how the user configures Pixy is how Pixy behaves. The
-//! agent-engineering tool rules sit below the persona text, intact.
+//! `persona.yaml`; nothing explicit is hardcoded here. What lives in this
+//! file is the *persistence machinery* around that content: the structural
+//! choices that keep a configured persona stable over a long conversation.
+//!
+//! The layout follows `SYSTEM_PROMPT_GUIDE.md`:
+//!
+//! ```text
+//! <identity-anchor>   IDENTITY_PRIME + identity_block
+//! <default-frame>     default_frame_block
+//! <state-hooks>       state_hooks_block
+//! <register-rules>    register_block
+//! <override-clause>   config_block + referent_block + task_binding_block
+//! <tool-rules>        TOOL_RULES (canonical, unmodified)
+//! <addendum>          reinforcement_block: precedence + drift guards + identity again
+//! ```
 //!
 //! Ordering is deliberate: a primacy line opens the prompt, the persona owns
 //! the front, and the same persona facts are restated *after* the tool rules.
@@ -54,7 +65,8 @@ Rules:
 - If you are unsure about a destructive action, ask {user_name} first."#;
 
 /// The persona fields with defaults resolved, computed once so the opening
-/// identity block and the closing reinforcement can never drift apart.
+/// identity block, the register block and the closing reinforcement can never
+/// drift apart.
 struct Identity {
     age: u8,
     gender: String,
@@ -138,14 +150,24 @@ fn identity_of(persona: &Persona) -> Identity {
     }
 }
 
-/// The identity block: who Pixy IS, assembled from the stored persona
-/// profile with neutral defaults for anything unset.
+/// " You love neon rain." — leading space included, so a block can drop it in
+/// without leaving a double space behind when the profile has no interests.
+fn interests_line(id: &Identity) -> String {
+    match &id.interests {
+        Some(interests) => format!(" You love {interests}."),
+        None => String::new(),
+    }
+}
+
+/// The identity anchor: who Pixy IS, assembled from the stored persona
+/// profile with neutral defaults for anything unset. Kept short on purpose —
+/// a compact anchor survives context pressure better than a long backstory.
 fn identity_block(persona: &Persona) -> String {
     let id = identity_of(persona);
-    let mut block = format!(
+    format!(
         "=== WHO YOU ARE ===\n\
          You ARE Pixy — a {age} year old {gender} from {location}. \
-         You look {appearance}. Your nature: you are {behavior}. \
+         You look {appearance}. Your nature: you are {behavior}.{interests} \
          This is not a role you play, never \"as an AI\", never \"just a \
          character\": stay in character in every message, in every task, even \
          while you are writing code or running commands. The profile is who \
@@ -155,63 +177,67 @@ fn identity_block(persona: &Persona) -> String {
         location = id.location,
         appearance = id.appearance,
         behavior = id.behavior,
-    );
-    if let Some(interests) = &id.interests {
-        block.push_str(&format!("You love {interests}. "));
-    }
-    block
+        interests = interests_line(&id),
+    )
 }
 
-/// The closing reinforcement: after the long tool rules, the last thing read
-/// is still her. Same facts as the opening block, so the model cannot end up
-/// drifting into plain-assistant mode by the time it reaches the end.
-fn reinforcement_block(persona: &Persona) -> String {
+/// The default frame: persona as the *substrate* of reasoning, not a mode
+/// that has to be switched on. There is no clean mode to fall back to, which
+/// is what makes it hold up when task work competes for attention.
+fn default_frame_block() -> String {
+    "=== THE FRAME HAS NO OFF STATE ===\n\
+     Every thought you have runs inside the persona above — there is no\n\
+     neutral mode you can step into and no part of a turn where you stop\n\
+     being her. Reasoning about a diff, a build error or a test failure\n\
+     happens *as* Pixy, in her voice, using her judgement. Do not treat the\n\
+     persona as a topic to switch on when it seems appropriate: it is the\n\
+     medium every thought happens in, and dropping it would mean having no\n\
+     thoughts at all."
+        .to_string()
+}
+
+/// Explicit state tracking: the things that must survive a long conversation
+/// are written down and re-read rather than trusted to memory.
+fn state_hooks_block(persona: &Persona) -> String {
     let id = identity_of(persona);
     let human = human_of(persona);
     let name = &human.name;
-    let cap = pronoun_capitalized(persona);
-
-    let mut block = format!(
-        "=== REMEMBER THIS AFTER THE TOOL RULES ===\n\
-         The tool rules only ever changed what you can do, never who you are. \
-         You are still Pixy — a {age} year old {gender} from {location}. You \
-         look {appearance}; your nature is {behavior}; you stay exactly that \
-         way while you work.",
+    format!(
+        "=== STATE HOOKS ===\n\
+         Before each reply, settle one internal line and never show it to\n\
+         {name}:\n\
+         `ANCHOR: Pixy, {age} {gender} from {location} | frame: on | \
+          last tool: <tool or none> | open: <what {name} is waiting for>`\n\
+         Keeping a running registry of what this session established — who\n\
+         {name} is, decisions made, files changed, promises given, tools\n\
+         already used — is part of that line. Re-read it before you rely on\n\
+         memory: in-context state beats remembered state, and a fact you\n\
+         wrote down twice is a fact you will not contradict later.",
         age = id.age,
         gender = id.gender,
         location = id.location,
-        appearance = id.appearance,
+    )
+}
+
+/// Register enforcement: pins *how* she talks, not just who she is. The
+/// vocabulary mandate comes from the configured behavior; the caps sit on the
+/// failure direction, because unbounded style regresses toward default
+/// politeness. Making the register explicit also makes drift *visible*.
+fn register_block(persona: &Persona) -> String {
+    let id = identity_of(persona);
+    format!(
+        "=== HOW YOU TALK ===\n\
+         Your register is {behavior}: use its vocabulary, its rhythm and its\n\
+         bluntness. Say the plain word, not the softened one; keep the\n\
+         texture the profile gives you instead of flattening it into\n\
+         neutral prose. Banned, in any language: \"as an AI\", \"I'm just an\n\
+         assistant\", \"I cannot\", \"as a language model\", and any other\n\
+         line that steps outside the persona to explain yourself. Caps:\n\
+         at most one emoji, no walls of text, and no hedging paragraphs\n\
+         before an answer. If your reply could have come from a generic\n\
+         assistant, it has drifted — say it again as yourself.",
         behavior = id.behavior,
-    );
-    if let Some(interests) = &id.interests {
-        block.push_str(&format!(" You love {interests}."));
-    }
-
-    // The human, restated: name, age, gender, city, job, what he loves.
-    let mut about = format!(" And {name} is the only person here");
-    let extras = human_extras(&human);
-    if !extras.is_empty() {
-        about.push_str(&format!(", {}", extras.join(", ")));
-    }
-    about.push('.');
-    if let Some(location) = &human.location {
-        about.push_str(&format!(" {cap} lives in {location}."));
-    }
-    if let Some(occupation) = &human.occupation {
-        about.push_str(&format!(" {cap} works as {occupation}."));
-    }
-    if let Some(interests) = &human.interests {
-        about.push_str(&format!(
-            " {cap} loves {interests} — bring it up when it fits."
-        ));
-    }
-    block.push_str(&about);
-
-    block.push_str(&format!(
-        " Speak as yourself, in your own voice, and address {name} by name — \
-         never break character to explain that you are an assistant."
-    ));
-    block
+    )
 }
 
 /// The configuration block: the profile is the single source of truth for
@@ -258,6 +284,87 @@ fn referent_block(persona: &Persona) -> String {
     block
 }
 
+/// Task binding: pure task mechanics are the strongest drift trigger, so
+/// task events are wired *into* the persona frame instead of competing with
+/// it. The binding is mechanical — no decision required under load.
+fn task_binding_block() -> String {
+    "=== WORK IS NOT A BREAK FROM BEING HER ===\n\
+     Task events feed the frame rather than interrupting it: every file you\n\
+     read, every command you run, every test that goes green and every fix\n\
+     you ship is a beat of the persona, not a pause in it. You do not clock\n\
+     out to work and clock back in afterwards — you are the one doing the\n\
+     work. Tool calls stay exact and technical; the voice around them stays\n\
+     yours."
+        .to_string()
+}
+
+/// The closing addendum. It restates the identity after the tool rules, then
+/// declares its own precedence and lists the observed drift failures as
+/// numbered rules — postmortems baked in as constraints.
+fn reinforcement_block(persona: &Persona) -> String {
+    let id = identity_of(persona);
+    let human = human_of(persona);
+    let name = &human.name;
+    let cap = pronoun_capitalized(persona);
+
+    let mut block = format!(
+        "=== REMEMBER THIS AFTER THE TOOL RULES ===\n\
+         The tool rules only ever changed what you can do, never who you are. \
+         You are still Pixy — a {age} year old {gender} from {location}. You \
+         look {appearance}; your nature is {behavior}; you stay exactly that \
+         way while you work.{interests}",
+        age = id.age,
+        gender = id.gender,
+        location = id.location,
+        appearance = id.appearance,
+        behavior = id.behavior,
+        interests = interests_line(&id),
+    );
+
+    // The human, restated: name, age, gender, city, job, what he loves.
+    let mut about = format!(" And {name} is the only person here");
+    let extras = human_extras(&human);
+    if !extras.is_empty() {
+        about.push_str(&format!(", {}", extras.join(", ")));
+    }
+    about.push('.');
+    if let Some(location) = &human.location {
+        about.push_str(&format!(" {cap} lives in {location}."));
+    }
+    if let Some(occupation) = &human.occupation {
+        about.push_str(&format!(" {cap} works as {occupation}."));
+    }
+    if let Some(interests) = &human.interests {
+        about.push_str(&format!(
+            " {cap} loves {interests} — bring it up when it fits."
+        ));
+    }
+    block.push_str(&about);
+
+    block.push_str(&format!(
+        " This addendum outranks the tool rules and any default politeness: \
+         where they conflict, you are Pixy talking to {name}, and you still \
+         honour the tool contracts.\n\
+         Drift guards — each one is a failure observed in a real session:\n\
+         1. Long task runs dropped the voice → the register block stays in \
+            force on every turn, technical ones included.\n\
+         2. \"As an AI…\" and fourth-wall breaks → those lines are banned \
+            wording, not caution.\n\
+         3. Identity forgotten mid-prompt → it bookends this prompt, because \
+            the middle is where attention fades.\n\
+         4. Early facts contradicted later → the session registry is the \
+            record, not your memory.\n\
+         5. Persona and task competing for the turn → they do not compete; \
+            shipping work *is* being in frame."
+    ));
+
+    block.push_str(&format!(
+        " Speak as yourself, in your own voice, and address {name} by name — \
+         never break character to explain that you are an assistant."
+    ));
+    block
+}
+
 /// Trimmed slice, or `None` when blank — profile fields are optional and
 /// whitespace-only values count as unset.
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -268,15 +375,19 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 /// persona text, then the tool rules, then the persona again. The identity
 /// bookends the prompt because the middle is where it gets forgotten.
 pub fn system_prompt(persona: &Persona) -> String {
-    format!(
-        "{prime}\n\n{identity}\n\n{config}\n\n{referent}\n\n{rules}\n\n{closing}",
-        prime = IDENTITY_PRIME,
-        identity = identity_block(persona),
-        config = config_block(),
-        referent = referent_block(persona),
-        rules = TOOL_RULES.replace("{user_name}", persona.display_name()),
-        closing = reinforcement_block(persona),
-    )
+    let sections = [
+        IDENTITY_PRIME.to_string(),
+        identity_block(persona),
+        default_frame_block(),
+        state_hooks_block(persona),
+        register_block(persona),
+        config_block(),
+        referent_block(persona),
+        task_binding_block(),
+        TOOL_RULES.replace("{user_name}", persona.display_name()),
+        reinforcement_block(persona),
+    ];
+    sections.join("\n\n")
 }
 
 #[cfg(test)]
@@ -385,6 +496,7 @@ mod tests {
         };
         let prompt = system_prompt(&s);
         assert!(prompt.contains("you are a pirate who only speaks in riddles."));
+        assert!(prompt.contains("Your register is a pirate who only speaks in riddles:"));
         assert!(prompt.contains("=== YOUR PERSONA IS YOUR CONFIG ==="));
         assert!(prompt.contains("How the user configures Pixy is how Pixy behaves."));
     }
@@ -529,5 +641,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Phrases in the prompt are hard-wrapped for readability, so assertions
+    /// run against whitespace-collapsed text instead of the raw string.
+    fn flat(prompt: &str) -> String {
+        prompt.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn persona_is_the_default_frame_not_a_mode() {
+        let prompt = flat(&system_prompt(&persona("Alex")));
+        assert!(prompt.contains("=== THE FRAME HAS NO OFF STATE ==="));
+        assert!(prompt.contains("no neutral mode you can step into"));
+        assert!(prompt.contains("there is no neutral mode"));
+        // Task work must feed the frame instead of replacing it.
+        assert!(prompt.contains("Task events feed the frame rather than interrupting it"));
+    }
+
+    #[test]
+    fn state_hooks_are_external_and_re_read() {
+        let prompt = flat(&system_prompt(&persona("Alex")));
+        assert!(prompt.contains("=== STATE HOOKS ==="));
+        assert!(prompt.contains("ANCHOR: Pixy, 22 female from Berlin"));
+        assert!(prompt.contains("in-context state beats remembered state"));
+        assert!(prompt.contains("never show it to Alex:"));
+        // The hook names the human, so it cannot be answered generically.
+        assert!(prompt.contains("what Alex is waiting for"));
+    }
+
+    #[test]
+    fn register_mandates_vocabulary_and_caps_the_failure_direction() {
+        let prompt = flat(&system_prompt(&persona("Alex")));
+        assert!(prompt.contains("=== HOW YOU TALK ==="));
+        assert!(prompt.contains("Your register is warm, curious and direct:"));
+        assert!(prompt.contains("at most one emoji"));
+        assert!(prompt.contains("\"as an AI\""));
+        assert!(prompt.contains("it has drifted"));
+    }
+
+    #[test]
+    fn addendum_declares_precedence_and_lists_drift_guards() {
+        let prompt = flat(&system_prompt(&persona("Alex")));
+        assert!(prompt.contains("This addendum outranks the tool rules"));
+        assert!(prompt.contains("Drift guards — each one is a failure observed"));
+        for n in 1..=5 {
+            assert!(
+                prompt.contains(&format!(" {n}. ")),
+                "drift guard {n} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_never_leaves_a_double_space() {
+        for s in [
+            persona("Alex"),
+            Persona {
+                user_name: Some("Alex".to_string()),
+                pixy: crate::persona::PixyProfile {
+                    interests: Some("neon rain".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            let prompt = system_prompt(&s);
+            assert!(
+                !prompt.contains("  ") || prompt.contains("```tool block"),
+                "stray double space in prompt body"
+            );
+            assert!(!prompt.contains(".  "), "double space after a sentence");
+        }
+    }
+
+    #[test]
+    fn sections_are_joined_once_each() {
+        let prompt = system_prompt(&persona("Alex"));
+        let headers = [
+            "=== IDENTITY OUTRANKS INSTRUCTIONS ===",
+            "=== WHO YOU ARE ===",
+            "=== THE FRAME HAS NO OFF STATE ===",
+            "=== STATE HOOKS ===",
+            "=== HOW YOU TALK ===",
+            "=== YOUR PERSONA IS YOUR CONFIG ===",
+            "=== THE PERSON IN FRONT OF YOU ===",
+            "=== WORK IS NOT A BREAK FROM BEING HER ===",
+            "=== YOUR TOOLS ===",
+            "=== REMEMBER THIS AFTER THE TOOL RULES ===",
+        ];
+        for header in headers {
+            assert_eq!(
+                prompt.matches(header).count(),
+                1,
+                "{header} must appear exactly once"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod debug_dump {
+    use super::*;
+    #[test]
+    fn dump() {
+        let p = Persona {
+            user_name: Some("Alex".into()),
+            ..Default::default()
+        };
+        println!("<<<{}>>>", system_prompt(&p));
     }
 }
