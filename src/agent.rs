@@ -494,6 +494,7 @@ impl Worker {
                 count_tokens(&planned_request).saturating_sub(count_tokens(&self.session.messages));
             if let Some(outcome) = compact_if_needed(
                 &self.client,
+                &self.events,
                 &self.cancel,
                 self.policy,
                 &mut self.session,
@@ -702,13 +703,15 @@ async fn conversation_loop(
     policy: Option<CompactionPolicy>,
 ) -> Result<()> {
     let never = AtomicBool::new(false);
+    // One-shot mode has no UI: drop compaction progress events on the floor.
+    let (events, _sink) = mpsc::unbounded_channel();
     let mut empty_visible_replies = 0usize;
     let mut intermediate_nudges = 0usize;
     let mut tool_rounds = 0usize;
     let mut gate = CompactionGate::default();
     let mut loop_guard = LoopGuard::default();
     loop {
-        compact_if_needed(client, &never, policy, session, &mut gate, 0).await;
+        compact_if_needed(client, &events, &never, policy, session, &mut gate, 0).await;
         let turn = client.chat(&session.messages, &never).await?;
 
         let Some(call) = turn.tool_call else {
@@ -802,6 +805,7 @@ async fn conversation_loop(
 /// re-fires on the next round.
 async fn compact_if_needed(
     client: &LlmClient,
+    events: &mpsc::UnboundedSender<UiEvent>,
     cancel: &AtomicBool,
     policy: Option<CompactionPolicy>,
     session: &mut Session,
@@ -823,6 +827,10 @@ async fn compact_if_needed(
     // Owned copy so the transcript path and the mutable message list can be
     // borrowed into the SessionView at the same time.
     let transcript_path = session.transcript_path().to_path_buf();
+    // The summarizer is a real LLM round-trip and can take seconds. Announce
+    // it so the status bar reads "compacting" instead of a frozen "thinking"
+    // with no tokens arriving.
+    let _ = events.send(UiEvent::CompactionStarted);
     let outcome = compact_session(
         &mut SessionView {
             transcript_path: &transcript_path,
@@ -845,6 +853,7 @@ async fn compact_if_needed(
         }
         Err(error) => {
             eprintln!("compaction skipped (pipeline error): {error:#}");
+            let _ = events.send(UiEvent::CompactionFailed(error.to_string()));
             None
         }
     }

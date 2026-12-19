@@ -51,8 +51,14 @@ pub enum UiEvent {
     TurnDone,
     /// The user cancelled; partial output is kept and marked.
     Cancelled,
-    /// Context was compacted mid-conversation (L2 summary or L1 prune).
+    /// A compaction pass is starting: the summarizer call is in flight and
+    /// the UI must say so instead of pretending the model is thinking.
+    CompactionStarted,
+    /// A compaction pass finished (L2 summary or L1 prune).
     Compacted { tokens_freed: usize, note: String },
+    /// A compaction pass failed; the turn continues uncompacted. Surfaced so a
+    /// failed summarizer is not invisible (it used to go to stderr only).
+    CompactionFailed(String),
     /// Authoritative context size, measured worker-side over the full
     /// message list. The UI cannot derive this: tool results, the system
     /// prompt and tool schemas never stream through it as deltas.
@@ -332,6 +338,12 @@ pub struct App {
     selection: Option<TextSelection>,
     /// Left-button press awaiting either a click or a drag release.
     pending_drag: Option<PendingDrag>,
+    /// True while a compaction pass is running. Orthogonal to `state`: the
+    /// turn is busy either way, but the status bar must distinguish a
+    /// summarizer call from a model stream.
+    compacting: bool,
+    /// When the running compaction started, for its elapsed timer.
+    compaction_started: Option<Instant>,
     /// App-born instant used to phase the status-bar spinner.
     /// Vision mode (auto/on/off) for the active model.
     vision: crate::models::VisionMode,
@@ -398,6 +410,8 @@ impl App {
             new_output: false,
             selection: None,
             pending_drag: None,
+            compacting: false,
+            compaction_started: None,
             vision,
             model_supports_images,
             inline_images: false,
@@ -426,6 +440,8 @@ impl App {
     pub fn begin_turn(&mut self) {
         self.state = AgentState::Thinking;
         self.tokens = 0;
+        self.compacting = false;
+        self.compaction_started = None;
         self.git_branch = detect_git_branch(&self.workdir);
     }
 
@@ -527,9 +543,15 @@ impl App {
             }
             UiEvent::TurnDone => {
                 self.flush_streaming(false);
+                // A turn that ends always ends its compaction too, even when
+                // the worker never reported an outcome (panic, cancel mid-pass).
+                self.compacting = false;
+                self.compaction_started = None;
                 self.state = AgentState::Idle;
             }
             UiEvent::Cancelled => {
+                self.compacting = false;
+                self.compaction_started = None;
                 self.flush_streaming(true);
                 self.transcript.push(TranscriptItem::Note(format!(
                     "{} turn cancelled — partial output kept",
@@ -537,10 +559,24 @@ impl App {
                 )));
                 self.state = AgentState::Cancelled;
             }
+            UiEvent::CompactionStarted => {
+                self.compacting = true;
+                self.compaction_started = Some(Instant::now());
+            }
             UiEvent::Compacted { tokens_freed, note } => {
+                self.compacting = false;
+                self.compaction_started = None;
                 self.flush_streaming(false);
                 self.transcript.push(TranscriptItem::Note(format!(
                     "{} context compacted — freed ~{tokens_freed} tokens · {note}",
+                    glyphs::gear()
+                )));
+            }
+            UiEvent::CompactionFailed(reason) => {
+                self.compacting = false;
+                self.compaction_started = None;
+                self.transcript.push(TranscriptItem::Note(format!(
+                    "{} compaction skipped — {reason}",
                     glyphs::gear()
                 )));
             }
@@ -559,6 +595,10 @@ impl App {
                 self.transcript.push(TranscriptItem::Note(text));
             }
             UiEvent::Error(message) => {
+                // Includes the worker-died note: a worker that dies inside a
+                // compaction pass must not leave the bar pinned on "compacting".
+                self.compacting = false;
+                self.compaction_started = None;
                 self.flush_streaming(false);
                 self.transcript.push(TranscriptItem::Error(message));
                 self.state = AgentState::Errored;
@@ -978,6 +1018,8 @@ impl App {
         self.scroll = 0;
         self.auto_scroll = true;
         self.state = AgentState::Idle;
+        self.compacting = false;
+        self.compaction_started = None;
         self.session_tokens = compaction::count_tokens(&session.messages);
         self.tokens = 0;
 
@@ -2534,6 +2576,16 @@ impl App {
         Line::from(spans)
     }
 
+    /// The status bar's left side as plain text. Rendering path builds spans;
+    /// this flattens them for assertions about what the bar actually says.
+    #[cfg(test)]
+    fn status_activity_text(&self) -> String {
+        self.status_activity()
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
     /// Left side of the status bar: identity, current activity, queue.
     fn status_activity(&self) -> Vec<Span<'static>> {
         let spin = glyphs::spinner(self.born.elapsed().as_millis());
@@ -2543,33 +2595,47 @@ impl App {
             Span::styled(" pixy ", theme::status_bar()),
             Span::styled(format!(" {} ", glyphs::heart()), theme::status_accent()),
         ];
-        match self.state {
-            AgentState::Idle => spans.push(Span::styled(" ready ", theme::status_bar())),
-            AgentState::Thinking => {
-                let elapsed = self
-                    .streaming
-                    .as_ref()
-                    .map_or(0.0, |s| s.started.elapsed().as_secs_f32());
-                spans.push(Span::styled(
-                    format!(" {spin} thinking… {elapsed:.0}s · ~{} tok ", self.tokens),
-                    theme::status_bar(),
-                ));
-            }
-            AgentState::Running => {
-                let tool = self.running_tool().unwrap_or("tool");
-                spans.push(Span::styled(
-                    format!(" {spin} running: {tool} "),
-                    theme::status_bar(),
-                ));
-            }
-            AgentState::Cancelled => spans.push(Span::styled(
-                format!(" {} cancelled ", glyphs::cancelled()),
+        if self.compacting {
+            // Compaction outranks the state label: while the summarizer runs
+            // no tokens stream, so "thinking… 0s" would be a lie the user
+            // reads as a hang.
+            let elapsed = self
+                .compaction_started
+                .map_or(0.0, |started| started.elapsed().as_secs_f32());
+            spans.push(Span::styled(
+                format!(" {spin} compacting context… {elapsed:.0}s "),
                 theme::status_bar(),
-            )),
-            AgentState::Errored => spans.push(Span::styled(
-                format!(" {} error ", glyphs::err()),
-                theme::status_bar(),
-            )),
+            ));
+            // No early return: the queued-message counter still applies.
+        } else {
+            match self.state {
+                AgentState::Idle => spans.push(Span::styled(" ready ", theme::status_bar())),
+                AgentState::Thinking => {
+                    let elapsed = self
+                        .streaming
+                        .as_ref()
+                        .map_or(0.0, |s| s.started.elapsed().as_secs_f32());
+                    spans.push(Span::styled(
+                        format!(" {spin} thinking… {elapsed:.0}s · ~{} tok ", self.tokens),
+                        theme::status_bar(),
+                    ));
+                }
+                AgentState::Running => {
+                    let tool = self.running_tool().unwrap_or("tool");
+                    spans.push(Span::styled(
+                        format!(" {spin} running: {tool} "),
+                        theme::status_bar(),
+                    ));
+                }
+                AgentState::Cancelled => spans.push(Span::styled(
+                    format!(" {} cancelled ", glyphs::cancelled()),
+                    theme::status_bar(),
+                )),
+                AgentState::Errored => spans.push(Span::styled(
+                    format!(" {} error ", glyphs::err()),
+                    theme::status_bar(),
+                )),
+            }
         }
         if !self.queue.is_empty() {
             spans.push(Span::styled(
@@ -3655,6 +3721,111 @@ mod tests {
             assistants, 1,
             "assistant message landed in the transcript twice"
         );
+    }
+
+    /// The status bar must announce a running compaction instead of showing a
+    /// frozen "thinking" with no tokens arriving, and clear it when the pass
+    /// ends or fails.
+    #[test]
+    fn compaction_indicator_tracks_the_summarizer_pass() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/.pixy"),
+            None,
+        );
+        app.begin_turn();
+        let status_before = app.status_activity_text();
+        assert!(
+            status_before.contains("thinking"),
+            "a fresh turn reads as thinking: {status_before}"
+        );
+
+        app.apply_event(UiEvent::CompactionStarted);
+        let status_during = app.status_activity_text();
+        assert!(
+            status_during.contains("compacting"),
+            "the running summarizer must be visible: {status_during}"
+        );
+        assert!(
+            !status_during.contains("thinking"),
+            "compaction outranks the thinking label: {status_during}"
+        );
+
+        app.apply_event(UiEvent::Compacted {
+            tokens_freed: 4096,
+            note: "llm summary".to_string(),
+        });
+        assert!(
+            !app.status_activity_text().contains("compacting"),
+            "the indicator clears once the pass is done"
+        );
+        assert!(
+            app.transcript
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::Note(note) if note.contains("4096"))),
+            "the outcome still lands in the transcript"
+        );
+
+        // A failed pass clears the indicator too, and says why.
+        app.apply_event(UiEvent::CompactionStarted);
+        app.apply_event(UiEvent::CompactionFailed("server unreachable".to_string()));
+        assert!(!app.status_activity_text().contains("compacting"));
+        assert!(
+            app.transcript
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::Note(note) if note.contains("server unreachable"))),
+            "a failed summarizer must not be invisible"
+        );
+    }
+
+    /// A new turn must never inherit the previous turn's compaction flag.
+    #[test]
+    fn begin_turn_clears_a_stale_compaction_indicator() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp/.pixy"),
+            None,
+        );
+        app.apply_event(UiEvent::CompactionStarted);
+        app.begin_turn();
+        assert!(
+            !app.status_activity_text().contains("compacting"),
+            "begin_turn resets the indicator"
+        );
+    }
+
+    /// Every terminal outcome clears the indicator. A worker that dies inside
+    /// a compaction pass sends no `Compacted`, so the error and cancel paths
+    /// have to release the flag or the bar stays pinned on "compacting" forever.
+    #[test]
+    fn terminal_events_clear_a_stuck_compaction_indicator() {
+        for terminal_event in [
+            UiEvent::TurnDone,
+            UiEvent::Cancelled,
+            UiEvent::Error("boom".to_string()),
+        ] {
+            let mut app = App::new(
+                "test-model".to_string(),
+                "http://127.0.0.1:8080/v1".to_string(),
+                crate::models::ThinkingMode::Off,
+                PathBuf::from("/tmp"),
+                PathBuf::from("/tmp/.pixy"),
+                None,
+            );
+            app.begin_turn();
+            app.apply_event(UiEvent::CompactionStarted);
+            app.apply_event(terminal_event);
+            assert!(
+                !app.status_activity_text().contains("compacting"),
+                "a terminal event must release the indicator"
+            );
+        }
     }
 
     #[test]
