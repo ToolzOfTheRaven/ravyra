@@ -23,16 +23,6 @@ use std::sync::Arc;
 
 use crate::config::Config;
 
-/// Resolve when `cancel` flips. An `AtomicBool` can only be polled; this
-/// bridges it into a future `tokio::select!` can race against — the
-/// difference between "Esc kills the command" and "Esc is ignored while a
-/// ten-minute command runs".
-async fn wait_for_cancel(cancel: &AtomicBool) {
-    while !cancel.load(Ordering::Relaxed) {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
 /// A bash background job: handle + where its combined output lands.
 pub struct JobRecord {
     pub command: String,
@@ -125,20 +115,15 @@ impl ToolContext {
         self.cancel = cancel;
     }
 
-    /// Wait until cancelled, or until `work` completes first.
-    ///
-    /// Returns `true` when cancellation won the race: the caller then kills
-    /// its child and reports the interruption instead of blocking until the
-    /// command's own timeout expires. `biased` polls the cancel watcher first,
-    /// so an Esc that lands while the child is exiting is never lost.
-    pub async fn wait_cancelled_or<F>(&self, work: F) -> bool
-    where
-        F: std::future::Future<Output = ()>,
-    {
-        tokio::select! {
-            biased;
-            _ = wait_for_cancel(&self.cancel) => true,
-            _ = work => false,
+    /// Resolve when the shared cancel flag (Esc) flips. An `AtomicBool` can
+    /// only be polled; this bridges it into a future `tokio::select!` can race
+    /// against — the difference between "Esc kills the command" and "Esc is
+    /// ignored while a ten-minute command runs". Callers racing this against
+    /// real work must use `biased` with the cancel branch first, so an Esc
+    /// that lands while the work is finishing is never lost.
+    pub async fn wait_cancelled(&self) {
+        while !self.cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
@@ -776,14 +761,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A future that never resolves, standing in for a command that would run
-    /// for its whole timeout.
-    async fn never_completes() {
-        std::future::pending::<()>().await;
-    }
-
     #[tokio::test]
-    async fn wait_cancelled_or_returns_when_the_flag_is_set() {
+    async fn wait_cancelled_resolves_when_the_flag_is_set() {
         let (mut ctx, dir) = test_tool_context();
         let cancel = Arc::new(AtomicBool::new(false));
         ctx.set_cancel(cancel.clone());
@@ -791,26 +770,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
             cancel.store(true, Ordering::Relaxed);
         });
-        assert!(
-            ctx.wait_cancelled_or(never_completes()).await,
-            "a set flag wins the race"
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), ctx.wait_cancelled())
+            .await
+            .expect("the watcher must wake when the flag flips");
         setter.await.unwrap();
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[tokio::test]
-    async fn wait_cancelled_or_returns_when_the_work_finishes_first() {
-        let (ctx, dir) = test_tool_context();
-        let cancelled = ctx
-            .wait_cancelled_or(async {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            })
-            .await;
-        assert!(
-            !cancelled,
-            "an untouched flag never stops a finished command"
-        );
         std::fs::remove_dir_all(dir).ok();
     }
 
