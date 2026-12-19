@@ -1005,11 +1005,19 @@ pub fn paint_gradient(
         max_proj = max_proj.max(proj);
     }
     let span = (max_proj - min_proj).abs().max(f64::EPSILON);
-    let max_radius = corners
-        .iter()
-        .map(|(px, py)| (px - cx).hypot(py - cy))
-        .fold(0.0f64, |a, b| a.max(b))
-        .max(f64::EPSILON);
+    // A radial gradient fades over the *inscribed* circle, not the corner
+    // distance. Using the corner radius leaves t < 1 at the edge midpoints, so
+    // the fade never completes and the region shows a hard square edge — which
+    // is exactly what you see when fading a glow to transparent.
+    let max_radius = if radial {
+        ((r.w.min(r.h)) as f64 / 2.0).max(f64::EPSILON)
+    } else {
+        corners
+            .iter()
+            .map(|(px, py)| (px - cx).hypot(py - cy))
+            .fold(0.0f64, |a, b| a.max(b))
+            .max(f64::EPSILON)
+    };
 
     let mut painted = 0;
     for py in r.y..r.y + r.h {
@@ -1981,5 +1989,34 @@ mod tests {
         canvas.set_pixel(0.0, 0.0, [0, 0, 255, 255], 1.0);
         let rotated = rotate_canvas(&canvas, 1);
         assert_eq!(rotated.get_pixel(15, 0), Some([0, 0, 255, 255]));
+    }
+
+    /// A radial glow must reach its end color at the region edge, not stop at
+    /// ~71% and leave a square. This is the bug that made a glow-to-transparent
+    /// gradient show a hard box edge.
+    #[test]
+    fn radial_gradient_reaches_the_end_color_at_the_edge() {
+        let mut canvas = Canvas::new(32, 32, [0, 0, 0, 255]).unwrap();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        paint_gradient(
+            &mut canvas,
+            rect,
+            [255, 255, 255, 255],
+            [0, 0, 0, 255],
+            "radial",
+            None,
+        );
+        // Center is the start color. The edge column is a pixel *center* at
+        // t~0.97, so it lands near — but not exactly on — the end color. What
+        // matters is that it is far past the 0.71 the corner radius used to stop
+        // at, which is what produced the visible square edge.
+        assert!(canvas.get_pixel(16, 16).unwrap()[0] > 200);
+        let edge = canvas.get_pixel(31, 16).unwrap()[0] as f64;
+        assert!(edge < 16.0, "edge did not fade to the end color: {edge}");
     }
 }
