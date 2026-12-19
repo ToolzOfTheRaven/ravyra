@@ -100,7 +100,7 @@ pub fn schema() -> Value {
         "background",
         "string, for new — background color, default #101018; palette keys work",
     );
-    add("x", "number — x coordinate (top-left origin); for shadow: horizontal offset; for gradient/noise/dither/blur/outline/inspect: region origin");
+    add("x", "number — x coordinate (top-left origin); for shadow: horizontal offset; for spray: brush CENTER (not a region); for gradient/noise/dither/blur/outline/inspect: region origin");
     add(
         "y",
         "number — y coordinate (grows down); for shadow: vertical offset",
@@ -122,20 +122,20 @@ pub fn schema() -> Value {
     );
     add(
         "radius",
-        "number >= 1, for circle/ellipse; for blur: softness fallback",
+        "number >= 1, for circle/ellipse; for spray: brush radius (default 8); for blur: softness fallback",
     );
     add(
         "angle",
         "number degrees — ellipse rotation; gradient linear direction; rotate arbitrary rotation",
     );
-    add("color", "string — paint color: hex, name, or palette key");
+    add("color", "string — paint color: hex, name, or palette key. Required by rect/circle/line/polygon/gradient(from)/dither/noise/spray/text/sprite.");
     add(
         "color2",
-        "string — second color: gradient/dither/replace destination, outline/shadow target",
+        "string — second color: gradient(to)/replace destination, outline/shadow target. Optional for dither (defaults to the background).",
     );
     add(
         "direction",
-        "string, for gradient — horizontal | vertical | diagonal | radial",
+        "string, for gradient — horizontal | vertical | diagonal | radial. Radial fades over the region's inscribed circle, so use a square region for a round glow.",
     );
     add(
         "pattern",
@@ -164,7 +164,7 @@ pub fn schema() -> Value {
     );
     add("preset", "string, for palette_preset — db16 | pico8 | gameboy (and other built-in presets via palette_show)");
     add("scale", "integer 1-16 — pixel magnification for sprite/text/view/save (view auto-scales small canvases)");
-    add("filled", "boolean — rect/circle/ellipse/polygon: true = filled (polygon defaults true), false = outline");
+    add("filled", "boolean — rect/circle/ellipse/polygon: true = filled (rect and polygon default true), false = outline only. rect/circle/ellipse need this to fill.");
     add("thickness", "number 0.5-64 — stroke width (default 1)");
     add(
         "softness",

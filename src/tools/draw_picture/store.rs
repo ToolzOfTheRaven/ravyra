@@ -473,9 +473,7 @@ impl DrawingStore {
         min: Option<f64>,
         max: Option<f64>,
     ) -> Result<i32> {
-        let value = params[key]
-            .as_f64()
-            .filter(|v| v.is_finite())
+        let value = coerce_number(&params[key])
             .ok_or_else(|| anyhow!("action '{action}' needs a number for '{key}'"))?;
         let number = value.round() as i32;
         if let Some(min) = min {
@@ -729,7 +727,10 @@ impl DrawingStore {
         let w = Self::number_or_fail(params, "w", "rect", Some(1.0), None)?;
         let h = Self::number_or_fail(params, "h", "rect", Some(1.0), None)?;
         let color = Self::color_or_fail(canvas, params, "color", None)?;
-        let filled = params["filled"].as_bool().unwrap_or(false);
+        // Filled by default, matching `polygon`. Outlining a rect you named by
+        // size and color is almost never the intent — it silently paints 4 lines
+        // instead of a shape.
+        let filled = params["filled"].as_bool().unwrap_or(true);
         let thickness = thickness_or_fail(params)?;
         let painted = canvas.fill_rect(
             x as f64, y as f64, w as f64, h as f64, color, filled, thickness,
@@ -965,7 +966,13 @@ impl DrawingStore {
         let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
         let canvas = self.begin_paint(params)?;
         let color_a = Self::color_or_fail(canvas, params, "color", None)?;
-        let color_b = Self::color_or_fail(canvas, params, "color2", None)?;
+        // `color2` defaults to the destination color the dither sits on, so a
+        // one-color dither works instead of failing on a missing argument. The
+        // canvas background is the honest fallback when there is no canvas yet.
+        let color_b = match Self::optional_color(canvas, params, "color2")? {
+            Some(color) => color,
+            None => canvas.background,
+        };
         let pattern = params["pattern"].as_str().unwrap_or("checker");
         if !["checker", "dots", "horizontal", "vertical", "bayer"].contains(&pattern) {
             anyhow::bail!("dither pattern must be one of checker|dots|horizontal|vertical|bayer, got '{pattern}'");
@@ -1385,7 +1392,12 @@ impl DrawingStore {
     fn act_spray(&mut self, params: &Value) -> Result<DrawOutput> {
         let cx = Self::number_or_fail(params, "x", "spray", None, None)? as f64;
         let cy = Self::number_or_fail(params, "y", "spray", None, None)? as f64;
-        let radius = positive_number_or_fail(params, "radius", "spray")?;
+        // Default radius: spray is a brush, and forcing an explicit size just
+        // made the common "spray some texture" call fail.
+        let radius = optional_number(params, "radius", 8.0)?;
+        if !(0.01..=4096.0).contains(&radius) {
+            anyhow::bail!("action 'spray' needs 'radius' between 0.01 and 4096 (got {radius})");
+        }
         let density = clamp(optional_number(params, "density", 0.25)?, 0.0, 1.0);
         let seed = match params.get("seed") {
             Some(_) => Self::number_or_fail(params, "seed", "spray", None, None)? as u32,
@@ -1402,7 +1414,11 @@ impl DrawingStore {
                 "spray at ({cx},{cy}) r={radius} density={density} seed={seed} -> {}, {painted}px",
                 format_color_full(color)
             ),
-            json!({"action":"spray","painted":painted,"seed":seed}),
+            // Report the footprint too: spray takes a center point while most
+            // actions take a region, and a receipt that says only "5px" hides
+            // that the caller meant a band.
+            json!({"action":"spray","painted":painted,"seed":seed,
+                   "center":[cx,cy],"radius":radius}),
         ))
     }
 
@@ -1976,12 +1992,23 @@ fn axis_pair(value: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Accept a JSON number or a numeric string (`"2"`).
+///
+/// Models emit both forms when a parameter is serialized by hand, and rejecting
+/// `"2"` for `scale` is a failure with no upside.
+fn coerce_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(number) => number.as_f64().filter(|v| v.is_finite()),
+        Value::String(text) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
 fn optional_number(params: &Value, key: &str, fallback: f64) -> Result<f64> {
     match params.get(key) {
         None => Ok(fallback),
         Some(value) => {
-            let number = value.as_f64().filter(|v| v.is_finite());
-            number.ok_or_else(|| anyhow!("'{key}' must be a number (got {value})"))
+            coerce_number(value).ok_or_else(|| anyhow!("'{key}' must be a number (got {value})"))
         }
     }
 }
@@ -2002,6 +2029,11 @@ fn thickness_or_fail(params: &Value) -> Result<f64> {
 }
 
 fn positive_number_or_fail(params: &Value, key: &str, action: &str) -> Result<f64> {
+    // Say *missing* separately from *out of range*: "needs radius between 0.01
+    // and 4096 (got 0)" reads like a clamp bug, not an absent argument.
+    if params.get(key).is_none() {
+        anyhow::bail!("action '{action}' needs '{key}' (a number 0.01-4096)");
+    }
     let value = optional_number(params, key, 0.0)?;
     if !(0.01..=4096.0).contains(&value) {
         anyhow::bail!("action '{action}' needs '{key}' between 0.01 and 4096 (got {value})");
@@ -2244,5 +2276,81 @@ mod tests {
         assert!(saved.text.contains("saved 16x16 PNG"), "{}", saved.text);
         let png = std::fs::read(store.workdir.join("out/art.png")).unwrap();
         assert_eq!(&png[..4], b"\x89PNG");
+    }
+
+    // The following five tests each reproduce a real failed call: every one of
+    // them used to error out on an argument that should have been optional.
+
+    #[test]
+    fn rect_fills_without_an_explicit_filled_flag() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 16, "height": 16}))
+            .unwrap();
+        let out = store
+            .run(&json!({
+                "action": "rect", "x": 2, "y": 2, "w": 4, "h": 4, "color": "red"
+            }))
+            .unwrap();
+        assert!(out.text.starts_with("filled rect"), "{}", out.text);
+        // A filled 4x4 is 16px; the old outline default painted a thin frame.
+        assert_eq!(out.details["painted"], 16);
+    }
+
+    #[test]
+    fn dither_accepts_a_single_color() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 16, "height": 16}))
+            .unwrap();
+        let out = store
+            .run(&json!({
+                "action": "dither", "pattern": "checker", "color": "red", "density": 0.5
+            }))
+            .unwrap();
+        assert_eq!(out.details["painted"], 256);
+    }
+
+    #[test]
+    fn spray_defaults_its_brush_radius() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32}))
+            .unwrap();
+        let out = store
+            .run(&json!({
+                "action": "spray", "x": 16, "y": 16, "color": "red", "seed": 3
+            }))
+            .unwrap();
+        assert!(out.details["painted"].as_i64().unwrap() > 0, "{}", out.text);
+        assert_eq!(out.details["radius"].as_f64(), Some(8.0));
+    }
+
+    #[test]
+    fn numeric_strings_are_accepted_for_numbers() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 16, "height": 16}))
+            .unwrap();
+        let out = store
+            .run(&json!({
+                "action": "text", "x": 1, "y": 1, "text": "HI",
+                "color": "white", "scale": "2"
+            }))
+            .unwrap();
+        assert!(out.details["painted"].as_i64().unwrap() > 0, "{}", out.text);
+    }
+
+    #[test]
+    fn a_missing_radius_says_it_is_missing_not_out_of_range() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 16, "height": 16}))
+            .unwrap();
+        let error = store
+            .run(&json!({"action": "arc", "x": 8, "y": 8, "color": "red"}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs 'radius'"), "{error}");
     }
 }
