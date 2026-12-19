@@ -250,6 +250,15 @@ async fn event_loop(
             dirty = true;
         }
 
+        // While a turn runs, redraw on the frame clock even with no agent
+        // events. The status bar's spinner and elapsed timers are derived from
+        // `Instant`, so a silent phase (a long tool call, a compaction
+        // summarizer round-trip) would otherwise freeze the spinner and pin the
+        // timer — exactly when the user needs to see that it is alive.
+        if app.is_busy() {
+            dirty = true;
+        }
+
         if event::poll(POLL_INTERVAL).context("polling terminal events")? {
             match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
