@@ -174,8 +174,10 @@ pub struct Graphics {
     /// terminal keeps the data for re-placement until it is freed).
     pending: HashMap<u64, Vec<u8>>,
     transmitted: HashSet<u64>,
-    /// card_id -> currently placed (row, col); drives the place/delete diff.
-    placed: HashMap<u64, (u16, u16)>,
+    /// card_id -> currently placed cell rect (row, col, cols, rows); drives
+    /// the place/delete diff. Cols/rows are tracked so a layout/width change
+    /// re-places instead of leaving a stale-sized image overlapping the UI.
+    placed: HashMap<u64, (u16, u16, u16, u16)>,
     /// Guards against a double delete-all (explicit cleanup + Drop on unwind).
     cleaned: bool,
 }
@@ -227,23 +229,20 @@ impl Graphics {
 
     /// Testable core of `sync` against any writer.
     pub fn sync_to(&mut self, anchors: &[ImageAnchor], out: &mut impl Write) -> io::Result<()> {
-        if !self.enabled || anchors.is_empty() {
-            // Still prune stale placements when the list went empty.
-            if self.enabled {
-                self.delete_missing(anchors, out)?;
-            }
+        if !self.enabled {
             return Ok(());
         }
+        let mut buf: Vec<u8> = Vec::new();
         for anchor in anchors {
-            self.ensure_transmitted(anchor.card_id, out)?;
+            self.ensure_transmitted(anchor.card_id, &mut buf)?;
             if !self.transmitted.contains(&anchor.card_id) {
                 // Never registered (e.g. restored session) — nothing to show.
                 continue;
             }
-            let current = self.placed.get(&anchor.card_id).copied();
-            if current != Some((anchor.row, anchor.col)) {
+            let rect = (anchor.row, anchor.col, anchor.cols, anchor.rows);
+            if self.placed.get(&anchor.card_id).copied() != Some(rect) {
                 write!(
-                    out,
+                    buf,
                     "{}",
                     place(
                         anchor.card_id,
@@ -253,11 +252,19 @@ impl Graphics {
                         anchor.rows
                     )
                 )?;
-                self.placed.insert(anchor.card_id, (anchor.row, anchor.col));
+                self.placed.insert(anchor.card_id, rect);
             }
         }
-        self.delete_missing(anchors, out)?;
-        out.flush()
+        self.delete_missing(anchors, &mut buf)?;
+        if !buf.is_empty() {
+            // Save/restore cursor around raw CUP+APC writes so ratatui's
+            // cursor tracking is not desynced (which can corrupt frame state).
+            out.write_all(b"\x1b7")?;
+            out.write_all(&buf)?;
+            out.write_all(b"\x1b8")?;
+            out.flush()?;
+        }
+        Ok(())
     }
 
     /// Delete all on exit: every visible placement goes, state resets.
@@ -269,7 +276,9 @@ impl Graphics {
         self.cleaned = true;
         let stdout = io::stdout();
         let mut out = stdout.lock();
+        let _ = out.write_all(b"\x1b7");
         let _ = write!(out, "{}", delete_all());
+        let _ = out.write_all(b"\x1b8");
         let _ = out.flush();
         self.placed.clear();
         self.transmitted.clear();

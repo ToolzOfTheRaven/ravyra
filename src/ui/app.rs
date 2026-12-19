@@ -1880,12 +1880,13 @@ impl App {
         anchors
     }
 
-    /// Anchor for one image block when fully visible. Visibility is decided in
-    /// transcript indices *before* any screen row exists: a block above the
-    /// viewport or cut by the bottom edge yields `None`, so the layer is
-    /// deleted. Deriving the row first with clamped math would map "above the
-    /// viewport" onto the pane's first content row and pin the image there
-    /// while the transcript scrolls past (the frozen-image bug).
+    /// Anchor for one image block when visible. Visibility is decided in
+    /// transcript indices *before* any screen row exists. A block whose top is
+    /// above the viewport is hidden (placing it at the top row would pin a
+    /// stale image there while the transcript scrolls past — the frozen-image
+    /// bug). A block cut by the bottom edge is shown clipped to the visible
+    /// rows so images don't disappear until they fully fit; cols/rows are
+    /// scaled proportionally to preserve aspect.
     fn anchor_for_block(
         &self,
         card_id: u64,
@@ -1902,23 +1903,32 @@ impl App {
         let (cols, _) = self.image_cell_rect(image, inner_width);
         let top = main_area.y + 1;
         let inner_height = main_area.height.saturating_sub(2);
-        // The viewport shows transcript rows [scroll, scroll + inner_height);
-        // the block owns [line_idx, line_idx + rows). Both comparisons run in
-        // usize index space — no clamping, so "scrolled past the top edge"
-        // stays distinguishable from "exactly at the top edge".
+        // The viewport shows transcript rows [scroll, scroll + inner_height).
+        // Keep the top-clipped case hidden (frozen-image bug), but allow
+        // bottom clipping so an image becomes visible as soon as its top row
+        // enters the viewport.
         let viewport_end = scroll as usize + inner_height as usize;
-        if line_idx < scroll as usize || line_idx + rows as usize > viewport_end {
+        let block_end = line_idx + rows as usize;
+        if line_idx < scroll as usize || line_idx >= viewport_end {
             return None;
         }
-        // Reachable only when fully visible, so the offset never underflows
-        // and stays within one pane height (fits u16).
+        let visible_rows = (viewport_end.min(block_end) - line_idx) as u16;
+        if visible_rows == 0 {
+            return None;
+        }
+        let (visible_cols, visible_rows) = if visible_rows < rows {
+            let scaled_cols = ((cols as u32 * visible_rows as u32) / rows as u32).max(1) as u16;
+            (scaled_cols, visible_rows)
+        } else {
+            (cols, rows)
+        };
         let offset = (line_idx - scroll as usize) as u16;
         Some(kitty::ImageAnchor {
             card_id,
             row: top + offset,
             col: main_area.x + 1,
-            cols,
-            rows,
+            cols: visible_cols,
+            rows: visible_rows,
         })
     }
 
