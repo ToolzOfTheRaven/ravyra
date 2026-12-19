@@ -128,7 +128,11 @@ async fn run_foreground(
     // Two ways to stop waiting: the command's own timeout, or the user's Esc.
     // Without the cancel race, Esc only took effect *after* the command ended —
     // a `sleep 600` or a wedged dev server ignored it for the whole timeout.
+    // `biased` polls the cancel watcher first, so an Esc that lands while the
+    // child is exiting is never lost.
     let wait = tokio::select! {
+        biased;
+        _ = ctx.wait_cancelled() => Wait::Cancelled,
         waited = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => {
             match waited {
                 Ok(Ok(status)) => Wait::Finished(status.code()),
@@ -136,7 +140,6 @@ async fn run_foreground(
                 Err(_) => Wait::TimedOut,
             }
         }
-        _ = ctx.wait_cancelled_or(async {}) => Wait::Cancelled,
     };
     let (exit_code, cancelled, timed_out) = match wait {
         Wait::Finished(code) => (code, false, false),
@@ -338,6 +341,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_normal_command_completes_instead_of_being_cancelled() {
+        // Regression for BASH_ISSUE.md: the cancel race used to fire on every
+        // command, so no foreground command ever produced output.
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let result = run_bash(&mut ctx, &json!({"command": "echo hello"}))
+            .await
+            .expect("a successful command returns a result");
+        assert!(
+            result.get("cancelled").is_none(),
+            "no Esc was pressed, yet the result claims cancellation: {result}"
+        );
+        assert_eq!(result["ok"], json!(true), "exit 0 must be ok: {result}");
+        assert_eq!(result["exit_code"], json!(0));
+        assert!(
+            result["output"].as_str().unwrap().contains("hello"),
+            "the command's output must survive: {result}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn esc_kills_a_running_command_instead_of_waiting_for_its_timeout() {
         let (mut ctx, dir) = crate::tools::test_tool_context();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -351,7 +375,7 @@ mod tests {
             std::time::Duration::from_secs(20),
             run_bash(
                 &mut ctx,
-                &json!({"command": "sleep 600", "timeout": 600000}),
+                &json!({"command": "echo started; sleep 600", "timeout": 600000}),
             ),
         )
         .await
@@ -360,6 +384,14 @@ mod tests {
         setter.await.unwrap();
         let elapsed = started.elapsed();
         assert_eq!(result["cancelled"], json!(true), "reports the interruption");
+        assert!(
+            result["output"].as_str().unwrap().contains("started"),
+            "the command really ran before Esc killed it: {result}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "returned after {elapsed:?} — the wait must honor the Esc timing, \n             not cancel instantly like the BASH_ISSUE.md bug did"
+        );
         assert!(
             result["remedy"]
                 .as_str()
