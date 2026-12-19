@@ -62,6 +62,15 @@ fn read_text_file(path: &std::path::Path) -> Result<String> {
     }
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if looks_binary(&bytes) {
+        // An image is the common binary here, and `xxd` cannot answer "what does
+        // it look like". Name the tool that can.
+        if let Some(kind) = image_kind(&bytes) {
+            anyhow::bail!(
+                "{} is a {kind} image ({:.1} KB), not text. Use view_image to look at it — bash `xxd`/`strings` cannot show picture content.",
+                path.display(),
+                bytes.len() as f64 / 1024.0
+            );
+        }
         anyhow::bail!(
             "{} looks like a binary file. Use bash to inspect it (e.g. `xxd {} | head` or `strings {}`).",
             path.display(),
@@ -75,6 +84,25 @@ fn read_text_file(path: &std::path::Path) -> Result<String> {
 /// True when the first bytes contain a NUL — the classic binary heuristic.
 fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|&b| b == 0)
+}
+
+/// Name the image format from its magic bytes, so the binary remedy can point
+/// at `view_image` instead of a hex dump.
+fn image_kind(bytes: &[u8]) -> Option<&'static str> {
+    let starts = |magic: &[u8]| bytes.len() >= magic.len() && &bytes[..magic.len()] == magic;
+    if starts(&[0x89, b'P', b'N', b'G']) {
+        Some("PNG")
+    } else if starts(&[0xFF, 0xD8, 0xFF]) {
+        Some("JPEG")
+    } else if starts(b"GIF") {
+        Some("GIF")
+    } else if starts(b"BM") {
+        Some("BMP")
+    } else if starts(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
+        Some("WebP")
+    } else {
+        None
+    }
 }
 
 /// Render `content[start..start+limit]` with a `cat -n` gutter, capping line
@@ -266,5 +294,38 @@ mod tests {
     fn nul_bytes_look_binary() {
         assert!(looks_binary(b"ELF\x00stuff"));
         assert!(!looks_binary(b"plain text only"));
+    }
+
+    /// A PNG is the binary a model actually hits, and `xxd` cannot answer "what
+    /// does it look like" — the remedy has to name `view_image`.
+    #[test]
+    fn a_png_error_points_at_view_image_not_a_hex_dump() {
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0];
+        assert_eq!(image_kind(&png), Some("PNG"));
+        assert_eq!(image_kind(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("JPEG"));
+        assert_eq!(image_kind(b"RIFF....WEBP"), Some("WebP"));
+        // An ELF or an arbitrary binary keeps the bash remedy.
+        assert_eq!(image_kind(b"ELF\x00stuff"), None);
+    }
+
+    #[test]
+    fn reading_a_png_names_the_image_tool() {
+        let (mut ctx, dir) = test_tool_context();
+        let path = dir.join("picture.png");
+        std::fs::write(
+            &path,
+            [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0],
+        )
+        .unwrap();
+        let err = read_file(&mut ctx, &json!({"file_path": "picture.png"})).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("view_image"), "names the right tool: {msg}");
+        assert!(msg.contains("PNG"), "names the format: {msg}");
+        // The remedy must lead with `view_image`, not send the model to a hex dump.
+        assert!(
+            msg.find("view_image") < msg.find("xxd"),
+            "leads with the useful tool: {msg}"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }

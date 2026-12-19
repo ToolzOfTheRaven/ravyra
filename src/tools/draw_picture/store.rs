@@ -1112,13 +1112,23 @@ impl DrawingStore {
             None => "non-background content".to_string(),
             Some(t) => format_color_full(t),
         };
+        // An outline that painted nothing is a silent no-op unless it says so.
+        // The usual cause is a subject that fills the whole region (a background
+        // gradient, for instance), which leaves no outside edge to trace.
+        let warning = if painted == 0 {
+            " WARNING: painted 0px — there is no edge to trace. If the whole region is \
+             subject, pass color2=<color> to outline that color instead, or narrow the \
+             region with x/y/w/h."
+        } else {
+            ""
+        };
         Ok(DrawOutput::text(
             format!(
-                "outline {}px around {subject} -> {}, {painted}px",
+                "outline {}px around {subject} -> {}, {painted}px{warning}",
                 thickness as i32,
                 format_color_full(color)
             ),
-            json!({"action": "outline", "painted": painted}),
+            json!({"action": "outline", "painted": painted, "warning": painted == 0}),
         ))
     }
 
@@ -1184,6 +1194,15 @@ impl DrawingStore {
                 "action 'adjust' needs at least one of brightness, contrast, saturation, hue"
             );
         }
+        // Feather defaults to a quarter of the smaller region edge, so a grade
+        // fades in from the border instead of stopping dead at the rectangle. A
+        // tenth was too narrow to read as anything but a step.
+        let feather = optional_number(params, "feather", 0.0)?.max(0.0);
+        let feather = if feather > 0.0 {
+            feather.min(rect.w.min(rect.h) as f64 / 2.0)
+        } else {
+            rect.w.min(rect.h) as f64 / 4.0
+        };
         let affected = adjust_region(
             canvas,
             rect,
@@ -1191,15 +1210,17 @@ impl DrawingStore {
             opt_num(params, "contrast"),
             opt_num(params, "saturation"),
             opt_num(params, "hue"),
+            feather,
         );
         Ok(DrawOutput::text(
             format!(
-                "adjusted ({}) on ({},{}) {}x{} ({affected}px)",
+                "adjusted ({}) on ({},{}) {}x{} feather={} ({affected}px)",
                 parts.join(" "),
                 rect.x,
                 rect.y,
                 rect.w,
-                rect.h
+                rect.h,
+                feather.round() as i32
             ),
             json!({"action": "adjust", "affected": affected}),
         ))
@@ -1408,10 +1429,23 @@ impl DrawingStore {
         };
         let canvas = self.begin_paint(params)?;
         let color = Self::color_or_fail(canvas, params, "color", None)?;
+        // `spray` takes a brush CENTER, so a region-sized call lands somewhere
+        // other than the caller meant. Say which keys were dropped.
+        let ignored = ["w", "h"]
+            .iter()
+            .filter(|key| params.get(**key).is_some())
+            .map(|key| key.to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        let ignored_note = if ignored.is_empty() {
+            String::new()
+        } else {
+            format!(" (ignored {ignored}: spray x/y is the brush CENTER, not a region origin)")
+        };
         let painted = super::raster::spray(canvas, cx, cy, radius, color, density, seed);
         Ok(DrawOutput::text(
             format!(
-                "spray at ({cx},{cy}) r={radius} density={density} seed={seed} -> {}, {painted}px",
+                "spray at ({cx},{cy}) r={radius} density={density} seed={seed} -> {}, {painted}px{ignored_note}",
                 format_color_full(color)
             ),
             // Report the footprint too: spray takes a center point while most
@@ -1545,7 +1579,14 @@ impl DrawingStore {
         let canvas = self.begin_paint(params)?;
         let color = Self::color_or_fail(canvas, params, "color", Some([0, 0, 0, 255]))?;
         let strength = clamp(optional_number(params, "opacity", 0.55)?, 0.0, 1.0);
-        let softness = clamp(optional_number(params, "softness", 0.5)?, 0.05, 1.0);
+        // `softness` is a softness radius in pixels, matching `shadow`/`blur`.
+        // Clamping it to 0.05..1.0 silently turned `softness: 40` into a
+        // hard-edged vignette; it is now a pixel radius normalised against the
+        // region's half-edge.
+        let half_edge = (rect.w.min(rect.h) as f64 / 2.0).max(1.0);
+        // No `softness` keeps the old default falloff: a third of the half-edge.
+        let softness_px = optional_number(params, "softness", half_edge / 3.0)?.max(0.0);
+        let softness = clamp(softness_px / half_edge, 0.01, 0.95);
         let cx = rect.x as f64 + rect.w as f64 / 2.0;
         let cy = rect.y as f64 + rect.h as f64 / 2.0;
         let mut painted = 0;
@@ -1563,10 +1604,11 @@ impl DrawingStore {
         }
         Ok(DrawOutput::text(
             format!(
-                "vignette strength={strength} softness={softness} -> {}, {painted}px",
+                "vignette strength={strength} softness={} -> {}, {painted}px",
+                softness_px.round() as i32,
                 format_color_full(color)
             ),
-            json!({"action":"vignette","painted":painted}),
+            json!({"action":"vignette","painted":painted,"softness":softness_px}),
         ))
     }
 
@@ -2352,5 +2394,115 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("needs 'radius'"), "{error}");
+    }
+
+    /// A region grade used to stop dead at the rectangle edge, so a local
+    /// brightness change read as a pasted-on box. The default feather ramps it
+    /// in from the border instead.
+    #[test]
+    fn a_region_grade_fades_in_instead_of_showing_a_seam() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 40, "height": 40, "background": "#808080"}))
+            .unwrap();
+        store
+            .run(
+                &json!({"action": "adjust", "x": 10, "y": 10, "w": 20, "h": 20, "brightness": -50}),
+            )
+            .unwrap();
+        let canvas = store.canvas.as_ref().unwrap();
+        // Inside the region: darkened.
+        assert!(canvas.get_pixel(20, 20).unwrap()[0] < 100);
+        // Just outside the border: untouched, so the ramp is what bridges them.
+        assert!(canvas.get_pixel(9, 20).unwrap()[0] > 120);
+        // The first pixel *inside* the region is the feather's weakest point,
+        // not a full jump to the graded value.
+        let edge = canvas.get_pixel(10, 20).unwrap()[0] as f64;
+        assert!(edge > 120.0, "no feather at the border: {edge}");
+        // The ramp must be gradual, not a step: walking inward from the border
+        // the value falls monotonically and no single pixel jumps most of the
+        // way from the untouched to the graded level.
+        let ramp: Vec<f64> = (10..=15)
+            .map(|x| canvas.get_pixel(x, 20).unwrap()[0] as f64)
+            .collect();
+        for pair in ramp.windows(2) {
+            assert!(pair[1] <= pair[0], "ramp is not monotonic: {ramp:?}");
+        }
+        let biggest_step = ramp
+            .windows(2)
+            .map(|p| (p[0] - p[1]).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            biggest_step < 60.0,
+            "the feather is a step, not a ramp: biggest step {biggest_step}"
+        );
+    }
+
+    /// `vignette softness` is a pixel radius. Clamping it to 0..1 silently
+    /// turned `softness: 40` into a hard-edged vignette.
+    #[test]
+    fn vignette_softness_is_a_pixel_radius_and_survives_large_values() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#ffffff"}))
+            .unwrap();
+        let out = store
+            .run(&json!({"action": "vignette", "color": "black", "softness": 40}))
+            .unwrap();
+        assert_eq!(
+            out.details["softness"].as_f64().unwrap(),
+            40.0,
+            "{}",
+            out.text
+        );
+        let canvas = store.canvas.as_ref().unwrap();
+        // The center stays clear and the corner darkens, with a gradient between
+        // rather than a uniform tint.
+        assert!(canvas.get_pixel(16, 16).unwrap()[0] > 200);
+        assert!(canvas.get_pixel(1, 1).unwrap()[0] < 160);
+    }
+
+    /// An outline that finds no edge is a silent no-op unless the receipt says
+    /// so — the usual cause is a subject filling the whole region.
+    #[test]
+    fn an_outline_that_paints_nothing_says_so() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 16, "height": 16, "background": "#101018"}))
+            .unwrap();
+        store
+            .run(&json!({
+                "action": "gradient", "color": "#2b2f4a", "color2": "#0d0f1a",
+                "direction": "vertical"
+            }))
+            .unwrap();
+        let out = store
+            .run(&json!({"action": "outline", "color": "black"}))
+            .unwrap();
+        assert_eq!(out.details["painted"].as_i64().unwrap(), 0);
+        assert!(
+            out.details["warning"].as_bool().unwrap(),
+            "a 0px outline must flag itself: {}",
+            out.text
+        );
+        assert!(out.text.contains("WARNING"), "{}", out.text);
+    }
+
+    /// `spray` takes a brush center, so a region-sized call silently dropped
+    /// w/h. The receipt now names what it ignored.
+    #[test]
+    fn spray_reports_the_region_keys_it_ignored() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32}))
+            .unwrap();
+        let out = store
+            .run(&json!({
+                "action": "spray", "x": 16, "y": 16, "w": 60, "h": 60,
+                "color": "cyan", "radius": 3, "seed": 1
+            }))
+            .unwrap();
+        assert!(out.text.contains("ignored w/h"), "{}", out.text);
+        assert!(out.text.contains("CENTER"), "{}", out.text);
     }
 }

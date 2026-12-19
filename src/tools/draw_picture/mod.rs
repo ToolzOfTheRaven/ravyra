@@ -168,7 +168,11 @@ pub fn schema() -> Value {
     add("thickness", "number 0.5-64 — stroke width (default 1)");
     add(
         "softness",
-        "number, for shadow (default 4) / blur (default 2) — softness radius",
+        "number, for shadow (default 4) / blur (default 2) — softness radius in pixels; for vignette it is the falloff radius in pixels (default a third of the region's half-edge)",
+    );
+    add(
+        "feather",
+        "number, for adjust — pixels over which the grade fades in from the region border (default a tenth of the smaller edge). Larger values avoid a hard rectangular seam.",
     );
     add(
         "smooth",

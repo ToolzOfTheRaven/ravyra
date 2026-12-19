@@ -1402,6 +1402,7 @@ pub fn adjust_region(
     contrast: Option<f64>,
     saturation: Option<f64>,
     hue: Option<f64>,
+    feather: f64,
 ) -> i32 {
     let r = clamp_rect(rect, canvas.width, canvas.height);
     let brightness = brightness.unwrap_or(0.0) * 2.55;
@@ -1409,9 +1410,12 @@ pub fn adjust_region(
     let contrast = (259.0 * (contrast_value + 255.0)) / (255.0 * (259.0 - contrast_value));
     let saturation = 1.0 + clamp(saturation.unwrap_or(0.0), -100.0, 100.0) / 100.0;
     let hue_shift = (hue.unwrap_or(0.0) % 360.0) / 360.0;
-    let grade = |value: f64| {
-        clamp((value - 128.0) * contrast + 128.0 + brightness, 0.0, 255.0).round() as u8
-    };
+    let grade =
+        |value: f64| clamp((value - 128.0) * contrast + 128.0 + brightness, 0.0, 255.0).round();
+    // Feather ramps the adjustment from 0 at the region border to full inside it.
+    // Without it a region grade stops dead at the rectangle edge, which reads as
+    // a pasted-on box rather than local lighting.
+    let feather = feather.max(0.0);
     for py in r.y..r.y + r.h {
         for px in r.x..r.x + r.w {
             let index = (py as usize * canvas.width + px as usize) * 4;
@@ -1425,9 +1429,23 @@ pub fn adjust_region(
                 clamp(s * saturation, 0.0, 1.0),
                 l,
             );
-            canvas.data[index] = grade(nr as f64);
-            canvas.data[index + 1] = grade(ng as f64);
-            canvas.data[index + 2] = grade(nb as f64);
+            let graded = [nr as f64, ng as f64, nb as f64].map(&grade);
+            let weight = if feather < 0.5 {
+                1.0
+            } else {
+                let dx = (px - r.x) as f64;
+                let dy = (py - r.y) as f64;
+                let edge = dx
+                    .min(r.w as f64 - 1.0 - dx)
+                    .min(dy.min(r.h as f64 - 1.0 - dy));
+                (edge / feather).clamp(0.0, 1.0)
+            };
+            if weight <= 0.0 {
+                continue;
+            }
+            for (channel, target) in canvas.data[index..index + 3].iter_mut().zip(graded.iter()) {
+                *channel = (*channel as f64 * (1.0 - weight) + *target * weight).round() as u8;
+            }
         }
     }
     r.w * r.h
