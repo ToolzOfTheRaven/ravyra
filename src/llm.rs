@@ -991,7 +991,9 @@ fn extract_tool_call(content: &str) -> Option<Value> {
     while let Some(found) = content[from..].find(TOOL_FENCE) {
         let body = &content[from + found + TOOL_FENCE.len()..];
         let after_marker = from + found + TOOL_FENCE.len();
-        let Some(closer) = body.find("```") else { break };
+        let Some(closer) = body.find("```") else {
+            break;
+        };
         from = after_marker + closer;
         // Prefer the balanced-object scan: the JSON string values may contain
         // literal ``` fences (writing markdown files), which would otherwise
