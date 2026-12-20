@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 use crate::compaction::{
-    self, compact_session, count_tokens, CompactionOutcome, CompactionPolicy, SessionView,
+    self, compact_session, CompactionOutcome, CompactionPolicy, SessionView, TokenMeter,
 };
 use crate::config::Config;
 use crate::llm::{tool_args_summary_of, visible_reply, LlmClient};
@@ -247,6 +247,11 @@ struct Worker {
     plan_mode: bool,
     /// Compaction give-up state for this session (Review Bug 1).
     compaction_gate: CompactionGate,
+    /// M11: prices this endpoint's context — the configured character weights
+    /// plus the correction learned from the server's own `usage.prompt_tokens`.
+    /// Uncalibrated on a server that never reports usage, where the plain
+    /// heuristic stands alone.
+    token_meter: TokenMeter,
     events: mpsc::UnboundedSender<UiEvent>,
     cancel: Arc<AtomicBool>,
     next_tool_id: u64,
@@ -264,6 +269,8 @@ pub async fn worker(
     events: mpsc::UnboundedSender<UiEvent>,
     cancel: Arc<AtomicBool>,
 ) {
+    // Read the profile before `tools` moves into the worker.
+    let token_profile = tools.config.token_profile;
     let mut worker = Worker {
         client,
         tools,
@@ -271,6 +278,7 @@ pub async fn worker(
         policy: CompactionPolicy::for_window(context_window),
         plan_mode: false,
         compaction_gate: CompactionGate::default(),
+        token_meter: TokenMeter::new(token_profile),
         events,
         cancel: cancel.clone(),
         next_tool_id: 1,
@@ -282,7 +290,7 @@ pub async fn worker(
     // The session is seeded with the system prompt at startup, so the meter
     // must not wait for the first user turn to report a non-zero size.
     let _ = worker.events.send(UiEvent::ContextUsage {
-        tokens: count_tokens(&worker.request_messages()),
+        tokens: worker.token_meter.messages(&worker.request_messages()),
     });
 
     while let Some(command) = commands.recv().await {
@@ -310,7 +318,7 @@ pub async fn worker(
                     // its capability note can change), so the meter must be
                     // refreshed even before the next user turn.
                     let _ = worker.events.send(UiEvent::ContextUsage {
-                        tokens: count_tokens(&worker.request_messages()),
+                        tokens: worker.token_meter.messages(&worker.request_messages()),
                     });
                     let _ = worker.events.send(UiEvent::Note(format!(
                         "model config saved: {}",
@@ -334,7 +342,7 @@ pub async fn worker(
                 // The reminder counts toward the request payload. Update the
                 // meter at the moment the mode changes, not on the next turn.
                 let _ = worker.events.send(UiEvent::ContextUsage {
-                    tokens: count_tokens(&worker.request_messages()),
+                    tokens: worker.token_meter.messages(&worker.request_messages()),
                 });
             }
             WorkerCommand::RestoreSession(session) => worker.restore_session(session),
@@ -425,6 +433,11 @@ impl Worker {
         // (or even a changed system prompt) can make compaction viable again,
         // so give the session a fresh gate under the new policy.
         self.compaction_gate = CompactionGate::default();
+        // M11: the learned correction describes the *previous* tokenizer. Keep
+        // the new endpoint's configured profile and forget what the old server
+        // taught us — a correction measured against the wrong tokenizer is
+        // worse than no correction at all.
+        self.token_meter = TokenMeter::new(self.tools.config.token_profile);
         Ok((
             self.client.model_config(),
             self.tools.config.model_supports_images,
@@ -474,7 +487,7 @@ impl Worker {
         // the real request size immediately instead of waiting for the first
         // turn's ContextUsage and briefly showing a too-low number.
         let _ = self.events.send(UiEvent::ContextUsage {
-            tokens: count_tokens(&self.request_messages()),
+            tokens: self.token_meter.messages(&self.request_messages()),
         });
     }
 
@@ -577,16 +590,21 @@ impl Worker {
             // trigger, the exhaustion check and the UI meter all use the same
             // token count as the payload actually sent to the model.
             let planned_request = self.request_messages();
-            let transient_tokens =
-                count_tokens(&planned_request).saturating_sub(count_tokens(&self.session.messages));
+            let transient_tokens = self
+                .token_meter
+                .messages(&planned_request)
+                .saturating_sub(self.token_meter.messages(&self.session.messages));
             if let Some(outcome) = compact_if_needed(
                 &self.client,
                 &self.events,
                 &self.cancel,
-                self.policy,
-                &mut self.session,
-                &mut self.compaction_gate,
-                transient_tokens,
+                CompactionCheck {
+                    policy: self.policy,
+                    meter: self.token_meter,
+                    session: &mut self.session,
+                    gate: &mut self.compaction_gate,
+                    transient_tokens,
+                },
             )
             .await
             {
@@ -609,14 +627,21 @@ impl Worker {
             // the rewritten session rather than the pre-compaction snapshot.
             let request_messages = self.request_messages();
             let _ = self.events.send(UiEvent::ContextUsage {
-                tokens: count_tokens(&request_messages),
+                tokens: self.token_meter.messages(&request_messages),
             });
+            // M11: the estimate we compared against the trigger line, paired
+            // with whatever the server says it actually counted. This is the
+            // only ground truth available for this endpoint's tokenizer.
+            let estimated = self.token_meter.messages(&request_messages);
             let turn = self
                 .client
                 .chat_stream(&request_messages, &cancel, move |delta: &str| {
                     let _ = stream_events.send(UiEvent::Delta(delta.to_string()));
                 })
                 .await?;
+            if let Some(reported) = turn.prompt_tokens {
+                self.token_meter.observe(estimated, reported);
+            }
 
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -808,7 +833,19 @@ async fn conversation_loop(
     let mut gate = CompactionGate::default();
     let mut loop_guard = LoopGuard::default();
     loop {
-        compact_if_needed(client, &events, &never, policy, session, &mut gate, 0).await;
+        compact_if_needed(
+            client,
+            &events,
+            &never,
+            CompactionCheck {
+                policy,
+                meter: TokenMeter::new(ctx.config.token_profile),
+                session,
+                gate: &mut gate,
+                transient_tokens: 0,
+            },
+        )
+        .await;
         let turn = client.chat(&session.messages, &never).await?;
 
         let Some(call) = turn.tool_call else {
@@ -894,6 +931,22 @@ async fn conversation_loop(
     }
 }
 
+/// The per-session inputs one compaction trigger check needs.
+///
+/// Grouped because they always travel together and describe a single decision
+/// about *this* session: how it is priced, the session itself, its give-up
+/// gate, and the transient part of the request that never reaches the
+/// transcript.
+struct CompactionCheck<'a> {
+    /// `None` when the window is too small for compaction (doc §5.8).
+    policy: Option<CompactionPolicy>,
+    meter: TokenMeter,
+    session: &'a mut Session,
+    gate: &'a mut CompactionGate,
+    /// Tokens of request content that is not persisted (the plan reminder).
+    transient_tokens: usize,
+}
+
 /// One compaction check at the top of a tool round: when the policy's
 /// hysteresis trigger fires, run the full archive-first pipeline (doc §5)
 /// with `client` as the summarizer. Returns the outcome for UI display, or
@@ -904,11 +957,17 @@ async fn compact_if_needed(
     client: &LlmClient,
     events: &mpsc::UnboundedSender<UiEvent>,
     cancel: &AtomicBool,
-    policy: Option<CompactionPolicy>,
-    session: &mut Session,
-    gate: &mut CompactionGate,
-    transient_tokens: usize,
+    check: CompactionCheck<'_>,
 ) -> Option<CompactionOutcome> {
+    // Destructured up front: `compact_session` below needs `&mut` access to the
+    // message list, which a `&self` borrow cannot survive across the await.
+    let CompactionCheck {
+        policy,
+        meter,
+        session,
+        gate,
+        transient_tokens,
+    } = check;
     let policy = policy?;
     if gate.exhausted {
         return None;
@@ -916,8 +975,14 @@ async fn compact_if_needed(
     // `transient_tokens` covers messages injected into the request but not
     // persisted (currently only the plan reminder). Include them in both the
     // trigger and the post-compaction exhaustion check so neither disagrees
-    // with the context meter or the payload sent to the server.
-    let used = count_tokens(&session.messages).saturating_add(transient_tokens);
+    // with the context meter or the payload sent to the server. Both use the
+    // same `meter`, so a session calibrated mid-run is judged by the number
+    // the server actually reports rather than by a reset heuristic.
+    // M11: priced through the meter — the trigger compares against the same
+    // corrected number the UI shows and the server confirms.
+    let used = meter
+        .messages(&session.messages)
+        .saturating_add(transient_tokens);
     if !policy.should_compact(used) {
         return None;
     }
@@ -945,7 +1010,9 @@ async fn compact_if_needed(
     .await;
     match outcome {
         Ok(outcome) => {
-            let after = count_tokens(&session.messages).saturating_add(transient_tokens);
+            let after = meter
+                .messages(&session.messages)
+                .saturating_add(transient_tokens);
             Some(settle_compaction(policy, after, gate, outcome))
         }
         Err(error) => {
@@ -1832,6 +1899,7 @@ fn format_tool_result_text(tool: &str, call: &Value, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compaction::count_tokens;
     /// Double quote, for test strings that need one without escaping.
     const DQ: &str = "\"";
     /// An 8-section summary that satisfies `check_summary_contract`, so the
@@ -1859,6 +1927,7 @@ mod tests {
             vision: Default::default(),
             model_supports_images: false,
             vision_probe: None,
+            token_profile: Default::default(),
             workdir: dir.clone(),
             home: dir.clone(),
             initial_message: None,
@@ -2118,6 +2187,7 @@ mod tests {
             policy: None,
             plan_mode: false,
             compaction_gate: CompactionGate::default(),
+            token_meter: TokenMeter::new(config.token_profile),
             events,
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
@@ -2147,6 +2217,7 @@ mod tests {
             policy: None,
             plan_mode: false,
             compaction_gate: CompactionGate::default(),
+            token_meter: TokenMeter::new(config.token_profile),
             events,
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
@@ -2334,6 +2405,7 @@ mod tests {
                 gate.give_up();
                 gate
             },
+            token_meter: TokenMeter::new(config.token_profile),
             events,
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use crate::models::{self, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode};
 use crate::persona::Persona;
 use crate::settings::Settings;
+use crate::tokens::TokenProfile;
 
 /// Runtime configuration for the harness, resolved from CLI/env.
 #[derive(Clone, Debug)]
@@ -20,6 +21,10 @@ pub struct Config {
     /// Most recent server probe for the current model's image capability
     /// (None = never probed). Invalidated whenever the model config changes.
     pub vision_probe: Option<bool>,
+    /// Which character-class weights estimate this endpoint's token count (M11).
+    /// Carried with the endpoint, because a tokenizer is a property of the
+    /// server, not of the harness.
+    pub token_profile: TokenProfile,
     pub workdir: PathBuf,
     pub home: PathBuf,
     pub initial_message: Option<String>,
@@ -47,6 +52,7 @@ impl Config {
         let mut thinking = ThinkingMode::Off;
         let mut thinking_style = ThinkingStyle::None;
         let mut vision = VisionMode::Auto;
+        let mut token_profile = TokenProfile::default();
 
         if let Some(saved) = ModelConfig::load(&home).context("loading model config")? {
             let saved = saved
@@ -61,6 +67,7 @@ impl Config {
             thinking = saved.thinking;
             vision = saved.vision;
             thinking_style = saved.thinking_style;
+            token_profile = saved.token_profile;
         }
 
         let mut model_config = ModelConfig::new_with_vision(base_url, model, thinking, vision)
@@ -69,6 +76,9 @@ impl Config {
         // The saved style is a property of the endpoint, so it carries over even
         // when the CLI overrode the URL or model name.
         model_config.thinking_style = thinking_style;
+        // The saved profile belongs to the endpoint, so it carries over even when
+        // the CLI overrode the URL or model name.
+        model_config.token_profile = token_profile;
 
         Ok(Config {
             base_url: model_config.base_url,
@@ -80,6 +90,7 @@ impl Config {
             // Auto with no probe yet resolves through the shared vision rule.
             model_supports_images: models::resolve_image_support(model_config.vision, None),
             vision_probe: None,
+            token_profile: model_config.token_profile,
             workdir,
             home,
             initial_message: cli.message,
@@ -98,6 +109,7 @@ impl Config {
         self.thinking = cfg.thinking;
         self.vision = cfg.vision;
         self.thinking_style = cfg.thinking_style;
+        self.token_profile = cfg.token_profile;
         // A new model invalidates any earlier probe; the worker re-probes and
         // refreshes both slots through the shared vision rule.
         self.vision_probe = None;
@@ -109,6 +121,7 @@ impl Config {
     pub fn model_config(&self) -> ModelConfig {
         ModelConfig {
             thinking_style: self.thinking_style,
+            token_profile: self.token_profile,
             ..ModelConfig::new_with_vision(
                 self.base_url.clone(),
                 self.model.clone(),
@@ -155,6 +168,7 @@ mod tests {
             vision: VisionMode::Auto,
             model_supports_images: true,
             vision_probe: Some(true),
+            token_profile: TokenProfile::default(),
             workdir: home.clone(),
             home: home.clone(),
             initial_message: None,

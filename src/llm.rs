@@ -6,15 +6,14 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Upper bound on waiting for response headers after the request is sent.
-/// Body streaming is governed by `STREAM_IDLE_TIMEOUT` instead, so this only
-/// covers "server accepted the connection but never answered".
-const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
-/// Maximum silence tolerated between SSE chunks. A live server always makes
-/// progress eventually; minutes of total silence mean the socket is dead
-/// (half-open TCP, wedged server). Esc cancels long before this fires —
-/// this is the no-one-pressed-anything backstop.
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+// M12: these bounds are shared with the Tor HTTP stack through `crate::net`,
+// so the two transports cannot drift apart on timeout or redirect policy. Only
+// the cancel-watcher interval below is specific to this stream.
+use crate::net::{
+    classify_status, MAX_ERROR_BODY_BYTES, MAX_REDIRECTS, METADATA_TIMEOUT,
+    RESPONSE_HEADER_TIMEOUT, STREAM_IDLE_TIMEOUT,
+};
+
 /// Poll interval of the cancel watcher; bounds Esc latency against a silent
 /// stream (the watcher is raced against every chunk read).
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -33,6 +32,13 @@ pub struct LlmClient {
 pub struct AssistantTurn {
     pub content: String,
     pub tool_call: Option<Value>,
+    /// The server's own count of prompt tokens for the request that produced
+    /// this turn, when it reported one (`None` for servers that omit `usage`).
+    ///
+    /// M11: this is the ground truth the token estimator calibrates against. A
+    /// character heuristic can never see image tiles, chat-template overhead or
+    /// a tokenizer's quirks; the server's count can.
+    pub prompt_tokens: Option<usize>,
 }
 
 impl LlmClient {
@@ -42,7 +48,11 @@ impl LlmClient {
         // own bounds in `chat_stream` (RESPONSE_HEADER_TIMEOUT /
         // STREAM_IDLE_TIMEOUT) so a wedged server can never freeze a turn.
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(crate::net::CONNECT_TIMEOUT)
+            // M12: one redirect budget for both stacks. reqwest's default (10)
+            // differed from the Tor stack's, so the same URL was followed
+            // further on one transport than the other.
+            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { http, config }
@@ -82,7 +92,7 @@ impl LlmClient {
         let response = self
             .http
             .get(format!("{}/models", self.config.base_url))
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(METADATA_TIMEOUT)
             .send()
             .await
             .ok()?;
@@ -98,13 +108,13 @@ impl LlmClient {
         let response = self
             .http
             .get(format!("{}/models", self.config.base_url))
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(METADATA_TIMEOUT)
             .send()
             .await
             .context("requesting /models")?;
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let text = bounded_error_text(response).await;
             anyhow::bail!("server error {status}: {text}");
         }
         let body: Value = response.json().await.context("parsing /models response")?;
@@ -125,7 +135,7 @@ impl LlmClient {
         let response = self
             .http
             .get(format!("{}/models", self.config.base_url))
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(METADATA_TIMEOUT)
             .send()
             .await
             .ok()?;
@@ -181,8 +191,15 @@ impl LlmClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            anyhow::bail!("LLM server error {status}: {text}");
+            let text = bounded_error_text(response).await;
+            // M12: the verdict comes from the shared rule, so the message says
+            // whether *our* request was refused or the endpoint is simply
+            // broken — the two need different reactions from the user.
+            let verdict = classify_status(status.as_u16());
+            anyhow::bail!(
+                "LLM server error {status} — {phrase}: {text}",
+                phrase = verdict.phrase()
+            );
         }
 
         let mut stream = response.bytes_stream();
@@ -195,6 +212,8 @@ impl LlmClient {
         let mut buffer: Vec<u8> = Vec::new();
         let mut full = String::new();
         let mut reasoning_open = false;
+        // M11: the server's own prompt-token count, when it reports one.
+        let mut prompt_tokens = None;
 
         loop {
             // Race the cancel watcher against one chunk read: Esc breaks out
@@ -219,6 +238,11 @@ impl LlmClient {
                         if let Some(delta) = parse_sse_delta(line.trim()) {
                             absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
                         }
+                        // Usage rides on a chunk with no delta, so it is read
+                        // separately — folding it into `parse_sse_delta` would
+                        // drop it on every server that omits content there.
+                        prompt_tokens =
+                            crate::tokens::parse_prompt_tokens_usage(line.trim()).or(prompt_tokens);
                     }
                 }
             }
@@ -231,6 +255,7 @@ impl LlmClient {
             if let Some(delta) = parse_sse_delta(&tail) {
                 absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
             }
+            prompt_tokens = crate::tokens::parse_prompt_tokens_usage(&tail).or(prompt_tokens);
         }
         if reasoning_open {
             let tag = "</thinking>";
@@ -241,8 +266,32 @@ impl LlmClient {
         Ok(AssistantTurn {
             tool_call: extract_tool_call(&full),
             content: full,
+            prompt_tokens,
         })
     }
+}
+
+/// Read an error body without letting a server dump megabytes into the
+/// transcript.
+///
+/// Some servers answer a 4xx/5xx with a full HTML page or a stack trace. The
+/// message is for a human, so it is truncated at the shared cap; the status
+/// code carries the diagnosis either way.
+async fn bounded_error_text(response: reqwest::Response) -> String {
+    let mut body = response.text().await.unwrap_or_default();
+    if body.len() > MAX_ERROR_BODY_BYTES {
+        // Cut on a character boundary: `String::truncate` panics mid-character,
+        // which a long German or CJK error page would do.
+        let cut = body
+            .char_indices()
+            .take_while(|(offset, _)| *offset <= MAX_ERROR_BODY_BYTES)
+            .last()
+            .map(|(offset, ch)| offset + ch.len_utf8())
+            .unwrap_or(0);
+        body.truncate(cut);
+        body.push_str(" … [truncated]");
+    }
+    body
 }
 
 /// Decode and consume every complete line in `buffer`, leaving any trailing
@@ -1589,6 +1638,7 @@ mod tests {
             vision: crate::models::VisionMode::Auto,
             model_supports_images: false,
             vision_probe: None,
+            token_profile: Default::default(),
             workdir: std::env::current_dir().unwrap(),
             home: std::env::temp_dir(),
             initial_message: None,

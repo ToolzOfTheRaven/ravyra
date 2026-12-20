@@ -28,7 +28,7 @@ cargo build            # debug build (must stay warning-free-ish; see Convention
 cargo build --release  # release binary at target/release/pixy
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal is restored)
-cargo test             # 498 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, compaction.rs, tools/, ui/)
+cargo test             # 540 inline unit tests (llm.rs, models.rs, tokens.rs, net.rs, settings.rs, session.rs, prompt.rs, compaction.rs, tools/, ui/)
 cargo fmt              # rustfmt is available
 cargo clippy           # clippy is available
 ```
@@ -88,9 +88,16 @@ back to `persona::DEFAULT_USER_NAME` + default persona.
 
 **Local model config:** `~/.pixy/models.yaml` stores `base_url`, `model`,
 `thinking` (`off/low/medium/high/extra high`, with aliases like `hight`,
-`extra_hight`, `max`) and `thinking_style`. Only loopback endpoints are
+`extra_hight`, `max`), `thinking_style` and `token_profile`. Only loopback
+endpoints are
 accepted. Thinking/reasoning tokens are rendered in a distinct dimmed
 `THINKING` block so they never blend into normal replies.
+
+`token_profile` selects which character-class weights estimate this endpoint's
+context use: `generic` (default) or `conservative` (every class priced 25%
+higher, for an endpoint whose tokenizer is unknown). It is a property of the
+*server and model*, not of the harness, so it lives with the endpoint and
+resets its calibration when the model changes.
 
 `thinking_style` selects the *request shape* the endpoint expects, because the
 vendor shapes are mutually exclusive and a strict OpenAI-compatible server
@@ -133,8 +140,14 @@ src/
   main.rs       CLI entry (clap derive), wires Config → agent::run
   config.rs     Config struct, tilde expansion, dir setup; startup + runtime
                 application of models.yaml
-  models.rs     ModelConfig + ThinkingMode, local-only URL validation,
-                YAML load/save in ~/.pixy/models.yaml
+  models.rs     ModelConfig + ThinkingMode/ThinkingStyle, local-only URL
+                validation, YAML load/save in ~/.pixy/models.yaml
+  net.rs        shared HTTP policy for both transports: redirect budget, head
+                cap, zip-bomb bound, connect/header/stream timeouts, status
+                verdicts. The reqwest and Tor stacks read these instead of
+                keeping private copies that drift
+  tokens.rs     token estimation (per-character-class weights) + live
+                calibration against the server's own usage.prompt_tokens
   prompt.rs     system_prompt(&Persona) template fn (persona + tool rules)
   plan.rs       planning mode: PLAN.md parser (checkbox steps + objective),
                 progress bar/status, `<plan_reminder>` builder, planning
@@ -166,8 +179,8 @@ src/
                 no artificial tool-round cap
   session.rs    Session: append-only JSONL in ~/.pixy/sessions/ with a
                 metadata header recording working_dir; load/list scoped to it
-  compaction.rs layered context compaction: calibrated per-character-class
-                token estimate, hysteresis policy from the context window, L1 TOOL_RESULT
+  compaction.rs layered context compaction: token pricing via tokens.rs,
+                hysteresis policy from the context window, L1 TOOL_RESULT
                 tombstones, 8-section anchored summary with sticky
                 carry-forward, archive-first + journal, graceful fallback
   tui.rs        terminal lifecycle (panic hook!), event loop, worker channels,
@@ -189,7 +202,7 @@ src/
     widgets.rs  header/chat-viewport/input/status-bar helpers
 ```
 
-~34,500 lines of Rust total (including inline tests); `src/tools/` is the
+~36,200 lines of Rust total (including inline tests); `src/tools/` is the
 bulk (~14,400), `ui/app.rs` is ~5,000, `agent.rs` ~2,700 and `compaction.rs`
 ~2,200. Run the recount command above before quoting a number.
 
@@ -567,7 +580,7 @@ aspirational.
 - **Tests**: keep unit tests inline in the module they cover; pure functions
   (tool-call extraction, context parsing, cell-width wrapping) are the easy
   wins — test them when you touch them.
-- Keep functions small and single-purpose. The harness is ~34,500 lines; resist
+- Keep functions small and single-purpose. The harness is ~36,200 lines; resist
   further bloat — new capabilities should fit the existing module boundaries
   or create a new one.
 
@@ -579,10 +592,17 @@ aspirational.
   native function-calling path — tool calls are text blocks (see the tool
   protocol), by design.
 - Compaction token counts are a calibrated heuristic (`ClassWeights` in
-  `compaction.rs`), not real tokenizer counts. The weights were fitted against
-  the live server's own `usage.prompt_tokens` with a ~10% margin, so a server
-  with a very different tokenizer can under-count or over-count; the policy
-  margin (1.2× worst-case turn growth) absorbs some of that error. Before
+  `tokens.rs`), not real tokenizer counts. The weights were fitted against
+  **one** server — an OpenAI-compatible endpoint serving a Qwen-family MoE
+  model — with a ~10% margin. That single data point is why the heuristic is
+  no longer the whole answer: once the server reports `usage.prompt_tokens`,
+  `TokenCalibration` learns the ratio between our estimate and the truth and
+  corrects later counts (under-counts corrected in full, over-counts only
+  half-way, two samples before it moves, clamped to 0.5×–4×). `TokenProfile`
+  (`generic` | `conservative`, persisted as `token_profile` in `models.yaml`)
+  is the knob for an endpoint whose tokenizer is unknown; the meter resets on a
+  model switch, because a correction measured against the wrong tokenizer is
+  worse than none. A server that reports no usage keeps the plain heuristic. Before
   any mutation the pre-compaction state is archived to
   `~/.pixy/compaction-<ts>.jsonl`, and every compaction is journaled to
   `~/.pixy/compactions.jsonl` — both next to the session transcript.
@@ -658,7 +678,7 @@ cell-accurate `visual_rows()`, the slash-command palette + Tab completion for
 ergonomics contracts (gutters, read-before-mutation guards, fail-closed edits,
 bounded bash, `jobs` tool — see Tool Ergonomics), mouse-drag transcript
 selection with highlight + clipboard copy, workdir-scoped session storage +
-the `/sessions` resume picker, the inline test suite (498 tests), and the
+the `/sessions` resume picker, the inline test suite (540 tests), and the
 layered context-compaction pipeline (hysteresis trigger, tombstone
 pruning, anchored 8-section summary with sticky carry-forward, archive +
 journal).

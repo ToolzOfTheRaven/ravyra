@@ -12,53 +12,11 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// Weight of one character class, in thousandths of a token.
-///
-/// Measured against the live server's own `usage.prompt_tokens`, not guessed.
-/// The old `chars/4` rule under-counted by 40–75% on exactly the payloads this
-/// harness sends (code, JSON tool results, tables, CJK, digits) — the direction
-/// that overflows the window, because the server rejects instead of truncating.
-/// Per-1000 integers keep the count in integer math.
-#[derive(Clone, Copy, Debug, Default)]
-struct ClassWeights {
-    /// ASCII letters: cheap, they merge into word-pieces.
-    ascii_letter: u32,
-    /// ASCII digits: a BPE merges them poorly, roughly one token each.
-    digit: u32,
-    /// ASCII punctuation: `"`, `{`, `;`, `|` are near their own token.
-    ascii_punct: u32,
-    /// Ordinary spaces: mostly absorbed into the following word.
-    space: u32,
-    /// Newlines: a line break is its own token in most chat templates.
-    newline: u32,
-    /// Tabs: tool output is indented with them, priced like a newline.
-    tab: u32,
-    /// Cyrillic letters: roughly one token per three to four characters.
-    cyrillic: u32,
-    /// CJK ideographs, kana and hangul: roughly one token per two characters.
-    cjk: u32,
-    /// Accented Latin letters (ä ö ü ß é …): word-pieces split early, so one
-    /// costs several times an ASCII letter.
-    accented: u32,
-    /// Anything else non-ASCII (emoji, box drawing, CJK punctuation …).
-    other: u32,
-}
-
-/// Weights fitted against the local server with a ~10% safety margin: over-
-/// counting fires compaction slightly early, under-counting gets the request
-/// rejected — the failure mode this module exists to prevent.
-const WEIGHTS: ClassWeights = ClassWeights {
-    ascii_letter: 215,
-    digit: 1_240,
-    ascii_punct: 650,
-    space: 115,
-    newline: 1_490,
-    tab: 1_115,
-    cyrillic: 280,
-    cjk: 490,
-    accented: 1_050,
-    other: 900,
-};
+// M11: the character-class weights, the profiles and the live calibration
+// against the server's own `usage.prompt_tokens` live in `crate::tokens`.
+// Keeping them out of here is what makes the estimate portable: this module
+// decides *when* to compact, that module decides *how many* tokens there are.
+use crate::tokens::{self, TokenCalibration, TokenProfile};
 
 /// Tokens charged for one substantial image attachment (Review 3.1).
 ///
@@ -145,123 +103,75 @@ fn parse_context_window_override(raw: Option<String>) -> Option<usize> {
     (parsed > 0).then_some(parsed)
 }
 
-/// Estimate tokens in a text span from its character-class mix.
+/// Estimate tokens in a text span with the default profile's weights.
 ///
 /// Deliberately not a single divisor: the payloads this harness measures are
 /// code, JSON tool results and tables, where characters-per-token varies from
 /// ~2 to ~11. One class weight per kind of character, summed in thousandths.
+///
+/// M11: this is the *uncalibrated* estimate — the starting point for an
+/// endpoint whose tokenizer is unknown. A live session counts through
+/// [`TokenMeter`], which prices with the configured profile and folds in the
+/// server's own `usage.prompt_tokens` reports.
 pub fn estimate_tokens(text: &str) -> usize {
-    let mut weighted = 0u64;
-    for character in text.chars() {
-        weighted += u64::from(WEIGHTS.weight_of(character));
-    }
-    // Round up: a partial token still occupies the window.
-    weighted.div_ceil(1_000) as usize
+    tokens::estimate(text)
 }
 
-impl ClassWeights {
-    /// Token weight of one character, in thousandths.
-    fn weight_of(self, character: char) -> u32 {
-        match classify(character) {
-            CharacterClass::AsciiLetter => self.ascii_letter,
-            CharacterClass::Digit => self.digit,
-            CharacterClass::AsciiPunctuation => self.ascii_punct,
-            CharacterClass::Space => self.space,
-            CharacterClass::Newline => self.newline,
-            CharacterClass::Tab => self.tab,
-            CharacterClass::Cyrillic => self.cyrillic,
-            CharacterClass::Cjk => self.cjk,
-            CharacterClass::AccentedLetter => self.accented,
-            CharacterClass::Other => self.other,
+/// The token meter for one endpoint: which character weights to price with,
+/// plus the correction that endpoint has taught us about its own tokenizer.
+///
+/// `Copy` and two integers wide, so it threads through the counting helpers
+/// instead of reaching for shared state.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenMeter {
+    profile: TokenProfile,
+    calibration: TokenCalibration,
+}
+
+impl TokenMeter {
+    /// A meter for `profile` with nothing learned yet.
+    pub fn new(profile: TokenProfile) -> Self {
+        Self {
+            profile,
+            calibration: TokenCalibration::default(),
         }
     }
+
+    /// Estimated tokens of an assembled OpenAI-style message list, corrected by
+    /// whatever the server has reported. Falls back to the plain heuristic while
+    /// no calibration is active, so a server that never reports usage behaves
+    /// exactly as it did before.
+    pub fn messages(&self, messages: &[Value]) -> usize {
+        self.calibration
+            .apply(count_tokens_with(self.profile, messages))
+    }
+
+    /// Fold one (estimate, server-reported) pair into the calibration.
+    pub fn observe(&mut self, estimated: usize, reported: usize) {
+        self.calibration.observe(estimated, reported);
+    }
 }
 
-/// The token-costing class of one character.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CharacterClass {
-    AsciiLetter,
-    Digit,
-    AsciiPunctuation,
-    Space,
-    Newline,
-    Tab,
-    Cyrillic,
-    Cjk,
-    AccentedLetter,
-    Other,
-}
-
-/// Classify one character for token costing.
-///
-/// The CJK ranges cover the blocks that actually appear in sessions (kana,
-/// CJK ideographs, hangul, CJK punctuation); everything else non-ASCII is one
-/// coarse class, because a tokenizer's behaviour there is unpredictable enough
-/// that a flat charge is the honest answer.
-fn classify(character: char) -> CharacterClass {
-    let code = character as u32;
-    if code == b'\n' as u32 {
-        return CharacterClass::Newline;
-    }
-    if code == b'\t' as u32 {
-        return CharacterClass::Tab;
-    }
-    if character.is_whitespace() {
-        return CharacterClass::Space;
-    }
-    if code < 0x80 {
-        return if character.is_ascii_alphabetic() {
-            CharacterClass::AsciiLetter
-        } else if character.is_ascii_digit() {
-            CharacterClass::Digit
-        } else {
-            CharacterClass::AsciiPunctuation
-        };
-    }
-    if is_cjk(code) {
-        return CharacterClass::Cjk;
-    }
-    if (0x0400..=0x06FF).contains(&code) {
-        return CharacterClass::Cyrillic;
-    }
-    if is_accented_latin(code) {
-        return CharacterClass::AccentedLetter;
-    }
-    CharacterClass::Other
-}
-
-/// CJK ideographs plus the kana, hangul and CJK-punctuation blocks.
-fn is_cjk(code: u32) -> bool {
-    (0x3000..=0x303F).contains(&code) // CJK symbols and punctuation
-        || (0x3040..=0x30FF).contains(&code) // hiragana + katakana
-        || (0x3400..=0x4DBF).contains(&code) // ext A
-        || (0x4E00..=0x9FFF).contains(&code) // unified ideographs
-        || (0xAC00..=0xD7AF).contains(&code) // hangul syllables
-        || (0xF900..=0xFAFF).contains(&code) // compatibility ideographs
-}
-
-/// True for accented Latin letters (ä ö ü ß é ñ …) and Greek.
-///
-/// A range table rather than a Unicode crate: the estimate only has to tell
-/// "letter that tokenizers split" apart from "symbol or emoji", and these are
-/// the blocks that appear in real sessions. Anything outside falls to `Other`.
-fn is_accented_latin(code: u32) -> bool {
-    (0x00C0..=0x024F).contains(&code) // Latin Extended-A/B
-        || (0x1E00..=0x1EFF).contains(&code) // Latin Extended Additional
-        || (0x0370..=0x03FF).contains(&code) // Greek and Coptic
-}
-
-/// Estimated tokens of a message content value: text estimate plus a fixed
-/// charge per image attachment (Review 3.1).
+/// Estimated tokens of a message content value with the default profile: text
+/// estimate plus a fixed charge per image attachment (Review 3.1).
+#[cfg(test)]
 fn message_content_tokens(content: Option<&Value>) -> usize {
+    message_content_tokens_with(TokenProfile::default(), content)
+}
+
+/// As [`message_content_tokens`], pricing the text parts with an explicit
+/// profile. Image charges are pixel-derived and stay profile-independent: they
+/// describe what the vision encoder sees, not how text tokenizes.
+fn message_content_tokens_with(profile: TokenProfile, content: Option<&Value>) -> usize {
     let Some(content) = content else {
         return 0;
     };
+    let price = |text: &str| tokens::estimate_with(profile.weights(), text);
     if let Some(text) = content.as_str() {
-        return estimate_tokens(text);
+        return price(text);
     }
     let Some(parts) = content.as_array() else {
-        return estimate_tokens(&content.to_string());
+        return price(&content.to_string());
     };
     let mut text_tokens = 0;
     let mut image_tokens = 0;
@@ -269,7 +179,7 @@ fn message_content_tokens(content: Option<&Value>) -> usize {
         match part.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    text_tokens += estimate_tokens(text);
+                    text_tokens += price(text);
                 }
             }
             Some("image_url") => {
@@ -285,7 +195,7 @@ fn message_content_tokens(content: Option<&Value>) -> usize {
                     url.starts_with("data:") && url.chars().count() <= IMAGE_BASE64_TEXT_CHARS
                 });
                 if tiny_inline {
-                    text_tokens += estimate_tokens("[image]");
+                    text_tokens += price("[image]");
                 } else {
                     image_tokens += image_tokens_from_url(tmp.unwrap_or_default());
                 }
@@ -414,15 +324,34 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Estimate tokens of an assembled OpenAI-style message list: content
-/// tokens plus a small per-message overhead.
+/// Estimate tokens of an assembled OpenAI-style message list with the default
+/// profile's weights: content tokens plus a small per-message overhead.
+///
+/// The pipeline internals (tombstone floor, tail budget) count with this, not
+/// with a configured profile: both are *relative* comparisons — a mask against
+/// the text it replaces, a message against a budget — so a 25% weight change
+/// cannot flip a decision. Only the context-window trigger needs the endpoint's
+/// own weights, and it goes through [`count_tokens_with`].
 pub fn count_tokens(messages: &[Value]) -> usize {
-    messages.iter().map(message_tokens).sum()
+    count_tokens_with(TokenProfile::default(), messages)
+}
+
+/// As [`count_tokens`], priced with an explicit profile's weights.
+pub fn count_tokens_with(profile: TokenProfile, messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .map(|message| message_tokens_with(profile, message))
+        .sum()
 }
 
 /// Tokens of a single message: content estimate + fixed overhead.
 fn message_tokens(message: &Value) -> usize {
-    message_content_tokens(message.get("content")) + MESSAGE_OVERHEAD_TOKENS
+    message_tokens_with(TokenProfile::default(), message)
+}
+
+/// Tokens of a single message under an explicit profile.
+fn message_tokens_with(profile: TokenProfile, message: &Value) -> usize {
+    message_content_tokens_with(profile, message.get("content")) + MESSAGE_OVERHEAD_TOKENS
 }
 
 /// Derived compaction budgets for one context window (doc §5.4, §5.8).
@@ -1286,6 +1215,54 @@ mod tests {
         assert_eq!(estimate_tokens("\n"), 2);
         assert_eq!(estimate_tokens(&" ".repeat(100)), 12);
         assert!(estimate_tokens(&"\n".repeat(100)) > estimate_tokens(&" ".repeat(100)));
+    }
+
+    /// M11: the endpoint's profile must actually change the price, otherwise
+    /// the configured knob is decoration.
+    #[test]
+    fn token_meter_prices_with_its_configured_profile() {
+        let messages = vec![json!({"role": "user", "content": "x".repeat(1_000)})];
+        let generic = TokenMeter::new(TokenProfile::Generic).messages(&messages);
+        let conservative = TokenMeter::new(TokenProfile::Conservative).messages(&messages);
+        assert!(
+            conservative > generic,
+            "the conservative profile must price higher: {generic} vs {conservative}"
+        );
+    }
+
+    /// M11: an uncalibrated meter is the plain heuristic, so a server that
+    /// never reports usage behaves exactly as before this change.
+    #[test]
+    fn token_meter_without_calibration_matches_the_plain_count() {
+        let messages = vec![
+            json!({"role": "system", "content": "you are pixy"}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let meter = TokenMeter::new(TokenProfile::Generic);
+        assert_eq!(meter.messages(&messages), count_tokens(&messages));
+    }
+
+    /// M11: once the server reports its own count twice, the meter trusts it.
+    /// This is the whole point — the trigger must fire on the number the server
+    /// means, not on the harness's guess.
+    #[test]
+    fn token_meter_follows_the_servers_reported_count() {
+        let messages = vec![json!({"role": "user", "content": "x".repeat(1_000)})];
+        let mut meter = TokenMeter::new(TokenProfile::Generic);
+        let estimated = meter.messages(&messages);
+        // The server counts 2x what we guessed; one sample is not enough to move
+        // the average, two are.
+        meter.observe(estimated, estimated * 2);
+        assert_eq!(
+            meter.messages(&messages),
+            estimated,
+            "a single report must not move the count"
+        );
+        meter.observe(estimated, estimated * 2);
+        assert!(
+            meter.messages(&messages) > estimated,
+            "a server reporting more tokens must raise the estimate"
+        );
     }
 
     /// Review 3.1: a real attachment is charged the vision constant, not the

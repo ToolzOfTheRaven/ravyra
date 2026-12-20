@@ -1,0 +1,211 @@
+//! Shared HTTP policy for the two transports the harness speaks.
+//!
+//! M12: pixy keeps two HTTP stacks on purpose. `reqwest` serves the
+//! OpenAI-compatible model endpoint (`/models`, `/chat/completions`), while the
+//! `internet` tool hand-rolls HTTP/1.1 over Arti `DataStream`s — an Arti stream
+//! is not a reqwest transport, so the two cannot be merged into one client.
+//! What *can* be shared is the policy, and that is what this module is for:
+//! redirect budget, status verdicts, timeouts and body caps live here, so a
+//! change to one stack cannot silently leave the other behind.
+//!
+//! The TLS trust decisions deliberately stay separate: the model endpoint is
+//! usually plain HTTP to a local server, while `internet` verifies against the
+//! Mozilla root set through Tor. That difference is the *reason* for two
+//! stacks, not an accident to paper over.
+
+use std::time::Duration;
+
+/// Hard cap on redirects followed before a request fails loudly.
+///
+/// One number for both stacks. reqwest's own default is 10, which is a
+/// different budget from the Tor stack's — the same URL used to be followed
+/// further on one transport than the other, so a looping redirect looked like
+/// "works" or "gives up" depending on which stack happened to ask.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// Bound on the TCP/TLS connect phase to the model server.
+///
+/// An unreachable server must fail fast instead of hanging the turn; the
+/// header wait and inter-chunk silence get their own bounds below.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on waiting for response headers after the request is sent.
+///
+/// Covers "server accepted the connection but never answered". Body streaming
+/// is governed by [`STREAM_IDLE_TIMEOUT`] instead.
+pub const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum silence tolerated between SSE chunks.
+///
+/// A live server always makes progress eventually; minutes of total silence
+/// mean the socket is dead (half-open TCP, wedged server). Esc cancels long
+/// before this fires — this is the no-one-pressed-anything backstop.
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Budget for the best-effort `/models` metadata probes (context window,
+/// vision capability, model list).
+///
+/// These are advisory: a slow or absent server must not stall startup, so they
+/// get one short shared budget instead of a private constant per probe.
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cap on an error body read from the model server.
+///
+/// Some servers answer a 4xx/5xx with a multi-megabyte HTML page or a stack
+/// trace. The message is for a human, so anything past this is truncated
+/// rather than pulled into the transcript.
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// A response head larger than this is hostile or broken — refuse to parse it.
+pub const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// Gzip of HTML rarely beats ~16:1, so bound a compressed read by this much of
+/// the decoded cap; a zip bomb cannot run away.
+pub const GZIP_RAW_MULTIPLIER: usize = 16;
+
+/// Raw-byte ceiling for one compressed body, given the decoded cap.
+///
+/// The single place the zip-bomb rule is expressed, so the `internet` stack
+/// cannot invent a second, looser version of it.
+pub fn compressed_body_limit(max_bytes: usize, gzip: bool) -> usize {
+    if gzip {
+        max_bytes.saturating_mul(GZIP_RAW_MULTIPLIER)
+    } else {
+        max_bytes
+    }
+}
+
+/// True for the status codes that carry a `Location` to follow.
+pub fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// True for the statuses that blame the *endpoint* rather than the request:
+/// a broken server, or one rate-limiting the whole address range. Both are
+/// worth retrying somewhere else; a 4xx verdict about our request is not.
+pub fn is_endpoint_failure(status: u16) -> bool {
+    status >= 500 || status == 429
+}
+
+/// What a status code says about *whose* fault a failure is.
+///
+/// One vocabulary for both stacks. The Tor retry layer needs it to decide
+/// whether a different circuit could help; the model client needs it to tell
+/// the user "your server is broken" apart from "this request was refused".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusVerdict {
+    /// Below 400: the request worked.
+    Success,
+    /// 5xx or 429: the endpoint is broken or busy — retrying may help.
+    Endpoint,
+    /// Other 4xx: the target refused *this* request; a retry changes nothing.
+    Refused,
+}
+
+/// Classify one status code into the shared verdict.
+pub fn classify_status(status: u16) -> StatusVerdict {
+    if status < 400 {
+        StatusVerdict::Success
+    } else if is_endpoint_failure(status) {
+        StatusVerdict::Endpoint
+    } else {
+        StatusVerdict::Refused
+    }
+}
+
+impl StatusVerdict {
+    /// Whether another attempt could plausibly produce a different answer.
+    ///
+    /// Test-only today: the Tor retry layer decides on `FailureKind` instead,
+    /// and the model client surfaces the verdict as a message rather than
+    /// retrying. Kept because it is the shared vocabulary's natural question.
+    #[cfg(test)]
+    fn is_retryable(self) -> bool {
+        matches!(self, StatusVerdict::Endpoint)
+    }
+
+    /// Short phrase for a user-facing error message.
+    pub fn phrase(self) -> &'static str {
+        match self {
+            StatusVerdict::Success => "the request succeeded",
+            StatusVerdict::Endpoint => "the endpoint answered badly",
+            StatusVerdict::Refused => "the endpoint refused this request",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_broken_or_rate_limiting_status_codes_blame_the_endpoint() {
+        for status in [500, 502, 503, 429] {
+            assert!(
+                is_endpoint_failure(status),
+                "{status} must blame the endpoint"
+            );
+        }
+        for status in [400, 401, 403, 404, 422, 200, 301] {
+            assert!(!is_endpoint_failure(status), "{status} must not");
+        }
+    }
+
+    #[test]
+    fn the_status_verdicts_split_below_400_from_endpoint_from_refused() {
+        assert_eq!(classify_status(200), StatusVerdict::Success);
+        assert_eq!(classify_status(304), StatusVerdict::Success);
+        assert_eq!(classify_status(500), StatusVerdict::Endpoint);
+        assert_eq!(classify_status(429), StatusVerdict::Endpoint);
+        assert_eq!(classify_status(404), StatusVerdict::Refused);
+        assert_eq!(classify_status(413), StatusVerdict::Refused);
+    }
+
+    #[test]
+    fn only_an_endpoint_failure_is_worth_retrying() {
+        assert!(StatusVerdict::Endpoint.is_retryable());
+        assert!(!StatusVerdict::Refused.is_retryable());
+        assert!(!StatusVerdict::Success.is_retryable());
+    }
+
+    /// The redirect set and the endpoint-failure set must not overlap: a 3xx is
+    /// never a failure to retry, and 301 is not a server error.
+    #[test]
+    fn redirects_and_endpoint_failures_are_disjoint() {
+        for status in [301, 302, 303, 307, 308] {
+            assert!(is_redirect(status));
+            assert!(
+                !is_endpoint_failure(status),
+                "{status} is a redirect, not a failure"
+            );
+        }
+    }
+
+    #[test]
+    fn the_compressed_body_cap_is_the_decoded_cap_times_the_multiplier() {
+        assert_eq!(compressed_body_limit(1_000, true), 16_000);
+        assert_eq!(compressed_body_limit(1_000, false), 1_000);
+        // Saturating, never overflowing: a huge cap stays huge.
+        assert_eq!(
+            compressed_body_limit(usize::MAX, true),
+            usize::MAX.saturating_mul(GZIP_RAW_MULTIPLIER)
+        );
+    }
+
+    /// The two stacks must agree on the redirect budget — that agreement is the
+    /// whole point of centralizing it, so pin the value both read.
+    #[test]
+    fn the_shared_redirect_budget_is_one_number() {
+        assert_eq!(MAX_REDIRECTS, 5);
+    }
+
+    /// Timeouts must stay ordered: connect < headers < stream silence, or the
+    /// outer bound fires before the inner one and the message misattributes the
+    /// stall.
+    #[test]
+    fn the_timeouts_are_ordered_from_connect_to_stream_silence() {
+        assert!(CONNECT_TIMEOUT < RESPONSE_HEADER_TIMEOUT);
+        assert!(RESPONSE_HEADER_TIMEOUT < STREAM_IDLE_TIMEOUT);
+        assert!(METADATA_TIMEOUT < RESPONSE_HEADER_TIMEOUT);
+    }
+}
