@@ -266,6 +266,16 @@ verified instead of trusted. No audio crate: the WAV encoder/decoder is ~200 lin
 deterministic. Presets carry their own envelope and curve, because a bell that does not
 decay is a drone rather than a bell — an explicit `envelope`/`curve` still overrides.
 
+`sound`'s `mix` action is the same idea one level up: a track is a sum of *files* rather
+than a sum of sines. Each layer names a WAV plus its own `gain`, `offset` (silence before
+it starts) and optional `pulse` — a slow tremolo in Hz, which sits between 0 and 1 so it
+opens and closes like a fader instead of inverting the audio. Master `fade_in`/`fade_out`
+wrap the result, and the mix is peak-normalized like a render. Layers are summed, not
+ducked or side-chained: it is a fader, not a DAW, so if two layers fight the fix is their
+gains. All layers must share one sample rate — resampling silently would detune the mix,
+so a mismatch is refused by index instead. A mix that comes out silent is an error rather
+than a file, because silence means the layers were wrong and a silent WAV would hide that.
+
 `view_image` is the one conditionally advertised tool: `tool_schemas(config)` only
 appends its schema when `config.model_supports_images` is set, so a text-only model
 never sees a tool whose payload would be dropped before reaching the model. The
