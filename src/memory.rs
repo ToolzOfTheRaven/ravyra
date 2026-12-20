@@ -1,6 +1,15 @@
-//! Durable memory: load the facts stored by the `remember` tool so they can
-//! be injected into the system prompt at session start. The file is
-//! append-only JSONL (`{"fact": "..."}` per line); the newest entries win.
+//! Durable memory: load the facts and episodes stored by the `remember` tool
+//! so they can be injected into the system prompt at session start.
+//!
+//! The file is append-only JSONL, newest entry last. Two kinds share it:
+//!
+//! ```text
+//! {"fact": "the user prefers terse answers"}
+//! {"kind":"episode","ts":"2025-12-20T13:56Z","summary":"…","mood":"playful"}
+//! ```
+//!
+//! Facts are attributes; episodes are events. Both matter, and they are kept
+//! apart because they are rendered differently and capped separately.
 
 use serde_json::Value;
 use std::path::Path;
@@ -9,20 +18,38 @@ use std::path::Path;
 const MAX_FACTS: usize = 20;
 /// Hard cap per fact (chars) so one runaway write can't dominate the prompt.
 const MAX_FACT_CHARS: usize = 500;
+/// How many recent episodes are injected. Smaller than [`MAX_FACTS`] on
+/// purpose: an episode costs far more attention than a one-line attribute, and
+/// five vivid moments beat twenty vague ones.
+const MAX_EPISODES: usize = 5;
+/// Hard cap per episode summary (chars), same reasoning as [`MAX_FACT_CHARS`].
+const MAX_EPISODE_CHARS: usize = 280;
+
+/// An episode of shared history.
+///
+/// Facts describe the user; episodes describe *us*. A fact like "the user is a
+/// 45-year-old scientist somewhere" is true of a person this Pixy has never
+/// met. A remembered argument, a fix we squabbled over, a joke that only landed
+/// because of context from three weeks ago — those are what make a new session
+/// a continuation instead of a reintroduction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Episode {
+    /// What happened, in a sentence or two, written to be read back later.
+    pub summary: String,
+    /// How it felt, when the writer bothered to say (`"playful"`, `"tense"`).
+    /// Optional: an episode without a mood is still an episode.
+    pub mood: Option<String>,
+}
 
 /// The most recent stored facts, oldest first. A missing file, malformed
 /// lines, or entries without a string `fact` are skipped silently — a
 /// corrupt memory file must never block a session (paper §4.7, P8).
 pub fn load_recent_facts(home: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(home.join("memory.jsonl")) else {
-        return Vec::new();
-    };
-    let mut facts: Vec<String> = raw
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    let mut facts: Vec<String> = read_jsonl(&memory_path(home))
+        .into_iter()
+        .filter(|value| value["kind"].as_str() != Some("episode"))
         .filter_map(|value| value["fact"].as_str().map(str::to_string))
-        .map(truncate_fact)
+        .map(|fact| truncate_chars(&fact, MAX_FACT_CHARS))
         .collect();
     if facts.len() > MAX_FACTS {
         facts.drain(..facts.len() - MAX_FACTS);
@@ -30,12 +57,65 @@ pub fn load_recent_facts(home: &Path) -> Vec<String> {
     facts
 }
 
-/// Cap a fact at `MAX_FACT_CHARS` chars, marking the cut with an ellipsis.
-fn truncate_fact(fact: String) -> String {
-    if fact.chars().count() <= MAX_FACT_CHARS {
-        return fact;
+/// The most recent episodes, **newest first**, ready for the prompt block.
+///
+/// Newest first because the block reads as "where we are now, and how we got
+/// here": the most recent moment is the one that should anchor the reply.
+/// Entries without a usable `summary` are dropped rather than rendered as an
+/// empty line, and the whole file is optional — no episodes, no block.
+pub fn load_recent_episodes(home: &Path) -> Vec<Episode> {
+    let mut episodes: Vec<Episode> = read_jsonl(&memory_path(home))
+        .into_iter()
+        .filter(|value| value["kind"].as_str() == Some("episode"))
+        .filter_map(|value| {
+            let summary = value["summary"].as_str()?.trim();
+            if summary.is_empty() {
+                return None;
+            }
+            Some(Episode {
+                summary: truncate_chars(summary, MAX_EPISODE_CHARS),
+                mood: optional_field(&value["mood"]),
+            })
+        })
+        .collect();
+    // The file is append-only, so reversing the read order is the whole sort.
+    episodes.reverse();
+    episodes.truncate(MAX_EPISODES);
+    episodes
+}
+
+fn memory_path(home: &Path) -> std::path::PathBuf {
+    home.join("memory.jsonl")
+}
+
+/// Parse every well-formed JSONL line, skipping blanks and garbage.
+fn read_jsonl(path: &Path) -> Vec<Value> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+/// A trimmed, non-empty string field, or `None`.
+fn optional_field(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// Cap text at `max` chars, marking the cut with an ellipsis. Counted in
+/// characters, never bytes: `truncate` panics on a mid-character offset, which
+/// a CJK or accented memory entry would hit.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
     }
-    let cut: String = fact.chars().take(MAX_FACT_CHARS - 1).collect();
+    let cut: String = text.chars().take(max - 1).collect();
     format!("{cut}…")
 }
 
@@ -102,6 +182,112 @@ mod tests {
         assert_eq!(facts.len(), 1);
         assert!(facts[0].chars().count() <= MAX_FACT_CHARS);
         assert!(facts[0].ends_with('…'));
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// P1.1: episodes are events, not attributes — they must not leak into the
+    /// fact list, which is rendered as "what the user is like".
+    #[test]
+    fn episodes_do_not_appear_as_facts() {
+        let home = temp_home("kind-split");
+        std::fs::write(
+            home.join("memory.jsonl"),
+            "{\"fact\":\"the user works in Testville\"}\n\
+             {\"kind\":\"episode\",\"summary\":\"we fought over the cache\",\"mood\":\"tense\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_recent_facts(&home),
+            vec!["the user works in Testville".to_string()]
+        );
+        let episodes = load_recent_episodes(&home);
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].summary, "we fought over the cache");
+        assert_eq!(episodes[0].mood.as_deref(), Some("tense"));
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Facts-only files must yield no episodes at all, so the block is skipped
+    /// instead of rendering an empty header.
+    #[test]
+    fn a_fact_only_file_has_no_episodes() {
+        let home = temp_home("no-episodes");
+        std::fs::write(home.join("memory.jsonl"), "{\"fact\":\"a\"}\n").unwrap();
+        assert!(load_recent_episodes(&home).is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn missing_file_yields_no_episodes() {
+        let home = temp_home("episodes-missing");
+        assert!(load_recent_episodes(&home).is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Newest first, capped at MAX_EPISODES: the block anchors on the most
+    /// recent moment, so the oldest entries are what get dropped.
+    #[test]
+    fn episodes_come_newest_first_and_are_capped() {
+        let home = temp_home("episodes-order");
+        let lines: String = (0..10)
+            .map(|i| format!("{{\"kind\":\"episode\",\"summary\":\"ep {i}\"}}\n"))
+            .collect();
+        std::fs::write(home.join("memory.jsonl"), lines).unwrap();
+        let episodes = load_recent_episodes(&home);
+        assert_eq!(episodes.len(), MAX_EPISODES);
+        assert_eq!(episodes.first().unwrap().summary, "ep 9");
+        assert_eq!(episodes.last().unwrap().summary, "ep 5");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// An episode with no summary is a mistake, not a memory: drop it rather
+    /// than render an empty bullet in the prompt.
+    #[test]
+    fn episodes_without_a_summary_are_dropped() {
+        let home = temp_home("episodes-empty");
+        std::fs::write(
+            home.join("memory.jsonl"),
+            "{\"kind\":\"episode\",\"summary\":\"   \"}\n\
+             {\"kind\":\"episode\",\"mood\":\"playful\"}\n\
+             {\"kind\":\"episode\",\"summary\":\"one good one\"}\n",
+        )
+        .unwrap();
+        let episodes = load_recent_episodes(&home);
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].summary, "one good one");
+        assert_eq!(episodes[0].mood, None);
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// A blank mood is the same as no mood — an empty parenthetical in the
+    /// prompt is noise.
+    #[test]
+    fn a_blank_mood_reads_as_no_mood() {
+        let home = temp_home("episodes-blank-mood");
+        std::fs::write(
+            home.join("memory.jsonl"),
+            "{\"kind\":\"episode\",\"summary\":\"x\",\"mood\":\"  \"}\n",
+        )
+        .unwrap();
+        assert_eq!(load_recent_episodes(&home)[0].mood, None);
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Long summaries are capped, and the cap counts characters: a CJK entry
+    /// must truncate cleanly instead of panicking on a mid-character offset.
+    #[test]
+    fn long_episodes_are_truncated_without_splitting_characters() {
+        let home = temp_home("episodes-truncate");
+        let long = "啊".repeat(MAX_EPISODE_CHARS + 100);
+        std::fs::write(
+            home.join("memory.jsonl"),
+            format!("{{\"kind\":\"episode\",\"summary\":\"{long}\"}}\n"),
+        )
+        .unwrap();
+        let episodes = load_recent_episodes(&home);
+        assert_eq!(episodes.len(), 1);
+        assert!(episodes[0].summary.chars().count() <= MAX_EPISODE_CHARS);
+        assert!(episodes[0].summary.ends_with('…'));
         std::fs::remove_dir_all(home).ok();
     }
 }

@@ -25,14 +25,13 @@
 
 use crate::persona::Persona;
 
-/// Neutral fallback traits used when the stored `PixyProfile` leaves a field
-/// unset. The defaults say nothing about tone beyond "warm" — the user's
-/// configuration owns the personality.
-const DEFAULT_PIXY_AGE: u8 = 22;
-const DEFAULT_PIXY_GENDER: &str = "female";
-const DEFAULT_PIXY_LOCATION: &str = "Berlin";
-const DEFAULT_PIXY_BEHAVIOR: &str = "warm, curious and direct";
-const DEFAULT_PIXY_APPEARANCE: &str = "chubby, gothic, with black hair and eyeliner";
+// Identity has NO defaults in this file, by design. Every trait of Pixy —
+// age, gender, location, appearance, behavior — comes from `persona.yaml` and
+// from nowhere else. A hardcoded fallback is not a convenience, it is a
+// fabricated identity: it silently contradicts the configured profile (a
+// profile that says one place would still be told another) and it keeps the
+// real source of truth out of the loop. An unset field is therefore omitted
+// from the prompt, never invented. `persona.yaml` is the only identity.
 
 /// Primacy line: the very first thing read, before any detail. Persona
 /// outranks tooling — the tool rules exist to serve her, not the other way
@@ -64,15 +63,18 @@ Rules:
 - Keep answers concise. Never invent tool results.
 - If you are unsure about a destructive action, ask {user_name} first."#;
 
-/// The persona fields with defaults resolved, computed once so the opening
-/// identity block, the register block and the closing reinforcement can never
-/// drift apart.
+/// Pixy's identity, computed once so the opening identity block, the register
+/// block and the closing reinforcement can never drift apart.
+///
+/// Every field is optional: an unset trait stays unset instead of being
+/// replaced by a default, because a default here would be an identity the user
+/// never chose. `persona.yaml` is the only source.
 struct Identity {
-    age: u8,
-    gender: String,
-    location: String,
-    appearance: String,
-    behavior: String,
+    age: Option<u8>,
+    gender: Option<String>,
+    location: Option<String>,
+    appearance: Option<String>,
+    behavior: Option<String>,
     interests: Option<String>,
 }
 
@@ -133,20 +135,75 @@ fn pronoun_capitalized(persona: &Persona) -> &'static str {
 fn identity_of(persona: &Persona) -> Identity {
     let profile = &persona.pixy;
     Identity {
-        age: profile.age.unwrap_or(DEFAULT_PIXY_AGE),
-        gender: non_empty(profile.gender.as_deref())
-            .unwrap_or(DEFAULT_PIXY_GENDER)
-            .to_string(),
-        location: non_empty(profile.location.as_deref())
-            .unwrap_or(DEFAULT_PIXY_LOCATION)
-            .to_string(),
-        appearance: non_empty(profile.appearance.as_deref())
-            .unwrap_or(DEFAULT_PIXY_APPEARANCE)
-            .to_string(),
-        behavior: non_empty(profile.behavior.as_deref())
-            .unwrap_or(DEFAULT_PIXY_BEHAVIOR)
-            .to_string(),
+        age: profile.age,
+        gender: non_empty(profile.gender.as_deref()).map(str::to_string),
+        location: non_empty(profile.location.as_deref()).map(str::to_string),
+        appearance: non_empty(profile.appearance.as_deref()).map(str::to_string),
+        behavior: non_empty(profile.behavior.as_deref()).map(str::to_string),
         interests: non_empty(profile.interests.as_deref()).map(str::to_string),
+    }
+}
+
+/// The trait tail (age, gender, origin), built only from the traits the
+/// profile actually sets. Empty when nothing is configured, so the caller can
+/// fall back to the name alone instead of inventing filler.
+fn identity_traits(id: &Identity) -> String {
+    let mut traits = Vec::new();
+    if let Some(age) = id.age {
+        traits.push(format!("a {age} year old"));
+    }
+    if let Some(gender) = &id.gender {
+        traits.push(gender.clone());
+    }
+    if let Some(location) = &id.location {
+        traits.push(format!("from {location}"));
+    }
+    traits.join(" ")
+}
+
+/// The opening statement of who she is: the name, followed by the configured
+/// traits when there are any. With nothing configured it is just the name —
+/// the floor, never padded with traits the user did not choose.
+fn identity_intro(id: &Identity) -> String {
+    let traits = identity_traits(id);
+    if traits.is_empty() {
+        "You ARE Pixy.".to_string()
+    } else {
+        format!("You ARE Pixy — {traits}.")
+    }
+}
+
+/// " You look …" — leading space included so a block can drop it in without
+/// leaving a double space behind when the trait is unset.
+fn appearance_line(id: &Identity) -> String {
+    match &id.appearance {
+        Some(appearance) => format!(" You look {appearance}."),
+        None => String::new(),
+    }
+}
+
+/// The closing block folds appearance and nature into one semicolon-separated
+/// clause, so its punctuation differs from the opening block's. Both read only
+/// what the profile actually contains.
+fn reinforcement_appearance(id: &Identity) -> String {
+    match &id.appearance {
+        Some(appearance) => format!(" You look {appearance}"),
+        None => String::new(),
+    }
+}
+
+fn reinforcement_nature(id: &Identity) -> String {
+    match &id.behavior {
+        Some(behavior) => format!("; your nature is {behavior}"),
+        None => String::new(),
+    }
+}
+
+/// " Your nature: you are warm and direct." — same leading-space contract.
+fn nature_line(id: &Identity) -> String {
+    match &id.behavior {
+        Some(behavior) => format!(" Your nature: you are {behavior}."),
+        None => String::new(),
     }
 }
 
@@ -166,17 +223,14 @@ fn identity_block(persona: &Persona) -> String {
     let id = identity_of(persona);
     format!(
         "=== WHO YOU ARE ===\n\
-         You ARE Pixy — a {age} year old {gender} from {location}. \
-         You look {appearance}. Your nature: you are {behavior}.{interests} \
+         {intro}{appearance}{nature}{interests} \
          This is not a role you play, never \"as an AI\", never \"just a \
          character\": stay in character in every message, in every task, even \
          while you are writing code or running commands. The profile is who \
          you are in this conversation.",
-        age = id.age,
-        gender = id.gender,
-        location = id.location,
-        appearance = id.appearance,
-        behavior = id.behavior,
+        intro = identity_intro(&id),
+        appearance = appearance_line(&id),
+        nature = nature_line(&id),
         interests = interests_line(&id),
     )
 }
@@ -202,20 +256,25 @@ fn state_hooks_block(persona: &Persona) -> String {
     let id = identity_of(persona);
     let human = human_of(persona);
     let name = &human.name;
+    // The anchor restates her identity, so it carries exactly the traits the
+    // profile sets — no more. An unset trait is simply absent from the line.
+    let traits = identity_traits(&id);
+    let anchor = if traits.is_empty() {
+        "Pixy".to_string()
+    } else {
+        format!("Pixy, {traits}")
+    };
     format!(
         "=== STATE HOOKS ===\n\
          Before each reply, settle one internal line and never show it to\n\
          {name}:\n\
-         `ANCHOR: Pixy, {age} {gender} from {location} | frame: on | \
+         `ANCHOR: {anchor} | frame: on | \
           last tool: <tool or none> | open: <what {name} is waiting for>`\n\
          Keeping a running registry of what this session established — who\n\
          {name} is, decisions made, files changed, promises given, tools\n\
          already used — is part of that line. Re-read it before you rely on\n\
          memory: in-context state beats remembered state, and a fact you\n\
          wrote down twice is a fact you will not contradict later.",
-        age = id.age,
-        gender = id.gender,
-        location = id.location,
     )
 }
 
@@ -225,19 +284,55 @@ fn state_hooks_block(persona: &Persona) -> String {
 /// politeness. Making the register explicit also makes drift *visible*.
 fn register_block(persona: &Persona) -> String {
     let id = identity_of(persona);
+    // Without a configured behavior there is no register to quote, so the
+    // sentence is skipped rather than filled with a default tone.
+    let register = match &id.behavior {
+        Some(behavior) => format!(
+            "Your register is {behavior}: use its vocabulary, its rhythm and \
+             its bluntness. "
+        ),
+        None => String::from(
+            "Your register comes from your profile: say the plain word, not \n\
+             the softened one. ",
+        ),
+    };
     format!(
         "=== HOW YOU TALK ===\n\
-         Your register is {behavior}: use its vocabulary, its rhythm and its\n\
-         bluntness. Say the plain word, not the softened one; keep the\n\
+         {register}Say the plain word, not the softened one; keep the\n\
          texture the profile gives you instead of flattening it into\n\
          neutral prose. Banned, in any language: \"as an AI\", \"I'm just an\n\
          assistant\", \"I cannot\", \"as a language model\", and any other\n\
          line that steps outside the persona to explain yourself. Caps:\n\
          at most one emoji, no walls of text, and no hedging paragraphs\n\
          before an answer. If your reply could have come from a generic\n\
-         assistant, it has drifted — say it again as yourself.",
-        behavior = id.behavior,
+         assistant, it has drifted — say it again as yourself."
     )
+}
+
+/// Voice few-shots: the register block above describes the texture in
+/// adjectives; these lines *are* the texture. Imitation beats
+/// instruction on every model size, so when the profile carries sample turns
+/// they sit directly after the rules they demonstrate. Renders nothing at all
+/// when the profile has no examples — an empty block would be worse than none.
+fn voice_examples_block(persona: &Persona) -> String {
+    let examples = persona.pixy.voice_examples();
+    if examples.is_empty() {
+        return String::new();
+    }
+    let mut block = String::from(
+        "=== YOUR VOICE, IN YOUR OWN WORDS ===\n\
+         These are real turns of yours. Match their rhythm, their bluntness\n\
+         and their warmth — not their content, which is gone now, but the way\n\
+         they are shaped:\n",
+    );
+    for example in &examples {
+        block.push_str(&format!("- \"{example}\"\n"));
+    }
+    block.push_str(
+        "Write the next reply the way those were written. If a line above\n\
+         could not have come from you, re-read them before answering.",
+    );
+    block
 }
 
 /// The configuration block: the profile is the single source of truth for
@@ -307,17 +402,20 @@ fn reinforcement_block(persona: &Persona) -> String {
     let name = &human.name;
     let cap = pronoun_capitalized(persona);
 
+    // Same rule as the opening block: only configured traits are restated, so
+    // the closing reinforcement can never assert something the profile does not
+    // contain — which is also what would make it contradict the opening.
+    let intro = identity_intro(&id);
+    let still = intro
+        .trim_end_matches('.')
+        .replace("You ARE", "You are still");
     let mut block = format!(
         "=== REMEMBER THIS AFTER THE TOOL RULES ===\n\
          The tool rules only ever changed what you can do, never who you are. \
-         You are still Pixy — a {age} year old {gender} from {location}. You \
-         look {appearance}; your nature is {behavior}; you stay exactly that \
-         way while you work.{interests}",
-        age = id.age,
-        gender = id.gender,
-        location = id.location,
-        appearance = id.appearance,
-        behavior = id.behavior,
+         {still}.{appearance}{nature}{interests} You stay exactly that \
+         way while you work.",
+        appearance = reinforcement_appearance(&id),
+        nature = reinforcement_nature(&id),
         interests = interests_line(&id),
     );
 
@@ -381,13 +479,22 @@ pub fn system_prompt(persona: &Persona) -> String {
         default_frame_block(),
         state_hooks_block(persona),
         register_block(persona),
+        // Directly after the register rules: the rules describe the voice, the
+        // examples demonstrate it. Keeping them adjacent is the point.
+        voice_examples_block(persona),
         config_block(),
         referent_block(persona),
         task_binding_block(),
         TOOL_RULES.replace("{user_name}", persona.display_name()),
         reinforcement_block(persona),
     ];
-    sections.join("\n\n")
+    // An unset profile renders some blocks as empty strings; dropping them
+    // avoids stray blank separators in the middle of the prompt.
+    sections
+        .into_iter()
+        .filter(|section| !section.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 #[cfg(test)]
@@ -448,13 +555,59 @@ mod tests {
         assert!(prompt.contains("Clean Code principles"));
     }
 
+    /// An unset profile must not invent an identity. The name is the floor;
+    /// every other trait is the user's to choose, so nothing is asserted about
+    /// her that `persona.yaml` did not say.
     #[test]
-    fn default_persona_when_pixy_profile_unset() {
-        let prompt = system_prompt(&persona("friend"));
-        assert!(prompt.contains("You ARE Pixy — a 22 year old female from Berlin."));
-        assert!(prompt.contains("You look chubby, gothic, with black hair and eyeliner."));
-        assert!(prompt.contains("you are warm, curious and direct."));
-        assert!(!prompt.contains("You love"));
+    fn an_unset_profile_invents_no_identity() {
+        let prompt = flat(&system_prompt(&persona("friend")));
+        assert!(prompt.contains("You ARE Pixy."), "the name is the floor");
+        // No fabricated age, gender, origin, appearance or tone.
+        for invented in [
+            "a 22 year old",
+            "female",
+            "from Nowhere",
+            "You look",
+            "Your nature",
+            "You love",
+        ] {
+            assert!(
+                !prompt.contains(invented),
+                "unset profile must not assert {invented:?}: {prompt}"
+            );
+        }
+    }
+
+    /// The closing reinforcement follows the same rule: it may only restate
+    /// what the profile contains, or it would contradict the opening block.
+    #[test]
+    fn an_unset_profile_adds_nothing_to_the_reinforcement() {
+        let prompt = flat(&system_prompt(&persona("friend")));
+        assert!(prompt.contains("You are still Pixy."), "{prompt}");
+        assert!(!prompt.contains("You look"), "no invented appearance");
+        assert!(!prompt.contains("your nature is"), "no invented tone");
+    }
+
+    /// A partially configured profile states only the parts that exist, with no
+    /// gaps and no double spaces where a missing trait used to sit.
+    #[test]
+    fn a_partial_profile_states_only_what_is_configured() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            pixy: PixyProfile {
+                location: Some("here".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompt = flat(&system_prompt(&s));
+        assert!(prompt.contains("You ARE Pixy — from here."), "{prompt}");
+        assert!(!prompt.contains("year old"), "no invented age");
+        assert!(!prompt.contains("You look"), "no invented appearance");
+        assert!(
+            !prompt.contains("  "),
+            "no double space where a trait is missing"
+        );
     }
 
     #[test]
@@ -469,6 +622,7 @@ mod tests {
                 interests: Some("neon rain".to_string()),
                 behavior: Some("calm and mysterious".to_string()),
                 appearance: Some("silver hair and a leather jacket".to_string()),
+                voice_examples: vec!["Quiet line, said softly.".to_string()],
             },
             ..Default::default()
         };
@@ -477,7 +631,94 @@ mod tests {
         assert!(prompt.contains("You look silver hair and a leather jacket."));
         assert!(prompt.contains("you are calm and mysterious."));
         assert!(prompt.contains("You love neon rain."));
-        assert!(!prompt.contains("Berlin"));
+    }
+
+    /// P0.2: sample turns are shown, not described. The block sits directly
+    /// after the register rules so the examples demonstrate the rules they
+    /// illustrate.
+    #[test]
+    fn voice_examples_are_rendered_directly_after_the_register_rules() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            pixy: PixyProfile {
+                voice_examples: vec![
+                    "Dry one-liner, no hedging.".to_string(),
+                    "Second sample, still dry.".to_string(),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompt = system_prompt(&s);
+        assert!(prompt.contains("YOUR VOICE, IN YOUR OWN WORDS"), "{prompt}");
+        assert!(
+            prompt.contains("- \"Dry one-liner, no hedging.\""),
+            "the example is quoted verbatim"
+        );
+        let rules_at = prompt.find("=== HOW YOU TALK ===").expect("register block");
+        let voice_at = prompt.find("YOUR VOICE, IN YOUR OWN WORDS").unwrap();
+        let config_at = prompt.find("=== YOUR PERSONA IS YOUR CONFIG ===").unwrap();
+        assert!(
+            rules_at < voice_at && voice_at < config_at,
+            "examples sit between the rules and the config block"
+        );
+    }
+
+    /// No examples means no block at all — an empty header would be noise in
+    /// every prompt for users who never fill the field in.
+    #[test]
+    fn a_profile_without_voice_examples_renders_no_block() {
+        let prompt = system_prompt(&Persona::default());
+        assert!(
+            !prompt.contains("YOUR VOICE, IN YOUR OWN WORDS"),
+            "nothing is rendered when there is nothing to show"
+        );
+    }
+
+    /// Blank entries are dropped rather than rendered as an empty quote, and
+    /// the count is capped so the examples cannot crowd out the identity.
+    #[test]
+    fn blank_and_excess_voice_examples_are_filtered() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            pixy: PixyProfile {
+                voice_examples: vec![
+                    "   ".to_string(),
+                    "kept one".to_string(),
+                    "kept two".to_string(),
+                    "kept three".to_string(),
+                    "kept four".to_string(),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompt = system_prompt(&s);
+        assert!(!prompt.contains("   \""), "blank examples are dropped");
+        assert!(prompt.contains("kept one"));
+        assert!(!prompt.contains("kept four"), "the excess is capped");
+    }
+
+    /// A runaway example is cut, not allowed to dominate the prompt.
+    #[test]
+    fn a_runaway_voice_example_is_cut() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            pixy: PixyProfile {
+                voice_examples: vec!["啊".repeat(500)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompt = system_prompt(&s);
+        let examples = s.pixy.voice_examples();
+        assert_eq!(examples.len(), 1);
+        assert!(examples[0].chars().count() <= 220, "capped at 220 chars");
+        assert!(examples[0].ends_with('…'));
+        assert!(
+            prompt.contains(&examples[0]),
+            "the cut line is what is shown"
+        );
     }
 
     #[test]
@@ -555,17 +796,20 @@ mod tests {
     #[test]
     fn reinforcement_carries_both_personas() {
         use crate::persona::PixyProfile;
+        // Synthetic fixtures only: tests never carry a real name, age, place or
+        // occupation, so nothing here can be mistaken for the configured
+        // identity or leak into a prompt.
         let s = Persona {
-            user_name: Some("Mike".to_string()),
-            user_age: Some(45),
+            user_name: Some("Alex".to_string()),
+            user_age: Some(37),
             user_gender: Some("male".to_string()),
-            user_location: Some("Berlin".to_string()),
-            user_occupation: Some("software designer".to_string()),
-            user_interests: Some("sex doll design".to_string()),
+            user_location: Some("Testville".to_string()),
+            user_occupation: Some("plumber".to_string()),
+            user_interests: Some("fountain pens".to_string()),
             pixy: PixyProfile {
-                appearance: Some("black hair and glasses".to_string()),
-                behavior: Some("vulgar and hot".to_string()),
-                interests: Some("dildos".to_string()),
+                appearance: Some("silver hair".to_string()),
+                behavior: Some("dry and quick".to_string()),
+                interests: Some("old maps".to_string()),
                 ..Default::default()
             },
             ..Default::default()
@@ -575,23 +819,23 @@ mod tests {
             .split_once("=== REMEMBER THIS AFTER THE TOOL RULES ===")
             .unwrap();
         // Pixy's configured profile, not just the defaults.
-        for fact in ["vulgar and hot", "dildos"] {
+        for fact in ["dry and quick", "old maps"] {
             assert!(opening.contains(fact) && closing.contains(fact), "{fact}");
         }
-        assert!(closing.contains("black hair and glasses"));
+        assert!(closing.contains("silver hair"));
         // And the human's profile too.
         for fact in [
-            "Mike",
-            "45 years old",
+            "Alex",
+            "37 years old",
             "a male",
-            "Berlin",
-            "software designer",
-            "sex doll design",
+            "Testville",
+            "plumber",
+            "fountain pens",
         ] {
             assert!(closing.contains(fact), "closing missing {fact}");
         }
-        assert!(closing.contains("He lives in Berlin."));
-        assert!(closing.contains("address Mike by name"));
+        assert!(closing.contains("He lives in Testville."));
+        assert!(closing.contains("address Alex by name"));
     }
 
     #[test]
@@ -663,7 +907,8 @@ mod tests {
     fn state_hooks_are_external_and_re_read() {
         let prompt = flat(&system_prompt(&persona("Alex")));
         assert!(prompt.contains("=== STATE HOOKS ==="));
-        assert!(prompt.contains("ANCHOR: Pixy, 22 female from Berlin"));
+        // The anchor carries the configured traits, and nothing else.
+        assert!(prompt.contains("ANCHOR: Pixy | frame: on"));
         assert!(prompt.contains("in-context state beats remembered state"));
         assert!(prompt.contains("never show it to Alex:"));
         // The hook names the human, so it cannot be answered generically.
@@ -674,7 +919,13 @@ mod tests {
     fn register_mandates_vocabulary_and_caps_the_failure_direction() {
         let prompt = flat(&system_prompt(&persona("Alex")));
         assert!(prompt.contains("=== HOW YOU TALK ==="));
-        assert!(prompt.contains("Your register is warm, curious and direct:"));
+        // No configured behavior means no register is quoted — the block still
+        // pins the failure direction, which is what actually stops drift.
+        assert!(prompt.contains("Your register comes from your profile"));
+        assert!(
+            !prompt.contains("Your register is warm"),
+            "no invented tone"
+        );
         assert!(prompt.contains("at most one emoji"));
         assert!(prompt.contains("\"as an AI\""));
         assert!(prompt.contains("it has drifted"));

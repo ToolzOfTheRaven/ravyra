@@ -70,6 +70,49 @@ pub struct PixyProfile {
     /// How Pixy looks (free-form appearance description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<String>,
+    /// Verbatim sample turns in Pixy's own voice.
+    ///
+    /// A description of a texture is not the texture: `behavior` tells the model
+    /// *how* to sound with adjectives, while these lines show it. Imitation is a
+    /// far stronger signal than instruction, which is why this field earns its
+    /// place in the prompt despite costing tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voice_examples: Vec<String>,
+}
+
+/// Most voice examples kept in the prompt. Three is the sweet spot: enough to
+/// establish rhythm and register, cheap enough that it cannot crowd out the
+/// identity blocks it is meant to reinforce.
+pub const MAX_VOICE_EXAMPLES: usize = 3;
+
+/// Hard per-example cap (chars) so one runaway line cannot dominate the prompt.
+const MAX_VOICE_EXAMPLE_CHARS: usize = 220;
+
+/// Cut a voice example at a character count, never a byte offset: `truncate`
+/// panics when the offset lands mid-character, which a CJK or accented example
+/// would do.
+fn truncate_voice_example(example: &str) -> String {
+    if example.chars().count() <= MAX_VOICE_EXAMPLE_CHARS {
+        return example.to_string();
+    }
+    let cut: String = example.chars().take(MAX_VOICE_EXAMPLE_CHARS - 1).collect();
+    format!("{cut}…")
+}
+
+impl PixyProfile {
+    /// Voice examples ready for the prompt: trimmed, blank entries dropped,
+    /// over-long lines cut with an ellipsis, capped at [`MAX_VOICE_EXAMPLES`].
+    /// Returns empty when the profile has none, so the caller can skip the block
+    /// entirely instead of rendering an empty one.
+    pub fn voice_examples(&self) -> Vec<String> {
+        self.voice_examples
+            .iter()
+            .map(|example| example.trim())
+            .filter(|example| !example.is_empty())
+            .map(truncate_voice_example)
+            .take(MAX_VOICE_EXAMPLES)
+            .collect()
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -167,7 +210,7 @@ mod tests {
             user_name: Some("Alex".to_string()),
             user_age: Some(30),
             user_gender: Some("male".to_string()),
-            user_location: Some("Berlin".to_string()),
+            user_location: Some("Testville".to_string()),
             user_occupation: Some("game dev".to_string()),
             user_interests: Some("retro hardware, synthwave".to_string()),
             ..Default::default()
@@ -176,7 +219,7 @@ mod tests {
         let loaded = Persona::load(&dir).unwrap();
         assert_eq!(loaded.user_age, Some(30));
         assert_eq!(loaded.user_gender.as_deref(), Some("male"));
-        assert_eq!(loaded.user_location.as_deref(), Some("Berlin"));
+        assert_eq!(loaded.user_location.as_deref(), Some("Testville"));
         assert_eq!(loaded.user_occupation.as_deref(), Some("game dev"));
         assert_eq!(
             loaded.user_interests.as_deref(),
@@ -193,10 +236,14 @@ mod tests {
             pixy: PixyProfile {
                 age: Some(22),
                 gender: Some("female".to_string()),
-                location: Some("Berlin".to_string()),
+                location: Some("Testville".to_string()),
                 interests: Some("retro hardware".to_string()),
                 behavior: Some("calm and dry".to_string()),
                 appearance: Some("chubby gothic girl, black hair, eyeliner".to_string()),
+                voice_examples: vec![
+                    "Dry one-liner, no hedging.".to_string(),
+                    "Second sample, still dry.".to_string(),
+                ],
             },
             setup_done: true,
             ..Default::default()

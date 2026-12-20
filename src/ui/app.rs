@@ -3366,7 +3366,7 @@ mod tests {
         app.transcript
             .push(TranscriptItem::User("hey pixy".to_string()));
         app.transcript.push(TranscriptItem::Assistant {
-            content: "hey mike, what's up?".to_string(),
+            content: "hey there, what's up?".to_string(),
             cancelled: false,
         });
         app.transcript.push(TranscriptItem::Tool(ToolCard {
@@ -3645,7 +3645,7 @@ mod tests {
 
     /// Thinking paragraphs keep their gutter on every wrapped row: wrapped
     /// continuation lines align under the block text (hanging indent) instead
-    /// of drifting to column 0 — the ragged look from Mike's screenshot.
+    /// of drifting to column 0 — the ragged look from the reported screenshot.
     #[test]
     fn thinking_paragraphs_keep_the_gutter_on_wrapped_rows() {
         let mut app = seeded_app();
@@ -3833,10 +3833,10 @@ mod tests {
             PathBuf::from("/tmp/.pixy"),
             None,
         );
-        app.apply_event(UiEvent::Delta("hey mike".to_string()));
+        app.apply_event(UiEvent::Delta("hey there".to_string()));
         app.apply_event(UiEvent::Delta(", what's up?".to_string()));
         app.apply_event(UiEvent::Message {
-            content: "hey mike, what's up?".to_string(),
+            content: "hey there, what's up?".to_string(),
         });
         app.apply_event(UiEvent::TurnDone);
 
@@ -5023,7 +5023,7 @@ mod tests {
 
     /// The context meter must track the worker's measurement, not the stream.
     ///
-    /// Regression guard for the overflow Mike hit: tool results, the system
+    /// Regression guard for the overflow reported in the field: tool results, the system
     /// prompt and the tool schemas never arrive as deltas, so accumulating
     /// streamed text left the meter reading a small fraction of the real
     /// prompt. The header said ~14k while the server saw 142k.

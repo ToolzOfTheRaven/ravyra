@@ -1,6 +1,7 @@
 mod agent;
 mod compaction;
 mod config;
+mod journal;
 mod llm;
 mod memory;
 mod models;
