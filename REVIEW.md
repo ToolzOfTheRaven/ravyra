@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M7 and M9 are fixed too; M8, M10–M12 and m1–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M10 are fixed too; M11, M12 and m1–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -376,7 +376,9 @@ Compaction rewrites only the in-memory `Vec<Value>`. The session file keeps the 
 
 This is intentional for crash-safety and audit, but it turns every restore of a long session into a paid summarization round and makes the visible transcript disagree with the actual request payload.
 
-**Fix:** persist a compaction checkpoint (summary + tail boundary + archive pointer) and replay it on restore, while retaining the append-only raw log for audit. Alternatively, append the compacted working context as a derived record and have restore prefer the latest checkpoint.
+**Fix:** persist a compaction checkpoint (summary + tail boundary + archive pointer) and replay it on restore, while retaining the append-only raw log for audit. Alternatively, append the compacted working context as a derived record and have restore prefer the latest checkpoint. — *done*
+
+**Status: FIXED.** Compaction now appends a `compaction_checkpoint` record to the session transcript carrying the compacted working context (`session::append_checkpoint`, called from `compact_session`). `Session::load` replays from the latest checkpoint: everything before it is superseded, messages after it stay live. The append-only raw log is untouched, so the pre-compaction history is still on disk for audit; the checkpoint is excluded from the picker's message count and preview. Covered by `compaction_checkpoints_the_compacted_context_into_the_transcript`, `load_replays_the_latest_checkpoint_instead_of_the_superseded_history` and `checkpoint_records_do_not_inflate_the_picker_count`.
 
 ---
 
@@ -409,7 +411,9 @@ Because `AGENTS.md` is the contract future agents read, drift here can cause inc
 
 For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`, nested `reasoning.effort`, and `chat_template_kwargs.enable_thinking` simultaneously. The comment says this avoids breaking servers that reject unknown parameters, but sending three vendor-specific shapes does the opposite for strict OpenAI-compatible servers.
 
-**Fix:** make the request shape configurable per backend profile (OpenAI-style, llama.cpp-style, vLLM-style), or send one field at a time with a retry/fallback. Add a test with a strict server stub that rejects unknown keys.
+**Fix:** make the request shape configurable per backend profile (OpenAI-style, llama.cpp-style, vLLM-style), or send one field at a time with a retry/fallback. Add a test with a strict server stub that rejects unknown keys. — *done*
+
+**Status: FIXED.** `models::ThinkingStyle` (`none` | `openai` | `nested` | `chat_template`) selects exactly one request shape, persisted as `thinking_style` in `models.yaml` and set from the `/model` dialog's `thinking style` field or `/model style …`. `apply_thinking_mode()` now matches on the style and sends a single field; the default `none` sends no reasoning parameter at all, which is the only shape every OpenAI-compatible server accepts. Covered by `thinking_mode_sends_exactly_one_backend_shape`, `the_default_thinking_style_sends_no_reasoning_field` and `each_style_carries_the_selected_effort`.
 
 ---
 
@@ -490,8 +494,8 @@ For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`
 
 ### P2 — Architecture hardening
 
-1. **M8:** checkpoint compaction and replay summaries on restore.
-2. **M10/M11:** backend-aware thinking fields and portable token accounting.
+1. **M8:** checkpoint compaction and replay summaries on restore. — *done*
+2. **M10/M11:** backend-aware thinking fields and portable token accounting. — *M10 done; M11 open*
 3. **M12:** consolidate HTTP/TLS policy across the reqwest and Tor paths.
 4. Fix the minor cluster m1–m16 in batches, with focused tests for each contract.
 
@@ -521,9 +525,10 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 - `fresh_full_output_file_survives_pruning` ✅
 - `symlinked_parent_with_missing_leaf_is_rejected` ✅
 - `jobs_poll_uses_bounded_output` ✅
-- `restore_uses_compaction_checkpoint_without_re-summarizing`
+- `compaction_checkpoints_the_compacted_context_into_the_transcript` ✅
+- `load_replays_the_latest_checkpoint_instead_of_the_superseded_history` ✅
+- `thinking_mode_sends_exactly_one_backend_shape` ✅
 - `explicit_default_cli_value_overrides_models_yaml`
-- `strict_llm_server_rejects_unknown_thinking_fields`
 - `sse_accepts_data_without_space`
 
 ---
@@ -532,7 +537,7 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 
 - **`bash` is intentionally unsandboxed.** The single-user local threat model is documented. No approval prompts should be added without an explicit user request.
 - **“Internet only via `internet`” is policy, not a sandbox.** `bash` can still make network calls; `git push` is an explicit standing exception. This should be stated clearly in user docs, but it is not a bug.
-- **Append-only session history.** Keeping the full transcript is a deliberate crash-safety/audit choice. The consequence is M8, not a reason to abandon the append-only log.
+- **Append-only session history.** Keeping the full transcript is a deliberate crash-safety/audit choice. M8 was the consequence, and it is now handled by appending a derived checkpoint record rather than rewriting the log — audit history and durable restore are no longer in tension.
 - **No artificial tool-round cap.** `LoopGuard` is targeted no-progress protection, not a round limit. The docs should say both halves.
 
 ---
@@ -541,4 +546,4 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 
 The harness has a solid skeleton and unusually thoughtful tool contracts for a project of this size. The three blockers were concentrated in narrow integration seams — attachment parsing, Esc cancellation wiring, and Tor startup policy — and were fixed without redesigning the worker model, which is the strongest signal that the architecture underneath is sound.
 
-P0 is complete, and P1 is now complete too: state teardown and the path/output boundaries are hardened (M1, M5, M6, M7) and the documentation matches the code (M9). The highest-value remaining work is making compaction durable (M8) and portable across backends (M10, M11), with the HTTP/TLS consolidation (M12) and the minor cluster behind them. Once those are done, the remaining roadmap items can be added without compromising the core loop.
+P0 is complete, and P1 is now complete too: state teardown and the path/output boundaries are hardened (M1, M5, M6, M7) and the documentation matches the code (M9). P2 is now partly done as well — compaction is durable (M8) and the reasoning request shape is backend-aware (M10). The highest-value remaining work is portable token accounting (M11), the HTTP/TLS consolidation (M12) and the minor cluster behind them. Once those are done, the remaining roadmap items can be added without compromising the core loop.
