@@ -76,8 +76,17 @@ async fn main() -> Result<()> {
     let cli = Cli::from_arg_matches(&matches)?;
     let config = config::Config::from_cli(cli, config::ArgSources::from_matches(&matches))?;
     ui::theme::configure();
+    // m7: an unknown name used to be dropped with `let _ =`, so a typo in
+    // `settings.yaml` silently left the default palette in place and the user
+    // had no way to tell their setting was ignored. The fallback still happens
+    // (a wrong theme name must not stop the program), but it is reported.
     if let Some(theme) = config.settings.theme.as_deref() {
-        let _ = ui::theme::set_theme_name(theme);
+        if ui::theme::set_theme_name(theme).is_none() {
+            notify::note(format!(
+                "Ignoring theme '{theme}' from settings.yaml — unknown name. Valid themes: {}.",
+                ui::theme::all_names()
+            ));
+        }
     }
     ui::glyphs::configure();
     agent::run(config).await
