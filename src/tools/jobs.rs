@@ -7,7 +7,9 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-use super::{kill_process_group, truncate_output, ToolContext};
+use super::{
+    kill_process_group, read_bounded_output, truncate_output, ToolContext, MAX_RAW_OUTPUT_BYTES,
+};
 
 /// Lines of job output shown per poll/list entry.
 const OUTPUT_TAIL_LINES: usize = 100;
@@ -37,7 +39,9 @@ fn list_jobs(ctx: &mut ToolContext) -> Result<Value> {
             "command": job.command,
             "running": running,
             "exit_code": exit_code,
-            "output": output,
+            "output": output.text,
+            "output_capped": output.capped,
+            "output_total_bytes": output.total_bytes,
         }));
     }
     Ok(json!({"ok": true, "jobs": entries}))
@@ -48,12 +52,15 @@ fn poll_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let id = require_job_id(ctx, call)?;
     let job = get_job_mut(ctx, &id)?;
     let (running, exit_code) = job_status(job);
+    let output = tail_output(&job.out_path);
     Ok(json!({
         "ok": true,
         "job_id": id,
         "running": running,
         "exit_code": exit_code,
-        "output": tail_output(&job.out_path),
+        "output": output.text,
+        "output_capped": output.capped,
+        "output_total_bytes": output.total_bytes,
     }))
 }
 
@@ -103,16 +110,50 @@ fn job_status(job: &mut super::JobRecord) -> (bool, Option<i32>) {
     }
 }
 
-/// Last N lines of a job's output file, bounded like bash output.
-fn tail_output(path: &std::path::Path) -> String {
-    let content = std::fs::read_to_string(path).unwrap_or_default();
+/// A job's output observation: the visible tail plus how much of the file it
+/// represents.
+struct JobOutput {
+    text: String,
+    /// True when the byte ceiling cut the file, so the tail is not the whole
+    /// story and the model should know how much it is missing.
+    capped: bool,
+    /// Total size of the output file on disk.
+    total_bytes: u64,
+}
+
+/// Last N lines of a job's output file, bounded twice over (M7).
+///
+/// The line window protects the model's context; `read_bounded_output` protects
+/// the harness's RAM. A background `yes` or `find /` writes gigabytes to the
+/// temp file, and reading it whole before windowing would materialize all of it
+/// as a `String` first — one poll could OOM the process. Invalid UTF-8 is
+/// replaced by that reader rather than failing the call.
+fn tail_output(path: &std::path::Path) -> JobOutput {
+    let (content, capped, total_bytes) = read_bounded_output(path);
     let lines: Vec<&str> = content.lines().collect();
-    if lines.len() <= OUTPUT_TAIL_LINES {
-        return truncate_output(&content);
+    let mut text = if lines.len() <= OUTPUT_TAIL_LINES {
+        truncate_output(&content)
+    } else {
+        let tail = lines[lines.len() - OUTPUT_TAIL_LINES..].join("\n");
+        let hidden = lines.len() - OUTPUT_TAIL_LINES;
+        format!("[... {hidden} earlier lines omitted ...]\n{tail}")
+    };
+    // The cap marker is prepended rather than left where the byte reader put it:
+    // a huge output usually still has more than `OUTPUT_TAIL_LINES` lines, so a
+    // mid-file marker would be windowed away and the observation would look
+    // complete while silently missing gigabytes.
+    if capped {
+        text = format!(
+            "[... output capped at {} MiB of {} bytes total, middle skipped ...]\n{text}",
+            MAX_RAW_OUTPUT_BYTES / (1024 * 1024),
+            total_bytes
+        );
     }
-    let tail = lines[lines.len() - OUTPUT_TAIL_LINES..].join("\n");
-    let hidden = lines.len() - OUTPUT_TAIL_LINES;
-    format!("[... {hidden} earlier lines omitted ...]\n{tail}")
+    JobOutput {
+        text,
+        capped,
+        total_bytes,
+    }
 }
 
 /// Require a `job_id`, with the live job ids as the remedy (P3: the model
@@ -154,7 +195,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(&path, &content).unwrap();
-        let out = tail_output(&path);
+        let out = tail_output(&path).text;
         std::fs::remove_file(&path).unwrap();
         assert!(out.starts_with("[... 50 earlier lines omitted ...]\n"));
         assert!(out.ends_with("line 150"));
@@ -167,8 +208,46 @@ mod tests {
     fn tail_output_passes_short_content_through() {
         let path = std::env::temp_dir().join("pixy-jobs-test-short.txt");
         std::fs::write(&path, "a\nb").unwrap();
-        assert_eq!(tail_output(&path), "a\nb");
+        let out = tail_output(&path);
         std::fs::remove_file(&path).unwrap();
+        assert_eq!(out.text, "a\nb");
+        assert!(!out.capped);
+        assert_eq!(out.total_bytes, 3);
+    }
+
+    /// M7: a job output file larger than the byte ceiling must still produce a
+    /// bounded observation, and the observation has to admit it was cut.
+    #[test]
+    fn jobs_poll_uses_bounded_output() {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("pixy-jobs-bounded-{}.out", std::process::id()));
+        // 12 MiB of single-line output: over the 8 MiB ceiling, and the line
+        // window cannot save it because it is one enormous line.
+        let line = "x".repeat(1024);
+        let mut file = std::fs::File::create(&path).unwrap();
+        for _ in 0..(12 * 1024 * 1024 / 1024) {
+            writeln!(file, "{line}").unwrap();
+        }
+        drop(file);
+
+        let out = tail_output(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(out.capped, "a 12 MiB file must report itself capped");
+        assert_eq!(out.total_bytes, 12 * 1024 * 1024 + 12 * 1024);
+        // The observation is capped at the ceiling, not at the file size: it
+        // must stay near 8 MiB no matter how much the job wrote.
+        assert!(
+            out.text.len() < 9 * 1024 * 1024,
+            "observation must stay near the ceiling: {} bytes",
+            out.text.len()
+        );
+        assert!(
+            out.text.contains("output capped at 8 MiB"),
+            "the marker must name the ceiling: {}",
+            &out.text[..out.text.len().min(200)]
+        );
     }
 
     #[test]

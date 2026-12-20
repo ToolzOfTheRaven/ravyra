@@ -28,15 +28,22 @@ cargo build            # debug build (must stay warning-free-ish; see Convention
 cargo build --release  # release binary at target/release/pixy
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal is restored)
-cargo test             # 342 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, plan.rs, compaction.rs, tools/, ui/)
+cargo test             # 492 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, compaction.rs, tools/, ui/)
 cargo fmt              # rustfmt is available
 cargo clippy           # clippy is available
 ```
 
 There is no CI and no lint config file. Tests live inline in the modules they
-cover (`mod tests`); `#[tokio::test]` for async code. One test
-(`live_server_reports_context_window`) is `#[ignore]`d because it needs a
-running local inference server.
+cover (`mod tests`); `#[tokio::test]` for async code. Four tests are
+`#[ignore]`d because they need a running local inference server
+(`live_server_reports_context_window` and friends).
+
+Counts in this file drift, so recount instead of trusting them:
+
+```sh
+find src -name '*.rs' | xargs wc -l | tail -1     # lines of Rust
+cargo test 2>&1 | grep '^test result'             # tests passed / ignored
+```
 
 ## Configuration
 
@@ -149,8 +156,8 @@ src/
                 no artificial tool-round cap
   session.rs    Session: append-only JSONL in ~/.pixy/sessions/ with a
                 metadata header recording working_dir; load/list scoped to it
-  compaction.rs layered context compaction: chars/4 token estimate,
-                hysteresis policy from the context window, L1 TOOL_RESULT
+  compaction.rs layered context compaction: calibrated per-character-class
+                token estimate, hysteresis policy from the context window, L1 TOOL_RESULT
                 tombstones, 8-section anchored summary with sticky
                 carry-forward, archive-first + journal, graceful fallback
   tui.rs        terminal lifecycle (panic hook!), event loop, worker channels,
@@ -172,8 +179,9 @@ src/
     widgets.rs  header/chat-viewport/input/status-bar helpers
 ```
 
-~7200 lines of Rust total; `ui/app.rs` is the bulk (~1770), `compaction.rs`
-is ~1050, the tool layer is ~780 across `src/tools/`.
+~34,500 lines of Rust total (including inline tests); `src/tools/` is the
+bulk (~14,400), `ui/app.rs` is ~5,000, `agent.rs` ~2,700 and `compaction.rs`
+~2,200. Run the recount command above before quoting a number.
 
 ### Data flow
 
@@ -549,17 +557,22 @@ aspirational.
 - **Tests**: keep unit tests inline in the module they cover; pure functions
   (tool-call extraction, context parsing, cell-width wrapping) are the easy
   wins — test them when you touch them.
-- Keep functions small and single-purpose. The harness is ~7200 lines; resist
+- Keep functions small and single-purpose. The harness is ~34,500 lines; resist
   further bloat — new capabilities should fit the existing module boundaries
   or create a new one.
 
 ## Gotchas
 
-- SSE parsing in `llm.rs` is minimal: it only handles `data: ` lines and
-  `choices[0].delta.content`. It assumes a plain OpenAI-compatible server; no
-  reasoning-token or native-tool-delta handling exists yet.
-- Compaction token counts are chars/4 estimates, not real tokenizer counts;
-  the policy margin (1.2× worst-case turn growth) absorbs the error. Before
+- SSE parsing in `llm.rs` handles `data: ` lines, `choices[0].delta.content`,
+  and the streaming reasoning fields, which are parsed and synthesized into
+  `<thinking>` blocks. It assumes a plain OpenAI-compatible server; there is no
+  native function-calling path — tool calls are text blocks (see the tool
+  protocol), by design.
+- Compaction token counts are a calibrated heuristic (`ClassWeights` in
+  `compaction.rs`), not real tokenizer counts. The weights were fitted against
+  the live server's own `usage.prompt_tokens` with a ~10% margin, so a server
+  with a very different tokenizer can under-count or over-count; the policy
+  margin (1.2× worst-case turn growth) absorbs some of that error. Before
   any mutation the pre-compaction state is archived to
   `~/.pixy/compaction-<ts>.jsonl`, and every compaction is journaled to
   `~/.pixy/compactions.jsonl` — both next to the session transcript.
@@ -575,7 +588,10 @@ aspirational.
   internet reachability (short parallel TCP connects to public resolvers); if
   offline, Tor is skipped, the side panel shows **Offline Mode**, and `internet`
   calls fail with a reconnect/restart remedy. If online, an Arti Tor client is
-  bootstrapped once in both modes (bootstrap failure aborts startup); the one
+  bootstrapped once in both modes (a bootstrap failure degrades to Offline Mode
+  carrying the real cause instead of aborting startup — `classify_internet_start`
+  folds the probe and the bootstrap result into one pure decision, and
+  `--no-internet` / `PIXY_OFFLINE=true` skips the probe entirely); the one
   client is owned by `ToolContext`, reused by every `internet` call, and dropped
   at agent shutdown via `ToolContext::shutdown` (state/cache under
   `~/.pixy/tor-*`). It exposes `search`/`fetch`/`download` actions over
@@ -626,7 +642,7 @@ cell-accurate `visual_rows()`, the slash-command palette + Tab completion for
 ergonomics contracts (gutters, read-before-mutation guards, fail-closed edits,
 bounded bash, `jobs` tool — see Tool Ergonomics), mouse-drag transcript
 selection with highlight + clipboard copy, workdir-scoped session storage +
-the `/sessions` resume picker, the inline test suite (98 tests), and the
+the `/sessions` resume picker, the inline test suite (492 tests), and the
 layered context-compaction pipeline (hysteresis trigger, tombstone
 pruning, anchored 8-section summary with sticky carry-forward, archive +
 journal).
