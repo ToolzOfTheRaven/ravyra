@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M7 are fixed too; M8–M12 and m1–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M7 and M9 are fixed too; M8, M10–M12 and m1–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -26,7 +26,7 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 
 | Check | Result after remediation |
 |---|---|
-| `cargo test --bin pixy` | `491 passed; 0 failed; 4 ignored` (495 tests total) |
+| `cargo test --bin pixy` | `492 passed; 0 failed; 4 ignored` (496 tests total) |
 | `cargo clippy --bin pixy --all-targets` | clean |
 | `cargo fmt --check` | clean |
 
@@ -44,6 +44,8 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 | M4 — vision probe borrows capability from an unrelated model | **Fixed** | 2 added |
 | M5 — full-output pruning deletes fresh truncation-recovery files | **Fixed** | 1 added |
 | M6 — workdir confinement bypassed via an existing symlinked parent | **Fixed** | 1 added |
+| M7 — background-job output read into memory without a cap | **Fixed** | 1 added |
+| M9 — source-of-truth documentation has drifted materially | **Fixed** | n/a |
 
 Verified end to end on the built binary: `pixy --no-internet "hi"` starts in Offline Mode with no probe and no Tor bootstrap, and still answers. `--no-internet=true` and `PIXY_OFFLINE=true` behave identically.
 
@@ -350,11 +352,19 @@ The file tools are documented as confined to the workdir; `bash` is the sanction
 
 ### M7 — Background-job output is read into memory without a cap
 
+**Status: FIXED.** `tail_output()` now goes through `read_bounded_output()` — the same 8 MiB ceiling the foreground bash path uses — instead of `read_to_string()`. It returns a `JobOutput { text, capped, total_bytes }`, and both `list` and `poll` report `output_capped` and `output_total_bytes` so a cut observation is visible rather than looking complete. The cap marker is *prepended* to the windowed text: a huge output usually still has more than `OUTPUT_TAIL_LINES` lines, so the byte reader's mid-file marker would be windowed away and the tail would silently stand in for gigabytes. Invalid UTF-8 is replaced by that reader instead of collapsing to an empty string via `unwrap_or_default()`.
+
+**Test:** `jobs_poll_uses_bounded_output` — a 12 MiB single-line file yields a bounded observation that reports itself capped and names the ceiling.
+
+**Evidence:** `src/tools/jobs.rs:107-155`, `src/tools/mod.rs:400-439`.
+
+**Original finding:**
+
 **Evidence:** `src/tools/jobs.rs:30-116`, `src/tools/mod.rs:314-369`.
 
 Foreground bash output uses `read_bounded_output()` with an 8 MiB ceiling. `jobs list/poll` instead calls `read_to_string()` on the whole output file. A background `yes`, log generator, or recursive `find` can produce gigabytes; one poll can OOM the harness. Non-UTF-8 output also becomes an empty string via `unwrap_or_default()`.
 
-**Fix:** reuse the bounded reader (or add a tail-aware bounded reader) with lossy UTF-8 decode and an explicit “capped / total bytes” marker.
+**Fix:** reuse the bounded reader (or add a tail-aware bounded reader) with lossy UTF-8 decode and an explicit “capped / total bytes” marker. — *done*
 
 ---
 
@@ -372,6 +382,8 @@ This is intentional for crash-safety and audit, but it turns every restore of a 
 
 ### M9 — Source-of-truth documentation has drifted materially
 
+**Status: FIXED.** Every stale claim listed below is corrected: the test and line counts now match the code (492 tests, ~34,500 lines), `chars/4` is replaced by the calibrated `ClassWeights` heuristic with its calibration target stated, the SSE/reasoning gotcha describes what `llm.rs` actually does, the tool-round claim states both halves (no round cap, `LoopGuard` stops no-progress cycles), and the README tool list plus security note now cover `internet`, `draw_picture`, `view_image`, the `git push` exception and the real Esc semantics. `AGENTS.md` also gained a recount snippet, because a number in prose is a number that rots.
+
 **Evidence:** `AGENTS.md:31`, `AGENTS.md:149`, `AGENTS.md:152`, `AGENTS.md:175`, `AGENTS.md:192`, `AGENTS.md:560-561`, `AGENTS.md:629`; `README.md:27-29`, `README.md:66`.
 
 Stale or contradictory claims include:
@@ -385,7 +397,9 @@ Stale or contradictory claims include:
 
 Because `AGENTS.md` is the contract future agents read, drift here can cause incorrect changes.
 
-**Fix:** generate counts from CI or a small script, and treat documentation sync as part of each capability change. Update the README tool list, security model, and cancellation semantics.
+**Fix:** generate counts from CI or a small script, and treat documentation sync as part of each capability change. Update the README tool list, security model, and cancellation semantics. — *done; the recount snippet is the interim version of the CI check*
+
+**Original finding:**
 
 ---
 
@@ -470,9 +484,9 @@ For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`
 3. ~~**M4:** stop borrowing vision capability from unrelated models.~~ — done, 2 tests.
 4. ~~**M5:** invert the temp-file age check correctly.~~ — done, 1 test.
 5. ~~**M6:** canonicalize the longest existing ancestor before accepting non-existent targets.~~ — done, 1 test.
-6. **M7:** bound background-job output reads.
+6. ~~**M7:** bound background-job output reads.~~ — done, 1 test.
 7. ~~**M1:** explicit teardown on session restore.~~ — done, 1 test.
-8. **M9:** sync `AGENTS.md` and `README.md` with current behavior.
+8. ~~**M9:** sync `AGENTS.md` and `README.md` with current behavior.~~ — done.
 
 ### P2 — Architecture hardening
 
@@ -506,7 +520,7 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 - `vision_probe_does_not_borrow_first_model_capability` ✅
 - `fresh_full_output_file_survives_pruning` ✅
 - `symlinked_parent_with_missing_leaf_is_rejected` ✅
-- `jobs_poll_uses_bounded_output`
+- `jobs_poll_uses_bounded_output` ✅
 - `restore_uses_compaction_checkpoint_without_re-summarizing`
 - `explicit_default_cli_value_overrides_models_yaml`
 - `strict_llm_server_rejects_unknown_thinking_fields`
@@ -527,4 +541,4 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 
 The harness has a solid skeleton and unusually thoughtful tool contracts for a project of this size. The three blockers were concentrated in narrow integration seams — attachment parsing, Esc cancellation wiring, and Tor startup policy — and were fixed without redesigning the worker model, which is the strongest signal that the architecture underneath is sound.
 
-P0 is complete. The highest-value remaining work is to make state teardown and compaction durable (M1, M8), harden path and output boundaries (M5, M6, M7), and reconcile the documentation with the code (M9). Once those are done, the remaining roadmap items can be added without compromising the core loop.
+P0 is complete, and P1 is now complete too: state teardown and the path/output boundaries are hardened (M1, M5, M6, M7) and the documentation matches the code (M9). The highest-value remaining work is making compaction durable (M8) and portable across backends (M10, M11), with the HTTP/TLS consolidation (M12) and the minor cluster behind them. Once those are done, the remaining roadmap items can be added without compromising the core loop.

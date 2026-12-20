@@ -24,9 +24,9 @@ cargo build --release
 
 - **Agent loop**: model -> tool call -> tool result -> repeat until the model answers.
 - **Tool protocol**: the model emits tool calls as text ```tool {"tool": ...}``` blocks (one per turn). Results are fed back as `TOOL_RESULT: ...` messages.
-- **Tools**: `read`, `write`, `edit`, `bash`, `jobs`, `remember`.
+- **Tools**: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (Tor), `draw_picture`, `view_image` (image-capable models only).
 - **Safety/ergonomics**: read-before-overwrite/edit guards, fail-closed edits, bounded tool output with truncation markers, atomic file writes, persistent bash cwd, background jobs.
-- **No artificial tool-round limit**: the loop runs until the model returns a final answer, the user cancels, or an error occurs.
+- **No artificial tool-round limit**: the loop runs until the model returns a final answer, the user cancels, or an error occurs. `LoopGuard` is not a round cap — it detects repeated no-progress cycles (the same tool call plus result) and stops those, so a stuck loop cannot spin forever.
 - **Sessions**: append-only JSONL transcripts under `~/.pixy/sessions/`, scoped by working directory. The TUI `/sessions` picker restores sessions for the current folder.
 - **Context management**: layered compaction (archive-first, stale tool-result tombstones, anchored summary with contract check + fallback, compaction journal) instead of naive message dropping.
 - **Memory**: `remember` stores durable facts in `~/.pixy/memory.jsonl`; recent facts are injected into the system prompt at session start.
@@ -43,7 +43,7 @@ Launching without a message opens a ratatui chat interface with markdown renderi
 | `Alt+Enter` | newline |
 | `Tab` | complete `/commands` and `@paths` |
 | `↑` / `↓` | input history / palette navigation |
-| `Esc` | dismiss dialog / cancel stream / clear input |
+| `Esc` | dismiss dialog / cancel the in-flight turn / clear input |
 | `Ctrl+T` | toggle last tool card |
 | `Ctrl+O` | open diff/file preview (when available) |
 | `Ctrl+C` | quit |
@@ -64,3 +64,7 @@ TUI env: `PIXY_THEME`, `NO_COLOR`, `PIXY_GLYPHS`, `PIXY_PRICE_PER_M`, `PIXY_CONT
 ## Safety note
 
 `pixy` is a local single-user harness. The `bash` tool executes commands without sandboxing or approval prompts. Use it in trusted repositories/environments.
+
+Network access is a **policy, not a sandbox**: the `internet` tool routes all network traffic through pixy's embedded Arti Tor client (no external Tor service), and other tools — `bash` included — are expected not to make network calls. The one standing exception is `git push`. `bash` can still reach the network directly; nothing blocks it.
+
+Cancellation is real, not cosmetic: `Esc` sets the shared cancel flag that the stream and the tool guards race, so a stalled stream stops immediately and a `bash`/`write`/`edit` about to run is refused instead of executing after the interrupt.

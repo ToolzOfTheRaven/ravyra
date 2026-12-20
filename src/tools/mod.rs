@@ -389,7 +389,7 @@ fn confinement_error(path: &Path, workdir: &Path, arg: &str) -> Result<()> {
 /// `read_to_string` then materialized all of it as a `String` before any
 /// truncation ran. Above this ceiling the reader keeps head+tail and skips
 /// the middle instead of loading it.
-const MAX_RAW_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_RAW_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Read a bash output file under a byte ceiling (Review 2.2).
 ///
