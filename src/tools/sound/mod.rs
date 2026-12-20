@@ -11,9 +11,15 @@
 //! [`mix`] is the same idea one level up: a track is a sum of *files* rather
 //! than a sum of sines, and it is written as arithmetic on samples for the same
 //! reason — auditable in one screen.
+//!
+//! [`sequence`] goes one rung further: a *song*. Stems, a tempo, a chord
+//! progression that cycles per bar, sections that say what plays where, and a
+//! drum grid on the sixteenth-note pulse. `mix` places files at offsets the
+//! caller computed; `sequence` computes them from the tempo.
 
 pub mod mix;
 pub mod preset;
+pub mod sequence;
 pub mod synth;
 pub mod wav;
 
@@ -42,9 +48,9 @@ const MAX_HARMONICS: usize = 32;
 pub fn schema() -> Value {
     json!({
         "tool": "sound",
-        "description": "Create WAV audio files by additive synthesis — summing sine waves, because every sound is one. `render` builds a file from a `preset`, an explicit `partials` stack, or a classic `wave` (sine/square/saw/triangle) expanded into its harmonic series; shaped by an `envelope` (ADSR) and optionally mixed with `noise`. `mix` sums several already-rendered WAV files into one track, each with its own `gain`, `offset` and optional slow `pulse` (tremolo), with master fades — that is how a bed plus a lead becomes a piece. `presets` lists the named sounds. `inspect` reads a WAV back and reports its length, sample rate and peak, so a render can be verified instead of trusted. Deterministic: the same arguments produce the same bytes. Use this for tones, beeps, chimes, sweeps, noise textures, UI sounds, test signals, and layered tracks — anything short and synthetic. It is not a music sequencer and not a sampler; for a real recording, download it with `internet`.",
+        "description": "Create WAV audio files by additive synthesis — summing sine waves, because every sound is one. `render` builds a file from a `preset`, an explicit `partials` stack, or a classic `wave` (sine/square/saw/triangle) expanded into its harmonic series; shaped by an `envelope` (ADSR) and optionally mixed with `noise`. `mix` sums several already-rendered WAV files into one track, each with its own `gain`, `offset` and optional slow `pulse` (tremolo), with master fades — that is how a bed plus a lead becomes a piece. `presets` lists the named sounds. `inspect` reads a WAV back and reports its length, sample rate and peak, so a render can be verified instead of trusted. Deterministic: the same arguments produce the same bytes. Use this for tones, beeps, chimes, sweeps, noise textures, UI sounds, test signals, and layered tracks — anything short and synthetic. `sequence` arranges several stems into a song on a tempo — a chord progression cycled per bar, sections that say what plays where, and a drum grid — which is how a track becomes a piece. It is not a sampler: for a real recording, download it with `internet`.",
         "parameters": {
-            "action": "string, default 'presets' — one of: render, mix, presets, inspect",
+            "action": "string, default 'presets' — one of: render, mix, sequence, presets, inspect",
             "file_path": "string, required for render and inspect — the WAV path (relative to the working directory)",
             "preset": "string, for render — a named sound: beep, chime, bell, organ, pluck, laser, sweep, whoosh, rain, sub, thump, radio. Omit to use `partials` or `wave`.",
             "partials": "array, for render — explicit sine stack: [{freq, amp, glide_to?, phase?}, ...] (max 96). `glide_to` sweeps the pitch across the render; `amp` is added un-normalized (the output is peak-normalized).",
@@ -59,7 +65,13 @@ pub fn schema() -> Value {
             "peak": "number, default 0.9 — output peak in 0..1",
             "layers": "array, for mix — [{path, gain?, offset?, pulse?}, ...] (max 16). `path` is a WAV in the working directory, `gain` 0..10 (default 1), `offset` seconds of silence before it starts (default 0), `pulse` {rate, depth?} a slow tremolo in Hz (default depth 0.5). All layers must share one sample rate.",
             "fade_in": "number seconds, default 0.05, for mix — master fade-up at the start",
-            "fade_out": "number seconds, default 0.5, for mix — master fade-down at the end"
+            "fade_out": "number seconds, default 0.5, for mix — master fade-down at the end",
+            "chords": "array, for sequence — one entry per chord, cycled once per bar: [{pad, bass, arp?}, ...]. `pad` and `bass` are WAV stems for that chord; `arp` is a list of frequencies in Hz the lead is pitch-shifted onto.",
+            "kit": "object, for sequence — the drum stems: {kick?, snare?, hat?, open_hat?}, each a WAV of one rendered hit. At least one voice is required; the ones you leave out simply never play.",
+            "lead": "object, for sequence — {path, reference_hz?}: the WAV the arp is built from, and the pitch it was rendered at (default 440) so arp notes are ratios against it.",
+            "sections": "array, for sequence — [{bars, pad_gain?, bass?, drums?, arp_steps?, arp_gain?, lowpass?}, ...], in order. `bars` is required and the sections must add up to `bars` exactly. Omit for the reference arrangement: a filtered intro, the bass entering, the groove, an arp-only breakdown, the main arp, and a closing bar (25 bars, 60s at 100 BPM).",
+            "bpm": "number, for sequence, default 100 — tempo in BPM (20..300); one 4/4 bar is 240/bpm seconds",
+            "bars": "integer, for sequence, default 25 — total length in bars (1..512)"
         }
     })
 }
@@ -73,9 +85,10 @@ pub fn run(
         "presets" => Ok(presets_action()),
         "render" => render_action(ctx, call),
         "mix" => mix_action(ctx, call),
+        "sequence" => sequence_action(ctx, call),
         "inspect" => inspect_action(ctx, call),
         other => anyhow::bail!(
-            "unknown sound action: '{other}'. Available: render, mix, presets, inspect."
+            "unknown sound action: '{other}'. Available: render, mix, sequence, presets, inspect."
         ),
     }
 }
@@ -177,6 +190,40 @@ fn mix_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Result<V
         "normalization_gain": gain,
         "layers": parsed.receipt,
         "fades": {"in": fade_in, "out": fade_out},
+        "hint": "verify with {\"tool\": \"sound\", \"action\": \"inspect\", \"file_path\": \"...\"}",
+    }))
+}
+
+/// Arrange rendered stems into a song on a tempo.
+fn sequence_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Result<Value> {
+    let path = ctx.resolve_path(call)?;
+    let arrangement = sequence::parse_arrangement(ctx, call)?;
+    let samples = arrangement.render()?;
+    let bytes = wav::encode_wav(&samples, arrangement.sample_rate)?;
+    crate::tools::atomic_write(&path, &bytes)
+        .with_context(|| format!("writing {}", path.display()))?;
+
+    // Measured rather than requested: the glue pass moves the ceiling, so the
+    // receipt reports what the file holds instead of what was asked for.
+    let peak = samples.iter().fold(0.0f64, |acc, value| acc.max(value.abs()));
+    Ok(json!({
+        "ok": true,
+        "path": path.display().to_string(),
+        "bytes": bytes.len(),
+        "duration_secs": samples.len() as f64 / arrangement.sample_rate as f64,
+        "sample_rate": arrangement.sample_rate,
+        "channels": 1,
+        "bits_per_sample": 16,
+        "frames": samples.len(),
+        "bpm": arrangement.bpm,
+        "bars": arrangement.bars,
+        "bar_secs": arrangement.bar_secs(),
+        "chords": arrangement.chords.len(),
+        "lead": arrangement.lead.reference_hz,
+        "peak": peak,
+        "rms": synth::rms(&samples),
+        "sections": sequence::section_receipt(&arrangement.sections),
+        "fades": {"in": arrangement.fade_in, "out": arrangement.fade_out},
         "hint": "verify with {\"tool\": \"sound\", \"action\": \"inspect\", \"file_path\": \"...\"}",
     }))
 }
@@ -951,6 +998,243 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report["silent"], true);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Render a stem for the sequence tests: one tone, normalized like a real one.
+    async fn render_stem(
+        ctx: &mut crate::tools::ToolContext,
+        path: &str,
+        freq: f64,
+        duration: f64,
+    ) {
+        crate::tools::dispatch(
+            ctx,
+            &json!({
+                "tool": "sound",
+                "action": "render",
+                "file_path": path,
+                "partials": [{"freq": freq, "amp": 1.0}],
+                "duration": duration,
+                "sample_rate": 8000,
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The stems a `sequence` call needs, rendered into the test workdir.
+    async fn render_track_stems(ctx: &mut crate::tools::ToolContext) {
+        render_stem(ctx, "pad.wav", 220.0, 0.5).await;
+        render_stem(ctx, "bass.wav", 55.0, 0.5).await;
+        render_stem(ctx, "kick.wav", 60.0, 0.1).await;
+        render_stem(ctx, "lead.wav", 440.0, 0.2).await;
+    }
+
+    /// A `sequence` call with the reference arrangement's shape: four bars of
+    /// pad, bass, drums and arp.
+    fn sequence_call(path: &str) -> Value {
+        json!({
+            "tool": "sound",
+            "action": "sequence",
+            "file_path": path,
+            "bpm": 100,
+            "bars": 4,
+            "chords": [{"pad": "pad.wav", "bass": "bass.wav", "arp": [440.0, 523.25]}],
+            "kit": {"kick": "kick.wav"},
+            "lead": {"path": "lead.wav", "reference_hz": 440.0},
+            "sections": [{"bars": 4, "pad_gain": 0.3, "bass": true, "drums": true, "arp_steps": 8, "arp_gain": 0.2}],
+            "fade_in": 0.0,
+            "fade_out": 0.0
+        })
+    }
+
+    /// Acceptance: the action exists, arranges its stems, and writes a file whose
+    /// length comes from the tempo rather than from the caller.
+    #[tokio::test]
+    async fn a_sequence_arranges_its_stems_into_a_track() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_track_stems(&mut ctx).await;
+        let result = crate::tools::dispatch(&mut ctx, &sequence_call("song.wav")).await.unwrap();
+        assert_eq!(result["ok"], true);
+        assert!((result["bpm"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+        assert_eq!(result["bars"], 4);
+        // Four bars of 4/4 at 100 BPM is 9.6s, and 8kHz makes 76800 frames.
+        assert_eq!(result["frames"], 76800);
+        assert!(result["rms"].as_f64().unwrap() > 0.0, "the track is not silent");
+        assert!(workdir(&ctx).join("song.wav").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The receipt has to name the arrangement, or the caller cannot tell what it
+    /// got: tempo, bars, chords, and what each section covered.
+    #[tokio::test]
+    async fn the_sequence_receipt_reports_the_arrangement() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_track_stems(&mut ctx).await;
+        let result = crate::tools::dispatch(&mut ctx, &sequence_call("song.wav")).await.unwrap();
+        assert_eq!(result["chords"], 1);
+        assert!((result["bar_secs"].as_f64().unwrap() - 2.4).abs() < 1e-9);
+        let sections = result["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0]["bars"], 4);
+        assert_eq!(sections[0]["start_bar"], 0);
+        assert_eq!(sections[0]["drums"], true);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The sections must tile the length exactly, or bars are silently dropped.
+    #[tokio::test]
+    async fn sections_that_miss_bars_are_refused_with_both_numbers() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_track_stems(&mut ctx).await;
+        let mut call = sequence_call("song.wav");
+        call["bars"] = json!(8);
+        let err = crate::tools::dispatch(&mut ctx, &call)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("4"), "{err}");
+        assert!(err.contains("8"), "{err}");
+        assert!(
+            !workdir(&ctx).join("song.wav").exists(),
+            "nothing was written"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A sequence with no chords names the field it wanted.
+    #[tokio::test]
+    async fn a_sequence_without_chords_is_refused_with_a_remedy() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_track_stems(&mut ctx).await;
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "sequence", "file_path": "song.wav"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("chords"), "{err}");
+        assert!(
+            !workdir(&ctx).join("song.wav").exists(),
+            "nothing was written"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Every stem must land on one rate, or the whole track is quietly detuned.
+    #[tokio::test]
+    async fn a_sequence_stem_at_another_rate_is_refused() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_track_stems(&mut ctx).await;
+        crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "render",
+                "file_path": "other.wav",
+                "partials": [{"freq": 440.0, "amp": 1.0}],
+                "duration": 0.1,
+                "sample_rate": 16000
+            }),
+        )
+        .await
+        .unwrap();
+        let mut call = sequence_call("song.wav");
+        call["chords"][0]["pad"] = json!("other.wav");
+        let err = crate::tools::dispatch(&mut ctx, &call)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("chords[0]"), "{err}");
+        assert!(err.contains("Hz"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Determinism carries through the arrangement: the same stems and sections
+    /// must give the same bytes.
+    #[tokio::test]
+    async fn the_same_sequence_renders_the_same_bytes() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_track_stems(&mut ctx).await;
+        crate::tools::dispatch(&mut ctx, &sequence_call("first.wav"))
+            .await
+            .unwrap();
+        crate::tools::dispatch(&mut ctx, &sequence_call("second.wav"))
+            .await
+            .unwrap();
+        let a = std::fs::read(workdir(&ctx).join("first.wav")).unwrap();
+        let b = std::fs::read(workdir(&ctx).join("second.wav")).unwrap();
+        assert_eq!(a, b, "identical arrangements must give identical bytes");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The reference arrangement, rendered from the real stems: a 25-bar, 60-second
+    /// cyberpunk track at 100 BPM. Ignored by default because it reads the
+    /// repository's stems and writes into `target/demo-sounds`.
+    #[tokio::test]
+    #[ignore = "reads the repo's stems and writes target/demo-sounds for listening"]
+    async fn renders_the_reference_track_from_the_repo_stems() {
+        let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("demo-sounds");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+
+        // The progression is Am - F - C - G, each chord a pad, a sub and its own
+        // arp notes an octave above the pad root.
+        let chords = [
+            ("pad_am", "bass_a", vec![440.0, 523.25, 659.25, 880.0]),
+            ("pad_f", "bass_f", vec![349.23, 440.0, 523.25, 698.46]),
+            ("pad_c", "bass_c", vec![523.25, 659.25, 783.99, 1046.5]),
+            ("pad_g", "bass_g", vec![392.0, 493.88, 587.33, 783.99]),
+        ];
+        for (pad, bass, _arp) in &chords {
+            for stem in [pad, bass] {
+                let bytes = std::fs::read(format!("{stem}.wav"))
+                    .unwrap_or_else(|error| panic!("{stem}.wav missing: {error}"));
+                std::fs::write(dir.join(format!("{stem}.wav")), bytes).unwrap();
+            }
+        }
+        for stem in ["lead_pluck", "drum_kick", "drum_snare", "drum_hat", "drum_ohat"] {
+            let bytes = std::fs::read(format!("{stem}.wav"))
+                .unwrap_or_else(|error| panic!("{stem}.wav missing: {error}"));
+            std::fs::write(dir.join(format!("{stem}.wav")), bytes).unwrap();
+        }
+
+        let result = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "sequence",
+                "file_path": "cyberpunk_track.wav",
+                "bpm": 100,
+                "bars": 25,
+                "chords": chords.iter().map(|(pad, bass, arp)| json!({
+                    "pad": format!("{pad}.wav"),
+                    "bass": format!("{bass}.wav"),
+                    "arp": arp,
+                })).collect::<Vec<_>>(),
+                "kit": {
+                    "kick": "drum_kick.wav",
+                    "snare": "drum_snare.wav",
+                    "hat": "drum_hat.wav",
+                    "open_hat": "drum_ohat.wav"
+                },
+                "lead": {"path": "lead_pluck.wav", "reference_hz": 440.0}
+            }),
+        )
+        .await
+        .unwrap();
+
+        // The arrangement is a full minute, and the reference sections tile it.
+        assert!((result["duration_secs"].as_f64().unwrap() - 60.0).abs() < 1e-6);
+        assert_eq!(result["sections"].as_array().unwrap().len(), 6);
+        assert!(result["rms"].as_f64().unwrap() > 0.05, "the track is too quiet");
+
+        std::fs::copy(dir.join("cyberpunk_track.wav"), out_dir.join("cyberpunk_track.wav")).unwrap();
+        println!("reference track written to {}", out_dir.display());
         std::fs::remove_dir_all(dir).ok();
     }
 
