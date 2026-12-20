@@ -262,33 +262,51 @@ fn own_process_group_tokio(command: &mut tokio::process::Command) {
 #[cfg(not(unix))]
 fn own_process_group_tokio(_command: &mut tokio::process::Command) {}
 
+/// Grace added to the TTL before a full-output file is swept, so a file written
+/// by a concurrent invocation is never deleted out from under the model.
+const FULL_OUTPUT_GRACE_SECS: u64 = 60;
+
 /// Delete `pixy-full-*.out` files left by earlier truncated commands.
 ///
 /// `jobs prune` only removes *job* output files; the full-output files written
 /// for truncated foreground commands accumulated in `/tmp` forever (Review,
 /// Low). Called once per bash invocation, so the directory stays bounded
-/// without a background sweeper.
+/// without a background sweeper. Files younger than TTL + grace survive — the
+/// path handed back to the model as a truncation remedy must still exist.
 fn prune_full_output_files() {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+    prune_full_output_files_in(&std::env::temp_dir());
+}
+
+/// Sweep abandoned full-output files out of `dir`. Separated from the temp-dir
+/// entry point so the retention rule can be tested without touching real files.
+fn prune_full_output_files_in(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let cutoff = std::time::Duration::from_secs(FULL_OUTPUT_TTL_SECS);
+    let cutoff = std::time::Duration::from_secs(FULL_OUTPUT_TTL_SECS)
+        .saturating_add(std::time::Duration::from_secs(FULL_OUTPUT_GRACE_SECS));
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with("pixy-full-") || !name.ends_with(".out") {
             continue;
         }
-        // Only touch files this user owns and that are old enough to be
-        // abandoned, so a concurrent invocation is never interrupted.
-        let age = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
-        if age.is_some_and(|age| age > cutoff) {
+        // Age is *how long ago the file was modified*, not its epoch mtime. The
+        // grace window keeps a file another invocation just wrote for its own
+        // truncated command out of the sweep.
+        if full_output_age(&entry.path()).is_some_and(|age| age > cutoff) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// How long a `pixy-full-*.out` file has been sitting untouched.
+///
+/// `None` when the mtime is unreadable or lies in the future — an unageable
+/// file is kept, never deleted, because a stale read must not destroy output
+/// the model was just told to go and read.
+fn full_output_age(path: &std::path::Path) -> Option<std::time::Duration> {
+    let mtime = path.metadata().ok()?.modified().ok()?;
+    std::time::SystemTime::now().duration_since(mtime).ok()
 }
 
 /// Temp path for a persisted full output of a truncated command.
@@ -320,6 +338,77 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Set a file's mtime to `age` seconds ago, so retention can be tested
+    /// without waiting an hour.
+    #[cfg(unix)]
+    fn set_mtime_ago(path: &std::path::Path, age: std::time::Duration) {
+        use std::fs::FileTimes;
+        let when = std::time::SystemTime::now()
+            .checked_sub(age)
+            .expect("a finite age stays in the past");
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(when))
+            .unwrap();
+    }
+
+    /// M5: the age check was inverted into `mtime - UNIX_EPOCH`, which is decades
+    /// for every real file, so the sweep deleted the full-output file the model
+    /// had just been told to go and read. Fresh files must survive.
+    #[test]
+    #[cfg(unix)]
+    fn fresh_full_output_file_survives_pruning() {
+        let dir = std::env::temp_dir().join(format!(
+            "pixy-m5-prune-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fresh = dir.join("pixy-full-fresh.out");
+        std::fs::write(&fresh, "the truncated middle lives here\n").unwrap();
+        let stale = dir.join("pixy-full-stale.out");
+        std::fs::write(&stale, "abandoned long ago\n").unwrap();
+        set_mtime_ago(
+            &stale,
+            std::time::Duration::from_secs(FULL_OUTPUT_TTL_SECS + 600),
+        );
+        // A file inside the grace window is still someone else's business.
+        let grace = dir.join("pixy-full-grace.out");
+        std::fs::write(&grace, "written moments ago\n").unwrap();
+        set_mtime_ago(
+            &grace,
+            std::time::Duration::from_secs(FULL_OUTPUT_TTL_SECS + 10),
+        );
+        // Unrelated names are never touched.
+        let other = dir.join("not-ours.txt");
+        std::fs::write(&other, "keep me\n").unwrap();
+        set_mtime_ago(
+            &other,
+            std::time::Duration::from_secs(FULL_OUTPUT_TTL_SECS + 600),
+        );
+
+        prune_full_output_files_in(&dir);
+
+        assert!(
+            fresh.exists(),
+            "a file just written for a truncated command must survive pruning"
+        );
+        assert!(
+            grace.exists(),
+            "a file inside the grace window must survive pruning"
+        );
+        assert!(other.exists(), "unrelated files are out of scope");
+        assert!(!stale.exists(), "a file older than TTL + grace is swept");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[tokio::test]
     async fn empty_command_is_rejected_without_running_anything() {
