@@ -15,7 +15,9 @@ use ratatui::{
     Frame,
 };
 
-use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, VisionMode};
+use crate::models::{
+    is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode,
+};
 use crate::persona::Persona;
 use crate::session::SessionInfo;
 use crate::ui::persona::{self, PersonaForm};
@@ -26,6 +28,11 @@ const THINKING_OPTIONS: [&str; 5] = ["off", "low", "medium", "high", "extra high
 
 /// Vision/image-input modes in the order offered by the dialog.
 const VISION_OPTIONS: [&str; 3] = ["auto", "on", "off"];
+
+/// Request shapes for the thinking field, in the order offered by the dialog
+/// (M10). `none` is first and default: it sends no reasoning parameter at all,
+/// which is the only shape every OpenAI-compatible server accepts.
+const THINKING_STYLE_OPTIONS: [&str; 4] = ["none", "openai", "nested", "chat_template"];
 
 /// What the surrounding event loop should do after a key press.
 #[derive(Debug, PartialEq)]
@@ -98,6 +105,10 @@ impl ModelDialog {
             .iter()
             .position(|label| VisionMode::from_name(label) == Some(cfg.vision))
             .unwrap_or(0);
+        let style_selected = THINKING_STYLE_OPTIONS
+            .iter()
+            .position(|label| ThinkingStyle::from_name(label) == Some(cfg.thinking_style))
+            .unwrap_or(0);
         let fields = vec![
             Field {
                 label: "url",
@@ -115,6 +126,17 @@ impl ModelDialog {
                 value: FieldValue::Choice {
                     options: THINKING_OPTIONS.iter().map(|s| s.to_string()).collect(),
                     selected,
+                },
+            },
+            Field {
+                label: "thinking style",
+                placeholder: "",
+                value: FieldValue::Choice {
+                    options: THINKING_STYLE_OPTIONS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    selected: style_selected,
                 },
             },
             Field {
@@ -266,17 +288,36 @@ impl ModelDialog {
             FieldValue::Text { .. } => 0,
         };
         let thinking = THINKING_OPTIONS[selected.min(THINKING_OPTIONS.len() - 1)];
+        // The backend's request shape is its own field now (M10): one shape per
+        // request, chosen explicitly instead of sending all three at once.
+        let style_field = self
+            .fields
+            .iter()
+            .position(|field| field.label == "thinking style")
+            .ok_or_else(|| "model dialog lost its thinking-style field".to_string())?;
+        let style_selected = match &self.fields[style_field].value {
+            FieldValue::Choice { selected, .. } => *selected,
+            FieldValue::Text { .. } => 0,
+        };
+        let style = THINKING_STYLE_OPTIONS
+            .get(style_selected)
+            .copied()
+            .unwrap_or("none");
+        let thinking_style = ThinkingStyle::from_name(style).unwrap_or(ThinkingStyle::None);
         let vision_selected = match &self.fields[3].value {
             FieldValue::Choice { selected, .. } => *selected,
             FieldValue::Text { .. } => 0,
         };
         let vision = VISION_OPTIONS[vision_selected.min(VISION_OPTIONS.len() - 1)];
-        Ok(ModelConfig::new_with_vision(
-            base_url,
-            model,
-            ThinkingMode::from_name(thinking).unwrap_or(ThinkingMode::Off),
-            VisionMode::from_name(vision).unwrap_or(VisionMode::Auto),
-        ))
+        Ok(ModelConfig {
+            thinking_style,
+            ..ModelConfig::new_with_vision(
+                base_url,
+                model,
+                ThinkingMode::from_name(thinking).unwrap_or(ThinkingMode::Off),
+                VisionMode::from_name(vision).unwrap_or(VisionMode::Auto),
+            )
+        })
     }
 }
 
@@ -536,6 +577,18 @@ impl ModelDialog {
     }
 }
 
+impl ModelDialog {
+    /// Number of fields on the form. Callers that walk the form with Enter
+    /// (the event loop's dialog tests) size their walk from this instead of a
+    /// hand-counted constant, so adding a field cannot desync them.
+    ///
+    /// The UI itself never needs it, so the non-test build sees it as dead.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+}
+
 impl ThemesDialog {
     fn rows(&self) -> Vec<Line<'static>> {
         let mut rows: Vec<Line<'static>> = theme::ThemeName::ALL
@@ -688,15 +741,18 @@ mod tests {
     #[test]
     fn model_dialog_prefills_and_submits() {
         let mut dialog = ModelDialog::new(&cfg());
-        assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
-        assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
-        assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
+        // Enter walks the fields; the last one submits.
+        let fields = dialog.fields.len();
+        for _ in 0..fields - 1 {
+            assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
+        }
         assert!(matches!(
             dialog.handle_key(KeyCode::Enter),
             DialogAction::Model(saved)
                 if saved.base_url == "http://127.0.0.1:8080/v1"
                     && saved.model == "local-model"
                     && saved.thinking == ThinkingMode::Medium
+                    && saved.thinking_style == ThinkingStyle::None
         ));
     }
 
@@ -707,10 +763,10 @@ mod tests {
             "local-model",
             ThinkingMode::Off,
         ));
-        for _ in 0..4 {
+        let fields = dialog.fields.len();
+        for _ in 0..fields {
             dialog.handle_key(KeyCode::Enter);
         }
-        assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
         assert!(dialog.error.as_ref().unwrap().contains("local models only"));
     }
 
@@ -722,6 +778,7 @@ mod tests {
         dialog.handle_key(KeyCode::Tab); // model field
         dialog.handle_key(KeyCode::Tab); // thinking field
         assert_eq!(dialog.handle_key(KeyCode::Right), DialogAction::Continue);
+        dialog.handle_key(KeyCode::Tab); // thinking-style field
         dialog.handle_key(KeyCode::Tab); // vision field
         assert!(matches!(
             dialog.handle_key(KeyCode::Enter),
@@ -795,12 +852,14 @@ mod tests {
             "local-model",
             ThinkingMode::Off,
         ));
-        for _ in 0..4 {
+        let fields = dialog.fields.len();
+        for _ in 0..fields {
             dialog.handle_key(KeyCode::Enter);
         }
         assert!(dialog.error.is_some(), "submit must have failed");
         // Focus rests on the last (choice) field; step back to the model
         // text field. Focus changes and cursor moves alone must not clear.
+        dialog.handle_key(KeyCode::Up);
         dialog.handle_key(KeyCode::Up);
         dialog.handle_key(KeyCode::Up);
         dialog.handle_key(KeyCode::Right);

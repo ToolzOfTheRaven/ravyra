@@ -135,6 +135,53 @@ impl ThinkingMode {
     }
 }
 
+/// Request shape a backend expects for thinking/reasoning effort (M10).
+///
+/// The three shapes are mutually exclusive: a strict OpenAI-compatible server
+/// rejects unknown parameters, so sending `reasoning_effort`, a nested
+/// `reasoning` object and llama.cpp's `chat_template_kwargs` in one request is
+/// the opposite of "compatible" — it fails on any server that validates its
+/// body. One profile per backend, chosen explicitly, is the honest contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingStyle {
+    /// Do not send any reasoning field. The safe default: every server
+    /// accepts it, including ones that reject unknown parameters.
+    #[default]
+    None,
+    /// OpenAI-style flat `reasoning_effort` (OpenAI, vLLM, most gateways).
+    OpenAi,
+    /// Nested `reasoning: { effort }` (the newer OpenAI/Anthropic proxy shape).
+    Nested,
+    /// llama.cpp server's `chat_template_kwargs: { enable_thinking: true }`.
+    ChatTemplate,
+}
+
+impl ThinkingStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThinkingStyle::None => "none",
+            ThinkingStyle::OpenAi => "openai",
+            ThinkingStyle::Nested => "nested",
+            ThinkingStyle::ChatTemplate => "chat_template",
+        }
+    }
+
+    /// Parse a style from user input (case/separator insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let key = name.trim().to_lowercase().replace(['-', ' '], "_");
+        match key.as_str() {
+            "none" | "off" | "0" | "false" | "" => Some(Self::None),
+            "openai" | "open_ai" | "flat" | "reasoning_effort" => Some(Self::OpenAi),
+            "nested" | "reasoning" | "object" => Some(Self::Nested),
+            "chat_template" | "chattemplate" | "llamacpp" | "llama_cpp" | "llama.cpp" => {
+                Some(Self::ChatTemplate)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Persisted local model configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -148,6 +195,11 @@ pub struct ModelConfig {
     /// Vision/image-input mode.
     #[serde(default)]
     pub vision: VisionMode,
+    /// Request shape used for the thinking field (M10). Defaults to `None`,
+    /// which sends no reasoning parameter at all — the only shape every
+    /// OpenAI-compatible server accepts.
+    #[serde(default)]
+    pub thinking_style: ThinkingStyle,
 }
 
 impl ModelConfig {
@@ -170,6 +222,7 @@ impl ModelConfig {
             model: model.into().trim().to_string(),
             thinking,
             vision,
+            thinking_style: ThinkingStyle::None,
         }
     }
 
@@ -215,16 +268,18 @@ impl ModelConfig {
             model,
             thinking: self.thinking,
             vision: self.vision,
+            thinking_style: self.thinking_style,
         })
     }
 
     /// A short display string for the status/transcript.
     pub fn summary(&self) -> String {
         format!(
-            "{} @ {} (thinking: {}, vision: {})",
+            "{} @ {} (thinking: {}, style: {}, vision: {})",
             self.model,
             self.base_url,
             self.thinking.label(),
+            self.thinking_style.label(),
             self.vision.label()
         )
     }

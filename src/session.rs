@@ -18,6 +18,11 @@ pub const SESSIONS_DIR: &str = "sessions";
 /// Discriminator of the metadata record written as the first line.
 const META_TYPE: &str = "session";
 
+/// Discriminator of an appended compaction-checkpoint record (M8). The record
+/// carries the compacted working context, so a restore can replay the payload
+/// the next request would actually send instead of the superseded raw history.
+pub const CHECKPOINT_TYPE: &str = "compaction_checkpoint";
+
 /// Append-only JSONL log of one conversation.
 pub struct Session {
     path: PathBuf,
@@ -124,12 +129,28 @@ impl Session {
             .as_str()
             .filter(|dir| !dir.is_empty())
             .context("session metadata has no working_dir")?;
+        // M8: the transcript is append-only, so a compaction cannot rewrite it —
+        // it appends a checkpoint instead. Replay therefore means: everything
+        // before the last checkpoint is superseded by the compacted context that
+        // record carries, and only the records after it are live messages. The
+        // pre-compaction lines stay on disk untouched for audit.
         let mut messages = Vec::new();
         for line in lines.filter(|line| !line.trim().is_empty()) {
-            messages.push(
-                serde_json::from_str(line)
-                    .with_context(|| format!("parsing message in {}", path.display()))?,
-            );
+            let record: Value = serde_json::from_str(line)
+                .with_context(|| format!("parsing record in {}", path.display()))?;
+            match record["type"].as_str() {
+                Some(META_TYPE) => continue,
+                Some(CHECKPOINT_TYPE) => {
+                    let stored = record["messages"].as_array().with_context(|| {
+                        format!(
+                            "compaction checkpoint in {} carries no message list",
+                            path.display()
+                        )
+                    })?;
+                    messages = stored.clone();
+                }
+                _ => messages.push(record),
+            }
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -211,6 +232,40 @@ impl Session {
     }
 }
 
+/// Append the compacted working context to `transcript_path` as a checkpoint
+/// record (M8).
+///
+/// Without this, compaction rewrote only the in-memory message list: the next
+/// `/sessions` restore loaded the full pre-compaction transcript, re-seeded the
+/// system prompt and paid for another summarizer round, while the visible
+/// transcript disagreed with the request payload. Appending a derived record
+/// keeps the append-only log intact — the raw history is still there for audit
+/// — and lets `load` replay what the model would really receive.
+pub fn append_checkpoint(
+    transcript_path: &Path,
+    messages: &[Value],
+    archive: &Path,
+    tokens_freed: usize,
+) -> Result<()> {
+    use std::io::Write;
+    let record = json!({
+        "type": CHECKPOINT_TYPE,
+        "at": now_secs(),
+        "archive": archive.display().to_string(),
+        "tokens_freed": tokens_freed,
+        "messages": messages,
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(transcript_path)
+        .with_context(|| format!("opening {}", transcript_path.display()))?;
+    serde_json::to_writer(&mut file, &record).context("serializing compaction checkpoint")?;
+    file.write_all(b"\n")
+        .context("writing checkpoint newline")?;
+    Ok(())
+}
+
 /// Extract plain text from a message content value (string or multimodal parts).
 fn message_text(content: Option<&Value>) -> Option<String> {
     let content = content?;
@@ -260,6 +315,14 @@ fn read_session_info(path: &Path, wanted_workdir: &Path) -> Result<Option<Sessio
         let Ok(message) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        // Records that are not conversation messages (a checkpoint supersedes
+        // them, the header describes the file) must not inflate the count.
+        if matches!(
+            message["type"].as_str(),
+            Some(META_TYPE) | Some(CHECKPOINT_TYPE)
+        ) {
+            continue;
+        }
         message_count += 1;
         if preview.is_none()
             && message["role"] == json!("user")
@@ -306,6 +369,7 @@ mod tests {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             model: "test-model".to_string(),
             thinking: crate::models::ThinkingMode::Off,
+            thinking_style: Default::default(),
             vision: crate::models::VisionMode::Auto,
             model_supports_images: false,
             vision_probe: None,
@@ -388,6 +452,81 @@ mod tests {
         assert!(Session::list_for_workdir(&home, workdir)
             .unwrap()
             .is_empty());
+    }
+
+    /// M8: a checkpoint supersedes the raw history before it, so a restore
+    /// replays the compacted context instead of the transcript the model has
+    /// already been paid to condense. Messages appended after the checkpoint are
+    /// still live, and the raw lines stay on disk for audit.
+    #[test]
+    fn load_replays_the_latest_checkpoint_instead_of_the_superseded_history() {
+        let home = temp_dir("checkpoint");
+        let workdir = Path::new("/work/three");
+        let mut session = Session::new(&config(&home, workdir)).unwrap();
+        for index in 0..20 {
+            session.push("user", &format!("old turn {index}")).unwrap();
+            session
+                .push("assistant", &format!("old reply {index}"))
+                .unwrap();
+        }
+
+        let compacted = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({
+                "role": "user",
+                "content": format!("{}summary of everything", crate::compaction::SUMMARY_PREFIX)
+            }),
+            json!({"role": "user", "content": "recent turn"}),
+        ];
+        append_checkpoint(
+            session.transcript_path(),
+            &compacted,
+            Path::new("archive.jsonl"),
+            5_000,
+        )
+        .unwrap();
+        session.push("user", "after the checkpoint").unwrap();
+
+        let loaded = Session::load(session.transcript_path()).unwrap();
+        assert_eq!(
+            loaded.messages.len(),
+            compacted.len() + 1,
+            "the raw 40 superseded lines are not replayed"
+        );
+        assert_eq!(loaded.messages[0]["role"], json!("system"));
+        assert!(loaded.messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(crate::compaction::SUMMARY_PREFIX));
+        assert_eq!(
+            loaded.messages.last().unwrap()["content"],
+            json!("after the checkpoint")
+        );
+        // Audit: the superseded lines are still physically there.
+        let raw = std::fs::read_to_string(session.transcript_path()).unwrap();
+        assert!(raw.contains("old turn 0"));
+    }
+
+    /// A checkpoint is a derived record, not a conversation message: the picker
+    /// must not count it or offer it as a preview.
+    #[test]
+    fn checkpoint_records_do_not_inflate_the_picker_count() {
+        let home = temp_dir("picker");
+        let workdir = Path::new("/work/four");
+        let mut session = Session::new(&config(&home, workdir)).unwrap();
+        session.push("user", "hello there").unwrap();
+        append_checkpoint(
+            session.transcript_path(),
+            &[],
+            Path::new("archive.jsonl"),
+            10,
+        )
+        .unwrap();
+
+        let infos = Session::list_for_workdir(&home, workdir).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].message_count, 1);
+        assert_eq!(infos[0].preview, "hello there");
     }
 
     #[test]

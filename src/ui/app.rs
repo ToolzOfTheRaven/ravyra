@@ -19,7 +19,9 @@ use unicode_width::UnicodeWidthChar;
 use super::{glyphs, kitty, markdown, preview, settings_dialog, theme, widgets, wrap};
 use crate::compaction;
 use crate::llm::{salvage_live_tool_call, split_tool_block, text_without_tool_call};
-use crate::models::{is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode};
+use crate::models::{
+    is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, ThinkingStyle,
+};
 use crate::persona::Persona;
 use crate::session::{Session, SessionInfo};
 use widgets::truncate_chars;
@@ -1516,6 +1518,33 @@ impl App {
                             } else {
                                 self.transcript.push(TranscriptItem::Error(
                                     "usage: /model thinking <off|low|medium|high|extra_high>"
+                                        .to_string(),
+                                ));
+                                return Some(InputAction::None);
+                            }
+                        }
+                        "style" | "shape" => {
+                            // M10: which backend's reasoning request shape this
+                            // endpoint expects. One shape per request, never all.
+                            if let Some(v) = parts.get(i + 1) {
+                                match ThinkingStyle::from_name(v) {
+                                    Some(style) => {
+                                        cfg.thinking_style = style;
+                                        changed = true;
+                                        i += 2;
+                                        continue;
+                                    }
+                                    None => {
+                                        self.transcript.push(TranscriptItem::Error(format!(
+                                            "unknown thinking style '{}'. use: none|openai|nested|chat_template",
+                                            v
+                                        )));
+                                        return Some(InputAction::None);
+                                    }
+                                }
+                            } else {
+                                self.transcript.push(TranscriptItem::Error(
+                                    "usage: /model style <none|openai|nested|chat_template>"
                                         .to_string(),
                                 ));
                                 return Some(InputAction::None);
@@ -3179,10 +3208,15 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
 ];
 
 const HELP_TEXT: &str = "commands: /help /clear /model /persona /plan /sessions /themes /quit\n\
+model:   /model thinking <off|low|medium|high|extra_high> sets the reasoning level;\n\
+         /model style <none|openai|nested|chat_template> sets the request shape the\n\
+         endpoint expects. One shape per request - `none` sends no reasoning field,\n\
+         which every OpenAI-compatible server accepts.\n\
 plan:    /plan on|off toggles planning mode; while on, PLAN.md in the\n\
          workdir is re-read every turn and injected as a plan reminder.\n\
          /plan (or /plan status) shows the current progress\n\
-dialogs:  /model opens the local-model form (url, name, thinking) · /themes opens the theme picker\n\
+dialogs:  /model opens the local-model form (url, name, thinking, style)\n\
+          · /themes opens the theme picker\n\
           /persona opens the two-page profile form (your profile + pixy's persona,\n\
           saved to ~/.pixy/persona.yaml) · /sessions lists saved conversations\n\
           for this folder; Enter resumes the highlighted one\n\
@@ -4293,24 +4327,25 @@ mod tests {
             Some(settings_dialog::SettingsDialog::Model(_))
         ));
 
-        assert!(matches!(
-            app.handle_key(key(KeyCode::Enter)),
-            InputAction::None
-        ));
-        assert!(matches!(
-            app.handle_key(key(KeyCode::Enter)),
-            InputAction::None
-        ));
-        assert!(matches!(
-            app.handle_key(key(KeyCode::Enter)),
-            InputAction::None
-        ));
+        // Walk every field, then submit on the last one. The count comes from
+        // the live dialog, so adding a field cannot desync this test.
+        let fields = match &app.dialog {
+            Some(settings_dialog::SettingsDialog::Model(dialog)) => dialog.field_count(),
+            _ => panic!("/model did not open the model dialog"),
+        };
+        for _ in 0..fields - 1 {
+            assert!(matches!(
+                app.handle_key(key(KeyCode::Enter)),
+                InputAction::None
+            ));
+        }
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)),
             InputAction::SetModel(cfg)
                 if cfg.base_url == "http://127.0.0.1:8080/v1"
                     && cfg.model == "test-model"
                     && cfg.thinking == ThinkingMode::Off
+                    && cfg.thinking_style == ThinkingStyle::None
         ));
         assert!(app.dialog.is_none());
     }
@@ -4900,6 +4935,7 @@ mod tests {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             model: "test-model".to_string(),
             thinking: ThinkingMode::Off,
+            thinking_style: crate::models::ThinkingStyle::None,
             vision: crate::models::VisionMode::Auto,
             model_supports_images: false,
             vision_probe: None,

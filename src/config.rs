@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-use crate::models::{self, ModelConfig, ThinkingMode, VisionMode};
+use crate::models::{self, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode};
 use crate::persona::Persona;
 use crate::settings::Settings;
 
@@ -11,6 +11,9 @@ pub struct Config {
     pub base_url: String,
     pub model: String,
     pub thinking: ThinkingMode,
+    /// Request shape for the thinking field (M10): which backend's reasoning
+    /// parameter this endpoint expects, or none at all.
+    pub thinking_style: ThinkingStyle,
     pub vision: VisionMode,
     /// Resolved capability for the current model (after startup probe/mode).
     pub model_supports_images: bool,
@@ -42,6 +45,7 @@ impl Config {
         let mut base_url = cli.base_url.clone();
         let mut model = cli.model.clone();
         let mut thinking = ThinkingMode::Off;
+        let mut thinking_style = ThinkingStyle::None;
         let mut vision = VisionMode::Auto;
 
         if let Some(saved) = ModelConfig::load(&home).context("loading model config")? {
@@ -56,16 +60,21 @@ impl Config {
             }
             thinking = saved.thinking;
             vision = saved.vision;
+            thinking_style = saved.thinking_style;
         }
 
-        let model_config = ModelConfig::new_with_vision(base_url, model, thinking, vision)
+        let mut model_config = ModelConfig::new_with_vision(base_url, model, thinking, vision)
             .validated_local()
             .context("invalid model configuration")?;
+        // The saved style is a property of the endpoint, so it carries over even
+        // when the CLI overrode the URL or model name.
+        model_config.thinking_style = thinking_style;
 
         Ok(Config {
             base_url: model_config.base_url,
             model: model_config.model,
             thinking: model_config.thinking,
+            thinking_style: model_config.thinking_style,
             vision: model_config.vision,
             // Conservative default until startup probe runs (TUI probes /models);
             // Auto with no probe yet resolves through the shared vision rule.
@@ -88,6 +97,7 @@ impl Config {
         self.model = cfg.model;
         self.thinking = cfg.thinking;
         self.vision = cfg.vision;
+        self.thinking_style = cfg.thinking_style;
         // A new model invalidates any earlier probe; the worker re-probes and
         // refreshes both slots through the shared vision rule.
         self.vision_probe = None;
@@ -97,12 +107,15 @@ impl Config {
 
     /// Snapshot the current model configuration.
     pub fn model_config(&self) -> ModelConfig {
-        ModelConfig::new_with_vision(
-            self.base_url.clone(),
-            self.model.clone(),
-            self.thinking,
-            self.vision,
-        )
+        ModelConfig {
+            thinking_style: self.thinking_style,
+            ..ModelConfig::new_with_vision(
+                self.base_url.clone(),
+                self.model.clone(),
+                self.thinking,
+                self.vision,
+            )
+        }
     }
 }
 
@@ -138,6 +151,7 @@ mod tests {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             model: "m".to_string(),
             thinking: ThinkingMode::Off,
+            thinking_style: ThinkingStyle::None,
             vision: VisionMode::Auto,
             model_supports_images: true,
             vision_probe: Some(true),

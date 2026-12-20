@@ -28,7 +28,7 @@ cargo build            # debug build (must stay warning-free-ish; see Convention
 cargo build --release  # release binary at target/release/pixy
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal is restored)
-cargo test             # 492 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, compaction.rs, tools/, ui/)
+cargo test             # 498 inline unit tests (llm.rs, models.rs, settings.rs, session.rs, prompt.rs, compaction.rs, tools/, ui/)
 cargo fmt              # rustfmt is available
 cargo clippy           # clippy is available
 ```
@@ -86,14 +86,24 @@ next time, nothing is written). The same form is available any time via the
 `/persona` slash command. One-shot mode never shows the form and falls
 back to `persona::DEFAULT_USER_NAME` + default persona.
 
-**Local model config:** `~/.pixy/models.yaml` stores `base_url`, `model`, and
+**Local model config:** `~/.pixy/models.yaml` stores `base_url`, `model`,
 `thinking` (`off/low/medium/high/extra high`, with aliases like `hight`,
-`extra_hight`, `max`). Only loopback endpoints are accepted. Thinking/reasoning
-tokens are rendered in a distinct dimmed `THINKING` block so they never blend
-into normal replies.
+`extra_hight`, `max`) and `thinking_style`. Only loopback endpoints are
+accepted. Thinking/reasoning tokens are rendered in a distinct dimmed
+`THINKING` block so they never blend into normal replies.
+
+`thinking_style` selects the *request shape* the endpoint expects, because the
+vendor shapes are mutually exclusive and a strict OpenAI-compatible server
+rejects unknown body keys: `none` (default — sends no reasoning field at all,
+which every server accepts), `openai` (flat `reasoning_effort`), `nested`
+(`reasoning: { effort }`) and `chat_template` (llama.cpp's
+`chat_template_kwargs: { enable_thinking: true }`). Exactly one shape is sent
+per request. Set it with the `/model` dialog's `thinking style` field or
+`/model style <none|openai|nested|chat_template>`.
 
 **In-TUI settings dialogs:** `/model` opens a prefilled persona-style form
-for the local endpoint, model id and thinking mode; Enter applies it through
+for the local endpoint, model id, thinking mode and thinking style; Enter
+applies it through
 `WorkerCommand::SetModel` (which saves `models.yaml`), Esc cancels. `/persona`
 opens the full two-page profile form (user profile + pixy persona, prefilled
 from `persona.yaml`); Enter commits it to `persona.yaml`, Esc cancels.
@@ -577,9 +587,15 @@ aspirational.
   `~/.pixy/compaction-<ts>.jsonl`, and every compaction is journaled to
   `~/.pixy/compactions.jsonl` — both next to the session transcript.
 - Tombstones replace stale `TOOL_RESULT` content with an honest mask and
-  never remove messages, so tool-call pairing stays intact; compaction
-  rewrites only the in-memory message list — the session file on disk keeps
-  the full history.
+  never remove messages, so tool-call pairing stays intact. Compaction
+  rewrites the in-memory message list *and* appends a
+  `compaction_checkpoint` record to the session transcript carrying the
+  compacted context. `Session::load` replays from the latest checkpoint, so a
+  `/sessions` restore continues from the compacted context instead of the
+  superseded history (which would re-seed the system prompt and pay for
+  another summarizer round). The raw pre-compaction lines stay on disk for
+  audit, and the checkpoint record is excluded from the picker's message
+  count.
 - `bash` tool runs `bash -c` with **no sandboxing** — that's intended for a
   local single-user harness; don't add confirmation dialogs without asking
   the user. The working directory persists across calls (a trailing `pwd`
@@ -642,7 +658,7 @@ cell-accurate `visual_rows()`, the slash-command palette + Tab completion for
 ergonomics contracts (gutters, read-before-mutation guards, fail-closed edits,
 bounded bash, `jobs` tool — see Tool Ergonomics), mouse-drag transcript
 selection with highlight + clipboard copy, workdir-scoped session storage +
-the `/sessions` resume picker, the inline test suite (492 tests), and the
+the `/sessions` resume picker, the inline test suite (498 tests), and the
 layered context-compaction pipeline (hysteresis trigger, tombstone
 pruning, anchored 8-section summary with sticky carry-forward, archive +
 journal).

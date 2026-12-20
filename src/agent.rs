@@ -1855,6 +1855,7 @@ mod tests {
             base_url: String::new(),
             model: String::new(),
             thinking: Default::default(),
+            thinking_style: Default::default(),
             vision: Default::default(),
             model_supports_images: false,
             vision_probe: None,

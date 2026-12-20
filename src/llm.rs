@@ -20,7 +20,7 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 use crate::config::Config;
-use crate::models::{normalize_base_url, ModelConfig, ThinkingMode};
+use crate::models::{normalize_base_url, ModelConfig, ThinkingMode, ThinkingStyle};
 
 /// Thin client over an OpenAI-compatible /chat/completions endpoint.
 pub struct LlmClient {
@@ -54,6 +54,7 @@ impl LlmClient {
         self.config.model = cfg.model.trim().to_string();
         self.config.thinking = cfg.thinking;
         self.config.vision = cfg.vision;
+        self.config.thinking_style = cfg.thinking_style;
         // A new model invalidates any earlier probe result; the worker
         // re-probes right after and refreshes via set_vision_probe.
         self.config.vision_probe = None;
@@ -162,7 +163,7 @@ impl LlmClient {
             "stream": true,
             "temperature": 0.7,
         });
-        apply_thinking_mode(&mut body, self.config.thinking);
+        apply_thinking_mode(&mut body, self.config.thinking, self.config.thinking_style);
 
         let response = tokio::time::timeout(
             RESPONSE_HEADER_TIMEOUT,
@@ -273,18 +274,27 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
     }
 }
 
-/// Apply thinking/reasoning mode to the request body for OpenAI-compatible
-/// local servers. Only add fields when a mode is explicitly selected to avoid
-/// breaking servers that reject unknown parameters.
-fn apply_thinking_mode(body: &mut Value, mode: ThinkingMode) {
+/// Apply thinking/reasoning mode to the request body, in the one request shape
+/// the configured backend expects.
+///
+/// M10: this used to set `reasoning_effort`, a nested `reasoning` object *and*
+/// llama.cpp's `chat_template_kwargs` in the same request. The comment claimed
+/// that avoided breaking servers rejecting unknown parameters; sending three
+/// vendor-specific shapes does the opposite — any server that validates its body
+/// rejects the request outright. The style is now explicit (`thinking_style` in
+/// `models.yaml`), and `ThinkingStyle::None` sends nothing at all.
+fn apply_thinking_mode(body: &mut Value, mode: ThinkingMode, style: ThinkingStyle) {
     let Some(effort) = mode.reasoning_effort() else {
         return;
     };
-    body["reasoning_effort"] = json!(effort);
-    // Some backends use a nested `reasoning` object.
-    body["reasoning"] = json!({"effort": effort});
-    // llama.cpp-compatible servers accept this toggle.
-    body["chat_template_kwargs"] = json!({"enable_thinking": true});
+    match style {
+        ThinkingStyle::None => {}
+        ThinkingStyle::OpenAi => body["reasoning_effort"] = json!(effort),
+        ThinkingStyle::Nested => body["reasoning"] = json!({"effort": effort}),
+        ThinkingStyle::ChatTemplate => {
+            body["chat_template_kwargs"] = json!({"enable_thinking": true});
+        }
+    }
 }
 
 /// Best-effort: infer whether a model supports image/vision inputs from /models metadata.
@@ -1042,10 +1052,10 @@ fn json_object_in(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        absorb_sse_delta, extract_tool_call, human_size, json_object_in, parse_context_window,
-        parse_model_supports_images, salvage_live_tool_call, split_tool_block, take_complete_lines,
-        text_without_tool_call, tool_args_summary_of, Config, LlmClient, SseDelta, WRAPPER_CLOSE,
-        WRAPPER_OPEN,
+        absorb_sse_delta, apply_thinking_mode, extract_tool_call, human_size, json_object_in,
+        parse_context_window, parse_model_supports_images, salvage_live_tool_call,
+        split_tool_block, take_complete_lines, text_without_tool_call, tool_args_summary_of,
+        Config, LlmClient, SseDelta, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1575,6 +1585,7 @@ mod tests {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
             model: "qwen4-35b-a3b-ud-iq4_xs".to_string(),
             thinking: crate::models::ThinkingMode::Off,
+            thinking_style: Default::default(),
             vision: crate::models::VisionMode::Auto,
             model_supports_images: false,
             vision_probe: None,
@@ -1589,6 +1600,91 @@ mod tests {
         let ctx = client.fetch_context_window().await;
         eprintln!("live context window: {ctx:?}");
         assert_eq!(ctx, Some(131_072));
+    }
+
+    /// M10: a request carries exactly one reasoning shape. Sending `reasoning_effort`,
+    /// a nested `reasoning` object and llama.cpp's `chat_template_kwargs` together
+    /// made the request unsendable to any server that validates its body — the
+    /// opposite of "compatible".
+    #[test]
+    fn thinking_mode_sends_exactly_one_backend_shape() {
+        for style in [
+            crate::models::ThinkingStyle::OpenAi,
+            crate::models::ThinkingStyle::Nested,
+            crate::models::ThinkingStyle::ChatTemplate,
+        ] {
+            let mut body = json!({"model": "m", "messages": []});
+            apply_thinking_mode(&mut body, crate::models::ThinkingMode::High, style);
+
+            let reasoning_fields = [
+                body.get("reasoning_effort").is_some(),
+                body.get("reasoning").is_some(),
+                body.get("chat_template_kwargs").is_some(),
+            ];
+            assert_eq!(
+                reasoning_fields.iter().filter(|present| **present).count(),
+                1,
+                "{style:?} must send one shape: {body}"
+            );
+        }
+    }
+
+    /// The default style sends nothing at all, which is the only shape every
+    /// OpenAI-compatible server accepts — including the strict ones that reject
+    /// unknown parameters.
+    #[test]
+    fn the_default_thinking_style_sends_no_reasoning_field() {
+        let mut body = json!({"model": "m"});
+        apply_thinking_mode(
+            &mut body,
+            crate::models::ThinkingMode::ExtraHigh,
+            Default::default(),
+        );
+        assert_eq!(body, json!({"model": "m"}));
+
+        // `Off` sends nothing under any style, too.
+        for style in [
+            crate::models::ThinkingStyle::None,
+            crate::models::ThinkingStyle::OpenAi,
+            crate::models::ThinkingStyle::Nested,
+            crate::models::ThinkingStyle::ChatTemplate,
+        ] {
+            let mut body = json!({"model": "m"});
+            apply_thinking_mode(&mut body, crate::models::ThinkingMode::Off, style);
+            assert_eq!(body, json!({"model": "m"}), "off under {style:?}");
+        }
+    }
+
+    /// The selected shape actually carries the selected effort, so a style is a
+    /// transport detail and never silently changes the model's reasoning level.
+    #[test]
+    fn each_style_carries_the_selected_effort() {
+        let mut flat = json!({});
+        apply_thinking_mode(
+            &mut flat,
+            crate::models::ThinkingMode::Medium,
+            crate::models::ThinkingStyle::OpenAi,
+        );
+        assert_eq!(flat["reasoning_effort"], json!("medium"));
+
+        let mut nested = json!({});
+        apply_thinking_mode(
+            &mut nested,
+            crate::models::ThinkingMode::Low,
+            crate::models::ThinkingStyle::Nested,
+        );
+        assert_eq!(nested["reasoning"], json!({"effort": "low"}));
+
+        let mut template = json!({});
+        apply_thinking_mode(
+            &mut template,
+            crate::models::ThinkingMode::High,
+            crate::models::ThinkingStyle::ChatTemplate,
+        );
+        assert_eq!(
+            template["chat_template_kwargs"],
+            json!({"enable_thinking": true})
+        );
     }
 
     #[tokio::test]

@@ -27,11 +27,11 @@ cargo build --release
 - **Tools**: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (Tor), `draw_picture`, `view_image` (image-capable models only).
 - **Safety/ergonomics**: read-before-overwrite/edit guards, fail-closed edits, bounded tool output with truncation markers, atomic file writes, persistent bash cwd, background jobs.
 - **No artificial tool-round limit**: the loop runs until the model returns a final answer, the user cancels, or an error occurs. `LoopGuard` is not a round cap — it detects repeated no-progress cycles (the same tool call plus result) and stops those, so a stuck loop cannot spin forever.
-- **Sessions**: append-only JSONL transcripts under `~/.pixy/sessions/`, scoped by working directory. The TUI `/sessions` picker restores sessions for the current folder.
+- **Sessions**: append-only JSONL transcripts under `~/.pixy/sessions/`, scoped by working directory. The TUI `/sessions` picker restores sessions for the current folder. Compaction appends a checkpoint record, so a restore continues from the compacted context instead of re-summarizing the superseded history.
 - **Context management**: layered compaction (archive-first, stale tool-result tombstones, anchored summary with contract check + fallback, compaction journal) instead of naive message dropping.
 - **Memory**: `remember` stores durable facts in `~/.pixy/memory.jsonl`; recent facts are injected into the system prompt at session start.
 - **Planning mode**: `/plan on|off|status` injects a transient PLAN.md reminder into model calls.
-- **Local model config**: `~/.pixy/models.yaml` stores local endpoint/model/thinking/vision settings. The harness enforces local loopback endpoints.
+- **Local model config**: `~/.pixy/models.yaml` stores local endpoint/model/thinking/thinking-style/vision settings. The harness enforces local loopback endpoints. `thinking_style` picks the one request shape your backend expects (`none`, `openai`, `nested`, `chat_template`) instead of sending all three at once.
 
 ## TUI
 
@@ -49,6 +49,8 @@ Launching without a message opens a ratatui chat interface with markdown renderi
 | `Ctrl+C` | quit |
 
 Useful commands: `/help`, `/model`, `/themes`, `/sessions`, `/plan on|off|status`, `/clear`, `/quit`.
+
+`/model style <none|openai|nested|chat_template>` sets the reasoning request shape for your backend. The default `none` sends no reasoning field at all, which every OpenAI-compatible server accepts.
 
 ## Configuration
 

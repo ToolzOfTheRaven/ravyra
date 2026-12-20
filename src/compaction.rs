@@ -922,6 +922,16 @@ where
     if let Err(error) = journal_event(transcript, &archive_path, tokens_freed, llm_summary, &note) {
         eprintln!("compaction journal write failed: {error:#}");
     }
+    // M8: checkpoint the compacted working context into the append-only log.
+    // Rewriting only the in-memory list meant every restore re-loaded the
+    // superseded history and paid for another summarizer round. Failure here is
+    // not fatal: the context is already compacted in memory and the raw log is
+    // untouched, so the next compaction just writes a newer checkpoint.
+    if let Err(error) =
+        crate::session::append_checkpoint(transcript, messages, &archive_path, tokens_freed)
+    {
+        eprintln!("compaction checkpoint write failed: {error:#}");
+    }
     Ok(CompactionOutcome { tokens_freed, note })
 }
 
@@ -1988,6 +1998,55 @@ mod tests {
             messages.iter().any(is_summary_message),
             "the rewritten session survives a journal failure"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// M8: compaction used to rewrite only the in-memory message list, so a
+    /// restore re-loaded the superseded history and paid for another summarizer
+    /// round. The checkpoint appended to the transcript must carry exactly the
+    /// compacted context, and the raw pre-compaction lines must stay for audit.
+    #[tokio::test]
+    async fn compaction_checkpoints_the_compacted_context_into_the_transcript() {
+        let dir = scratch_dir("checkpoint");
+        let transcript = dir.join("session-x.jsonl");
+        let mut raw = padded_conversation(30);
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        let outcome = compact_session(
+            &mut SessionView {
+                transcript_path: &transcript,
+                messages: &mut raw,
+            },
+            &policy,
+            |_prompt: String| async { Ok(valid_summary()) },
+        )
+        .await
+        .unwrap();
+
+        let records = read_jsonl(&transcript);
+        let checkpoints: Vec<&Value> = records
+            .iter()
+            .filter(|record| record["type"].as_str() == Some(crate::session::CHECKPOINT_TYPE))
+            .collect();
+        assert_eq!(
+            checkpoints.len(),
+            1,
+            "exactly one checkpoint per compaction"
+        );
+        let checkpoint = checkpoints[0];
+        let stored = checkpoint["messages"]
+            .as_array()
+            .expect("checkpoint messages");
+        assert_eq!(
+            stored.len(),
+            raw.len(),
+            "the checkpoint is the compacted context"
+        );
+        assert_eq!(stored[0]["role"], json!("system"));
+        assert!(stored.iter().any(is_summary_message));
+        assert_eq!(checkpoint["tokens_freed"], json!(outcome.tokens_freed));
+        // The archive still holds the full pre-compaction state (R5).
+        let archive = read_jsonl(Path::new(checkpoint["archive"].as_str().unwrap()));
+        assert_eq!(archive.len(), 61);
         std::fs::remove_dir_all(&dir).ok();
     }
 
