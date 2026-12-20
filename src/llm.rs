@@ -185,7 +185,13 @@ impl LlmClient {
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        // M2: raw bytes, not a `String`. `bytes_stream()` yields arbitrary HTTP
+        // frame boundaries, so decoding each chunk on its own turns one
+        // multi-byte character split across two chunks into two U+FFFD — in the
+        // visible reply, the transcript and tool arguments. Newlines are ASCII,
+        // so a character can never straddle a *line* boundary: buffering bytes
+        // and decoding only complete lines keeps every character whole.
+        let mut buffer: Vec<u8> = Vec::new();
         let mut full = String::new();
         let mut reasoning_open = false;
 
@@ -206,12 +212,10 @@ impl LlmClient {
                 Ok(None) => break, // stream ended (EOF)
                 Ok(Some(chunk)) => {
                     let chunk = chunk.context("reading stream chunk")?;
-                    buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    buffer.extend_from_slice(&chunk);
 
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].trim().to_string();
-                        buffer.drain(..=pos);
-                        if let Some(delta) = parse_sse_delta(&line) {
+                    for line in take_complete_lines(&mut buffer) {
+                        if let Some(delta) = parse_sse_delta(line.trim()) {
                             absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
                         }
                     }
@@ -221,8 +225,9 @@ impl LlmClient {
         // A server may close the stream without a final newline. Dropping the
         // tail of the buffer would lose the last content chunk from both the
         // visible reply and the persisted context.
-        if !buffer.trim().is_empty() {
-            if let Some(delta) = parse_sse_delta(buffer.trim()) {
+        if !buffer.is_empty() {
+            let tail = String::from_utf8_lossy(&buffer).trim().to_string();
+            if let Some(delta) = parse_sse_delta(&tail) {
                 absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
             }
         }
@@ -237,6 +242,25 @@ impl LlmClient {
             content: full,
         })
     }
+}
+
+/// Decode and consume every complete line in `buffer`, leaving any trailing
+/// partial line (and any incomplete multi-byte character at its end) for the
+/// next chunk.
+fn take_complete_lines(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, byte) in buffer.iter().enumerate() {
+        if *byte == b'\n' {
+            // A line ends on an ASCII newline, so its bytes are either valid
+            // UTF-8 or genuinely truncated — never a character split in half by
+            // a chunk boundary.
+            lines.push(String::from_utf8_lossy(&buffer[start..index]).into_owned());
+            start = index + 1;
+        }
+    }
+    buffer.drain(..start);
+    lines
 }
 
 /// Resolve when `cancel` is set. An `AtomicBool` can only be *polled*, so
@@ -1012,7 +1036,7 @@ fn json_object_in(text: &str) -> Option<&str> {
 mod tests {
     use super::{
         absorb_sse_delta, extract_tool_call, human_size, json_object_in, parse_context_window,
-        parse_model_supports_images, salvage_live_tool_call, split_tool_block,
+        parse_model_supports_images, salvage_live_tool_call, split_tool_block, take_complete_lines,
         text_without_tool_call, tool_args_summary_of, Config, LlmClient, SseDelta, WRAPPER_CLOSE,
         WRAPPER_OPEN,
     };
@@ -1020,6 +1044,70 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// M2: a multi-byte character split across two HTTP chunks must survive.
+    /// Decoding each chunk on its own used to replace both halves with U+FFFD.
+    #[test]
+    fn sse_chunk_split_multibyte_character_is_not_corrupted() {
+        let line = "data: {\"delta\":{\"content\":\"\u{2665} \u{4f60}\u{597d}\"}}\n";
+        let bytes = line.as_bytes();
+        // Cut inside the first byte of a multi-byte character, as a real HTTP
+        // frame boundary would.
+        let cut = bytes
+            .iter()
+            .position(|byte| *byte == 0xe2)
+            .expect("multibyte");
+        let chunks: Vec<&[u8]> = vec![
+            &bytes[..cut + 1],
+            &bytes[cut + 1..cut + 2],
+            &bytes[cut + 2..],
+        ];
+
+        let mut buffer = Vec::new();
+        let mut decoded = Vec::new();
+        for chunk in chunks {
+            buffer.extend_from_slice(chunk);
+            decoded.append(&mut take_complete_lines(&mut buffer));
+        }
+
+        assert_eq!(
+            decoded,
+            vec![line.trim().to_string()],
+            "the split stays whole"
+        );
+        assert!(buffer.is_empty(), "the whole line was consumed");
+    }
+
+    /// A line arriving in pieces is only reported once its newline shows up;
+    /// the partial tail stays buffered for the next chunk.
+    #[test]
+    fn take_complete_lines_holds_a_partial_line_back() {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"data: {\"a\":");
+        assert!(take_complete_lines(&mut buffer).is_empty());
+        assert_eq!(buffer, b"data: {\"a\":");
+
+        buffer.extend_from_slice(b"1}\nsecond\n");
+        let lines = take_complete_lines(&mut buffer);
+        assert_eq!(
+            lines,
+            vec!["data: {\"a\":1}".to_string(), "second".to_string()]
+        );
+        assert!(buffer.is_empty());
+    }
+
+    /// Byte-by-byte delivery: the worst case for chunk-boundary corruption.
+    #[test]
+    fn take_complete_lines_reassembles_a_one_byte_at_a_time_stream() {
+        let payload = "data: \u{4e2d}\u{6587} emoji end\n";
+        let mut buffer = Vec::new();
+        let mut lines = Vec::new();
+        for byte in payload.bytes() {
+            buffer.push(byte);
+            lines.append(&mut take_complete_lines(&mut buffer));
+        }
+        assert_eq!(lines, vec!["data: \u{4e2d}\u{6587} emoji end".to_string()]);
+    }
 
     #[test]
     fn strips_every_closed_tool_block() {

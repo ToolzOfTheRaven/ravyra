@@ -455,6 +455,11 @@ impl Worker {
         // … and the cancel flag. A fresh context builds its own flag; handing it
         // the worker's keeps Esc able to kill a running command after a restore.
         let cancel = self.cancel.clone();
+        // M1: the old context owns real OS resources — background children and
+        // the loopback SOCKS listener. Dropping it kills neither, so tear it
+        // down explicitly before replacing it, or repeated restores accumulate
+        // reparented jobs and orphaned ports.
+        self.tools.release_session();
         self.tools = ToolContext::new(self.tools.config.clone());
         self.tools.set_cancel(cancel);
         if let Some(tor) = tor {
@@ -2076,6 +2081,55 @@ mod tests {
         std::fs::write(&path, vec![0u8; (MAX_IMAGE_BYTES as usize) + 1]).unwrap();
         let err = build_user_message("x", &[path]).unwrap_err().to_string();
         assert!(err.contains("too large"));
+    }
+
+    /// M1: a restore must tear down the outgoing context's OS resources.
+    /// Dropping a `Child` does not kill the process, so without an explicit
+    /// teardown every `/sessions` switch leaves a job reparented to init.
+    #[test]
+    fn restoring_session_reaps_jobs_and_stops_relay() {
+        let (config, _dir) = temp_config();
+        let (events, _received) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: CompactionGate::default(),
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+        };
+
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawning the background job");
+        let pid = child.id();
+        worker.tools.jobs.insert(
+            "job-1".to_string(),
+            tools::JobRecord {
+                command: "sleep 30".to_string(),
+                child,
+                out_path: _dir.join("job-1.out"),
+            },
+        );
+
+        let mut restored = Session::new(&config).unwrap();
+        restored.push("user", "switch me").unwrap();
+        worker.restore_session(restored);
+
+        assert!(worker.tools.jobs.is_empty(), "the old job registry is gone");
+        // Give the signal a moment to land, then confirm the process is dead.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success()),
+            "job {pid} must not survive the restore"
+        );
     }
 
     /// A mislabeled file must be sent with the MIME its *bytes* claim

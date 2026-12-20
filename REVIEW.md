@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 and m1–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1 and M2 are fixed too; M3–M12 and m1–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -26,7 +26,7 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 
 | Check | Result after remediation |
 |---|---|
-| `cargo test --bin pixy` | `482 passed; 0 failed; 4 ignored` (486 tests total) |
+| `cargo test --bin pixy` | `486 passed; 0 failed; 4 ignored` (490 tests total) |
 | `cargo clippy --bin pixy --all-targets` | clean |
 | `cargo fmt --check` | clean |
 
@@ -35,6 +35,11 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 | B1 — attachment span panic / swallowed prose | **Fixed** | 5 added |
 | B2 — Esc does not cancel an in-flight turn | **Fixed** | 2 added |
 | B3 — Tor bootstrap failure aborts startup | **Fixed** | 5 added |
+
+| Major | Status | Regression tests |
+|---|---|---|
+| M1 — session restore leaks jobs and the SOCKS relay | **Fixed** | 1 added |
+| M2 — streamed UTF-8 decoded per arbitrary chunk | **Fixed** | 3 added |
 
 Verified end to end on the built binary: `pixy --no-internet "hi"` starts in Offline Mode with no probe and no Tor bootstrap, and still answers. `--no-internet=true` and `PIXY_OFFLINE=true` behave identically.
 
@@ -249,7 +254,11 @@ The user gets no harness at all — not even offline file editing or local-model
 
 ### M1 — Session restore leaks background jobs and the SOCKS relay
 
-**Evidence:** `src/agent.rs:382-405`, `src/tools/mod.rs:71-95`, `src/tools/mod.rs:207-249`, `src/tools/internet/socks.rs:61-86`.
+**Status: FIXED.** `ToolContext::release_session()` reaps every background job and stops the relay while leaving the agent-owned pieces (Tor client, cancel flag, drawing store) intact. `restore_session()` calls it before replacing the context, so repeated `/sessions` switches no longer accumulate reparented jobs or orphaned loopback listeners. `stop_relay()` is now a named method shared by `shutdown()` and `release_session()`, keeping the "relay stops before the client it relays through" ordering in one place.
+
+**Test:** `restoring_session_reaps_jobs_and_stops_relay`.
+
+**Evidence:** `src/agent.rs:452-467`, `src/tools/mod.rs:221-252`, `src/tools/internet/socks.rs:61-86`.
 
 `restore_session()` takes the Tor client, then replaces the entire `ToolContext` with a new one. It intentionally keeps Tor and the cancel flag, but it never calls `shutdown_jobs()` or stops `tor_proxy`. Dropping a `tokio::process::Child` does not kill the process, and the relay handle has no `Drop` implementation.
 
@@ -261,7 +270,11 @@ Repeated `/sessions` restores can therefore leave background jobs reparented to 
 
 ### M2 — Streamed UTF-8 is decoded per arbitrary chunk
 
-**Evidence:** `src/llm.rs:187-217`.
+**Status: FIXED.** `chat_stream` buffers raw bytes in a `Vec<u8>` and decodes only complete lines through `take_complete_lines()`. Newlines are ASCII, so a multi-byte character can never straddle a *line* boundary — the corruption came from decoding at *chunk* boundaries. The tail after EOF is still lossy-decoded, so a server that closes without a final newline keeps its last chunk.
+
+**Tests:** `sse_chunk_split_multibyte_character_is_not_corrupted`, `take_complete_lines_holds_a_partial_line_back`, `take_complete_lines_reassembles_a_one_byte_at_a_time_stream`.
+
+**Evidence:** `src/llm.rs:187-228`, `src/llm.rs:242-266`.
 
 `bytes_stream()` yields arbitrary HTTP frame chunks. Each chunk is independently passed through `String::from_utf8_lossy`. If a multi-byte character straddles a boundary, both halves become U+FFFD. The corruption enters `full`, streamed `UiEvent::Delta`s, the persisted transcript, and potentially tool arguments such as `write` content.
 
@@ -432,13 +445,13 @@ For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`
 
 ### P1 — Correctness, security, and cost
 
-1. **M2:** incremental UTF-8 SSE decoding.
+1. ~~**M2:** incremental UTF-8 SSE decoding.~~ — done, 3 tests.
 2. **M3:** never drop a user turn on attachment errors.
 3. **M4:** stop borrowing vision capability from unrelated models.
 4. **M5:** invert the temp-file age check correctly.
 5. **M6:** canonicalize the longest existing ancestor before accepting non-existent targets.
 6. **M7:** bound background-job output reads.
-7. **M1:** explicit teardown on session restore.
+7. ~~**M1:** explicit teardown on session restore.~~ — done, 1 test.
 8. **M9:** sync `AGENTS.md` and `README.md` with current behavior.
 
 ### P2 — Architecture hardening
@@ -467,8 +480,8 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 - `two_image_markers_on_one_line_do_not_panic_and_preserve_prose` ✅
 - `esc_sets_shared_cancel_during_stream_and_before_mutation` ✅
 - `tor_bootstrap_failure_degrades_to_offline_mode` ✅
-- `restoring_session_reaps_jobs_and_stops_relay`
-- `sse_chunk_split_multibyte_character_is_not_corrupted`
+- `restoring_session_reaps_jobs_and_stops_relay` ✅
+- `sse_chunk_split_multibyte_character_is_not_corrupted` ✅
 - `image_validation_failure_still_persists_user_text`
 - `vision_probe_does_not_borrow_first_model_capability`
 - `fresh_full_output_file_survives_pruning`

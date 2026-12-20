@@ -222,15 +222,33 @@ impl ToolContext {
     /// agent shutdown. Idempotent, so every exit path can call it safely.
     pub fn shutdown(&mut self) {
         self.shutdown_jobs();
-        // Stop the relay before dropping the client it relays through: a
-        // listener outliving its Tor client would answer CONNECTs that can
-        // only fail.
-        if let Some(proxy) = self.tor_proxy.take() {
-            proxy.stop();
-        }
+        self.stop_relay();
         if self.take_tor().is_some() {
             internet::tor::mark_closed();
         }
+    }
+
+    /// Stop the loopback SOCKS relay, leaving the Tor connection alive.
+    ///
+    /// Order matters: a listener outliving its Tor client would answer
+    /// CONNECTs that can only fail, so the relay always goes first.
+    pub fn stop_relay(&mut self) {
+        if let Some(proxy) = self.tor_proxy.take() {
+            proxy.stop();
+        }
+    }
+
+    /// Release the resources that belong to *this* session while keeping the
+    /// agent-owned pieces (Tor client, cancel flag, drawing store) intact.
+    ///
+    /// Dropping a `ToolContext` is not enough: dropping a
+    /// `tokio::process::Child` does not kill the process, and the relay handle
+    /// has no `Drop` impl. Without an explicit teardown, every `/sessions`
+    /// restore leaves background jobs reparented to init and orphaned
+    /// loopback listeners holding ports.
+    pub fn release_session(&mut self) {
+        self.shutdown_jobs();
+        self.stop_relay();
     }
 
     /// True when a `read` call succeeded on this path during this session.
