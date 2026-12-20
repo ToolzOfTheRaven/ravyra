@@ -121,7 +121,7 @@ pub fn combine(
 /// Two fades longer than the mix would leave no audible middle at all, so they
 /// are scaled down proportionally and the release is padded back to the last
 /// frame — the mix still ends at zero, it just does so sooner.
-fn fit_fade_frames(
+pub(super) fn fit_fade_frames(
     fade_in: f64,
     fade_out: f64,
     total: usize,
