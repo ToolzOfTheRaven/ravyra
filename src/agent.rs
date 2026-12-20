@@ -48,22 +48,79 @@ pub enum WorkerCommand {
 
 /// Run one conversation: single message (one-shot) or interactive TUI.
 ///
-/// The very first check is whether the machine can reach the internet. When
-/// offline we skip Tor entirely (the side panel shows Offline Mode) and every
-/// tool except `internet` still works. When online, one Tor client is
-/// bootstrapped here, owned by the tool context until shutdown; a bootstrap
-/// failure aborts startup.
+/// Startup establishes the shared Tor client, but never at the cost of the
+/// whole harness: `--no-internet` skips it, no reachability means Offline
+/// Mode, and a Tor bootstrap failure also degrades to Offline Mode. Only the
+/// `internet` tool is unavailable in those cases — file editing and local-model
+/// chat keep working.
 pub async fn run(config: Config) -> Result<()> {
     let mut ctx = tools::ToolContext::new(config.clone());
-    if tools::internet::internet_available().await {
-        ctx.set_tor(tools::internet::tor::bootstrap(&config.home).await?);
-    } else {
-        tools::internet::set_offline();
-        eprintln!("pixy: no internet connection detected — Offline Mode (Tor disabled)");
-    }
+    setup_internet(&config, &mut ctx).await;
     match config.initial_message.clone() {
         Some(message) => one_shot(config, ctx, message).await,
         None => crate::tui::run_tui(config, ctx).await,
+    }
+}
+
+/// Outcome of the startup internet decision.
+#[derive(Debug, PartialEq, Eq)]
+enum InternetOutcome {
+    /// Tor is up; the `internet` tool works.
+    Ready,
+    /// Tor is unavailable; the harness continues in Offline Mode with this
+    /// reason shown in the side panel.
+    Offline(String),
+}
+
+/// Decide what startup does about the internet. Pure so the degradation policy
+/// is testable without a network: a blocked Tor network must never cost the
+/// user the harness (Review B3).
+fn classify_internet_start(
+    offline_flag: bool,
+    reachable: bool,
+    bootstrap: Result<(), String>,
+) -> InternetOutcome {
+    if offline_flag {
+        return InternetOutcome::Offline("Offline Mode — disabled by --no-internet".to_string());
+    }
+    if !reachable {
+        // Shared with the side-panel state, so the startup log and the UI can
+        // never disagree about why Tor is off.
+        return InternetOutcome::Offline(tools::internet::OFFLINE_NO_CONNECTION.to_string());
+    }
+    match bootstrap {
+        Ok(()) => InternetOutcome::Ready,
+        Err(error) => InternetOutcome::Offline(format!(
+            "Offline Mode — Tor unavailable: {error}. The `internet` tool is disabled; \
+             restart pixy to retry."
+        )),
+    }
+}
+
+/// Establish the shared Tor client, degrading to Offline Mode on any failure.
+async fn setup_internet(config: &Config, ctx: &mut ToolContext) {
+    // Skip the probe entirely when the user asked for offline: no TCP connects,
+    // no Tor bootstrap, no startup delay.
+    let reachable = !config.offline && tools::internet::internet_available().await;
+    // Only attempt bootstrap when the probe says the machine is online; the
+    // result is folded into the same pure decision as the other cases.
+    let bootstrap = if reachable {
+        match tools::internet::tor::bootstrap(&config.home).await {
+            Ok(client) => {
+                ctx.set_tor(client);
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    } else {
+        Ok(())
+    };
+    match classify_internet_start(config.offline, reachable, bootstrap) {
+        InternetOutcome::Ready => {}
+        InternetOutcome::Offline(reason) => {
+            tools::internet::set_offline_reason(reason.clone());
+            eprintln!("pixy: {reason}");
+        }
     }
 }
 
@@ -1323,9 +1380,12 @@ fn parse_user_attachments(text: &str) -> (String, Vec<String>) {
             let (candidate, consumed) = marker_path(&line[at + 1..]);
             if !candidate.is_empty() && looks_like_image_path(&candidate) {
                 candidates.push(candidate);
-                // Claim exactly the marker plus its path, so any prose after
-                // it stays part of the message.
-                claimed.push((line_start, line_start + at + 1 + consumed));
+                // Claim exactly the marker plus its path, so any prose before
+                // and after it stays part of the message. The span starts at
+                // the `@` itself: starting at `line_start` made two markers on
+                // one line share an origin, and the second removal then sliced
+                // `text[end1..line_start]` — start past end — which panicked.
+                claimed.push((at, at + 1 + consumed));
             }
             // A `@` that is not an image (an email, a mention) claims nothing,
             // so it stays prose and the bare-token pass still sees the region.
@@ -1354,14 +1414,24 @@ fn parse_user_attachments(text: &str) -> (String, Vec<String>) {
     let mut remaining = String::new();
     let mut cursor = 0usize;
     for (start, end) in &claimed {
-        remaining.push_str(&text[cursor..*start]);
+        // Spans are sorted, but they can still overlap (a bare token nested in
+        // a marker span). Never slice backwards: that panics.
+        if *end <= cursor {
+            continue;
+        }
+        let from = (*start).max(cursor);
+        remaining.push_str(&text[cursor..from]);
         cursor = *end;
     }
     remaining.push_str(&text[cursor..]);
-    let cleaned = if remaining.trim().is_empty() {
-        String::new()
-    } else {
+    // Real prose means actual words, not leftover punctuation or a stray
+    // " and ": `compare a.png and @b.png` must reach the model with its
+    // wording, not as a bare "analyze the attached image(s)".
+    let has_prose = remaining.chars().any(char::is_alphanumeric);
+    let cleaned = if has_prose {
         text.to_string()
+    } else {
+        String::new()
     };
 
     let mut unique: Vec<String> = Vec::new();
@@ -1403,9 +1473,25 @@ fn marker_path(raw: &str) -> (String, usize) {
     if let Some((path, consumed)) = longest_image_span(trimmed) {
         return (path, leading + consumed);
     }
-    match trimmed.find(' ') {
-        None => (trimmed.to_string(), raw.len()),
-        Some(space) => (trimmed[..space].to_string(), leading + space),
+    let token = trimmed.find(' ').map_or(trimmed, |space| &trimmed[..space]);
+    let path = trim_path_punct(token);
+    (path.to_string(), leading + path.len())
+}
+
+/// Characters that can trail a path in prose without belonging to it, as a
+/// char predicate so the set needs no escaped literals.
+fn is_path_punct(c: char) -> bool {
+    "\"'()[]{}<>,;:!?".contains(c)
+}
+
+/// Strip trailing prose punctuation from a candidate path, so `(@shot.png)`
+/// and a sentence-final `logo.png.` still resolve to the file.
+fn trim_path_punct(s: &str) -> &str {
+    let trimmed = s.trim_end_matches(is_path_punct);
+    if trimmed.is_empty() {
+        s
+    } else {
+        trimmed
     }
 }
 
@@ -1413,19 +1499,28 @@ fn marker_path(raw: &str) -> (String, usize) {
 /// the last whitespace-delimited word ending in an image extension. Returns
 /// the span and its byte length; `None` when no word qualifies.
 fn longest_image_span(value: &str) -> Option<(String, usize)> {
+    // A later `@` opens the next marker, so this path cannot run past it:
+    // `compare a.png @b.png` must not swallow the second marker into one path.
+    let limit = value.find('@').unwrap_or(value.len());
     // Every candidate end is a whitespace boundary or the end of the value.
-    let mut ends: Vec<usize> = value
+    let mut ends: Vec<usize> = value[..limit]
         .match_indices(char::is_whitespace)
         .map(|(index, _)| index)
         .collect();
-    ends.push(value.len());
+    ends.push(limit);
 
     let mut best: Option<(String, usize)> = None;
     for end in ends {
-        let span = &value[..end];
-        if looks_like_image_path(span.trim_end()) && best.as_ref().is_none_or(|(_, len)| end > *len)
-        {
-            best = Some((span.trim_end().to_string(), end));
+        // Trailing punctuation is not part of the path, so `@a.png),` still
+        // resolves to `a.png`.
+        let path = trim_path_punct(value[..end].trim_end());
+        if path.is_empty() || !looks_like_image_path(path) {
+            continue;
+        }
+        // `path` is a prefix of `value`, so its own length is the consumed
+        // offset — the punctuation stays claimable prose.
+        if best.as_ref().is_none_or(|(_, len)| path.len() > *len) {
+            best = Some((path.to_string(), path.len()));
         }
     }
     best
@@ -1448,13 +1543,20 @@ fn bare_image_tokens(text: &str, claimed: &[(usize, usize)]) -> Vec<(usize, usiz
     for boundary in boundaries {
         if from < boundary {
             let token = &text[from..boundary];
-            if !claimed.iter().any(|(a, b)| from >= *a && boundary <= *b) {
-                let cleaned = token.trim_matches(|c: char| "\"'()[]{}<>,;".contains(c));
-                if looks_like_image_path(cleaned) {
-                    // Span of the cleaned token, so surrounding punctuation
-                    // stays part of the prose rather than being consumed.
-                    let span_start = from + token.find(cleaned).unwrap_or(0);
-                    out.push((span_start, span_start + cleaned.len(), cleaned.to_string()));
+            let cleaned = token.trim_matches(|c: char| "\"'()[]{}<>,;".contains(c));
+            if looks_like_image_path(cleaned) {
+                // Span of the cleaned token, so surrounding punctuation stays
+                // part of the prose rather than being consumed.
+                let span_start = from + token.find(cleaned).unwrap_or(0);
+                let span_end = span_start + cleaned.len();
+                // Skip tokens that *overlap* a claimed marker span. Testing the
+                // whole token for containment let `(@shot.png)` through as a
+                // second candidate for the same file.
+                let claimed_already = claimed
+                    .iter()
+                    .any(|(a, b)| span_start < *b && span_end > *a);
+                if !claimed_already {
+                    out.push((span_start, span_end, cleaned.to_string()));
                 }
             }
         }
@@ -1738,8 +1840,54 @@ mod tests {
             initial_message: None,
             settings: Default::default(),
             persona: Persona::default(),
+            offline: false,
         };
         (config, dir)
+    }
+
+    /// B3: a reachable network plus a failed Tor bootstrap must degrade to
+    /// Offline Mode, never abort startup — corporate and captive networks
+    /// routinely allow ordinary TCP while blocking Tor directory traffic.
+    #[test]
+    fn tor_bootstrap_failure_degrades_to_offline_mode() {
+        let outcome = classify_internet_start(
+            false,
+            true,
+            Err("bootstrapping the embedded Tor client: consensus blocked".to_string()),
+        );
+        let InternetOutcome::Offline(reason) = outcome else {
+            panic!("a bootstrap failure must degrade, not abort: {outcome:?}");
+        };
+        assert!(reason.contains("Offline Mode"), "{reason}");
+        assert!(reason.contains("consensus blocked"), "{reason}");
+        assert!(reason.contains("restart pixy"), "{reason}");
+    }
+
+    /// Reachability is fine and Tor comes up: the `internet` tool works.
+    #[test]
+    fn a_successful_bootstrap_leaves_internet_ready() {
+        assert_eq!(
+            classify_internet_start(false, true, Ok(())),
+            InternetOutcome::Ready
+        );
+    }
+
+    /// No reachability: Offline Mode, harness still starts.
+    #[test]
+    fn no_reachability_is_offline_mode() {
+        let InternetOutcome::Offline(reason) = classify_internet_start(false, false, Ok(())) else {
+            panic!("unreachable network must be Offline Mode");
+        };
+        assert!(reason.contains("no internet connection"), "{reason}");
+    }
+
+    /// `--no-internet` / `PIXY_OFFLINE` wins over everything, with no probe.
+    #[test]
+    fn the_offline_override_skips_the_probe_and_reports_itself() {
+        let InternetOutcome::Offline(reason) = classify_internet_start(true, true, Ok(())) else {
+            panic!("--no-internet must force Offline Mode");
+        };
+        assert!(reason.contains("--no-internet"), "{reason}");
     }
 
     #[test]
@@ -1848,6 +1996,77 @@ mod tests {
         let (text, candidates) = parse_user_attachments(original);
         assert!(candidates.is_empty());
         assert_eq!(text, original);
+    }
+
+    /// B1: two markers on one line used to record spans sharing `line_start`,
+    /// so the second removal sliced start > end and panicked the worker.
+    #[test]
+    fn two_image_markers_on_one_line_do_not_panic_and_preserve_prose() {
+        let (config, dir) = temp_config();
+        std::fs::write(dir.join("a.png"), "x").unwrap();
+        std::fs::write(dir.join("b.png"), "x").unwrap();
+        let (text, candidates) = parse_user_attachments("compare @a.png with @b.png now");
+        assert_eq!(
+            candidates,
+            vec!["a.png".to_string(), "b.png".to_string()],
+            "both markers are found, in order"
+        );
+        let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
+        assert_eq!(resolved.len(), 2);
+        assert!(unresolved.is_empty());
+        assert_eq!(text, "compare @a.png with @b.png now", "prose survives");
+    }
+
+    /// B1's quieter half: prose *before* a marker was swallowed, because the
+    /// claimed span started at the line origin.
+    #[test]
+    fn prose_before_a_marker_is_not_swallowed() {
+        let (config, dir) = temp_config();
+        std::fs::write(dir.join("b.png"), "x").unwrap();
+        let (text, candidates) = parse_user_attachments("compare a.png and @b.png");
+        assert!(candidates.contains(&"b.png".to_string()));
+        let (resolved, _) = resolve_image_paths(&config, &candidates);
+        assert_eq!(resolved, vec![dir.join("b.png")]);
+        // The user's wording must reach the model, not the generic prompt.
+        assert!(
+            !text.trim().is_empty(),
+            "leading prose is preserved, not replaced by the analyze prompt"
+        );
+        assert!(text.contains("compare"), "wording kept: {text:?}");
+    }
+
+    /// A marker glued to punctuation claims only the path itself.
+    #[test]
+    fn marker_adjacent_to_punctuation_claims_only_the_path() {
+        let (config, dir) = temp_config();
+        std::fs::write(dir.join("shot.png"), "x").unwrap();
+        let (text, candidates) = parse_user_attachments("(@shot.png), ok?");
+        assert_eq!(candidates, vec!["shot.png".to_string()]);
+        let (resolved, _) = resolve_image_paths(&config, &candidates);
+        assert_eq!(resolved, vec![dir.join("shot.png")]);
+        assert_eq!(text, "(@shot.png), ok?", "surrounding punctuation stays");
+    }
+
+    /// Multi-byte prose before a marker must not shift the byte spans.
+    #[test]
+    fn cjk_and_emoji_before_a_marker_keep_byte_offsets() {
+        let (config, dir) = temp_config();
+        std::fs::write(dir.join("a.png"), "x").unwrap();
+        std::fs::write(dir.join("b.png"), "x").unwrap();
+        let (text, candidates) = parse_user_attachments("看看这个 ❤️ @a.png 和 @b.png 一样吗");
+        assert_eq!(candidates, vec!["a.png".to_string(), "b.png".to_string()]);
+        let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
+        assert_eq!(resolved.len(), 2);
+        assert!(unresolved.is_empty());
+        assert_eq!(text, "看看这个 ❤️ @a.png 和 @b.png 一样吗");
+    }
+
+    /// A path cannot run past a following `@`, which opens the next marker.
+    #[test]
+    fn marker_path_stops_at_the_next_marker() {
+        let (_config, _dir) = temp_config();
+        let (_, candidates) = parse_user_attachments("@a.png @b.png");
+        assert_eq!(candidates, vec!["a.png".to_string(), "b.png".to_string()]);
     }
 
     #[test]

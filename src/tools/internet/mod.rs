@@ -64,6 +64,19 @@ fn status_cell() -> &'static Mutex<TorStatus> {
     })
 }
 
+/// The reason Offline Mode is active, for user-facing remedies.
+///
+/// Offline has three distinct causes (no reachability, failed bootstrap,
+/// explicit `--no-internet`), so the message is derived from the recorded
+/// state rather than hardcoded to one of them.
+pub fn offline_reason() -> String {
+    let state = tor_status().bootstrap_state;
+    state
+        .strip_prefix("Offline Mode — ")
+        .unwrap_or(&state)
+        .to_string()
+}
+
 /// Returns the current Tor/internet status snapshot for the UI side panel.
 pub fn tor_status() -> TorStatus {
     status_cell()
@@ -88,13 +101,25 @@ pub(crate) fn set_bootstrap_state(state: impl Into<String>, bootstrapped: bool) 
     });
 }
 
-/// Record that the startup probe found no internet: skip Tor entirely and
-/// let the UI show Offline Mode. No stale request stats are shown.
-pub(crate) fn set_offline() {
-    update_status(|s| {
+/// The reason shown when the startup reachability probe found no network.
+///
+/// Shared with `agent::classify_internet_start` so the side panel and the
+/// startup log cannot drift apart.
+pub const OFFLINE_NO_CONNECTION: &str = "Offline Mode — no internet connection";
+
+/// Enter Offline Mode with a specific reason shown in the side panel.
+///
+/// Offline has three causes — no reachability, a failed Tor bootstrap, or an
+/// explicit `--no-internet` — so the reason is carried through rather than
+/// hardcoded, and the harness keeps running in every case (Review B3).
+pub(crate) fn set_offline_reason(reason: impl Into<String>) {
+    let reason = reason.into();
+    // `move` + `clone`: `update_status` takes `FnMut`, so the reason can only
+    // be borrowed by the closure — matching `set_bootstrap_state` above.
+    update_status(move |s| {
         s.offline = true;
         s.bootstrapped = false;
-        s.bootstrap_state = "Offline Mode — no internet connection".to_string();
+        s.bootstrap_state = reason.clone();
         s.last_action.clear();
         s.last_target.clear();
         s.last_result.clear();
@@ -157,8 +182,9 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
     if action == "video" {
         if tor_status().offline {
             let error = anyhow::anyhow!(
-                "Offline Mode — no internet connection was detected at startup, so Tor is \
-                 disabled; reconnect and restart pixy to download video"
+                "Offline Mode — Tor is disabled for this run ({}), so video cannot be \
+                 downloaded; restart pixy to retry the connection",
+                offline_reason()
             );
             note_result(&Err(anyhow::anyhow!(error.to_string())));
             return Err(error);
@@ -412,15 +438,21 @@ mod tests {
     #[test]
     fn tor_status_tracks_startup_offline_and_shutdown() {
         let _guard = STATUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_offline();
+        set_offline_reason(OFFLINE_NO_CONNECTION);
         let status = tor_status();
         assert!(status.offline);
         assert!(!status.bootstrapped);
-        assert_eq!(
-            status.bootstrap_state,
-            "Offline Mode — no internet connection"
-        );
+        assert_eq!(status.bootstrap_state, OFFLINE_NO_CONNECTION);
         assert_eq!(status.requests, 0);
+        // The remedy strips the "Offline Mode — " prefix, leaving the cause.
+        assert_eq!(offline_reason(), "no internet connection");
+
+        // A bootstrap failure is a distinct reason, still Offline Mode.
+        set_offline_reason("Offline Mode — Tor unavailable: consensus blocked");
+        let status = tor_status();
+        assert!(status.offline);
+        assert!(!status.bootstrapped);
+        assert!(status.bootstrap_state.contains("Tor unavailable"));
 
         set_bootstrap_state("bootstrapped (embedded Arti)", true);
         let status = tor_status();

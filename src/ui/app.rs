@@ -4908,6 +4908,7 @@ mod tests {
             initial_message: None,
             settings: crate::settings::Settings::default(),
             persona: crate::persona::Persona::default(),
+            offline: false,
         }
     }
 

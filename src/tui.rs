@@ -306,12 +306,7 @@ async fn event_loop(
                             );
                         }
                         InputAction::Cancel => {
-                            send_command(
-                                &cmd_tx,
-                                WorkerCommand::Cancel,
-                                &mut app,
-                                &mut worker_dead,
-                            );
+                            request_cancel(&cancel, &cmd_tx, &mut app, &mut worker_dead);
                         }
                         InputAction::Quit => should_quit = true,
                         InputAction::None => {}
@@ -424,6 +419,24 @@ fn drain_events(
     (applied, dead)
 }
 
+/// Interrupt the in-flight turn.
+///
+/// The shared flag is set *first*, before the command is queued: the worker is
+/// a single task, so while it awaits a stream or a tool it is not polling
+/// `commands.recv()`. Sending `Cancel` alone therefore left the stream running
+/// until the idle timeout, and `bash`/`write`/`edit` still fired after the user
+/// had pressed Esc. This flag is what the `chat_stream` cancel watcher and the
+/// pre-mutation guard both race, so it must be visible to them immediately.
+fn request_cancel(
+    cancel: &AtomicBool,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCommand>,
+    app: &mut App,
+    worker_dead: &mut bool,
+) {
+    cancel.store(true, Ordering::Relaxed);
+    send_command(cmd_tx, WorkerCommand::Cancel, app, worker_dead);
+}
+
 /// Send a command to the worker. A dead channel means the worker task is
 /// gone: instead of swallowing the `SendError` (which would strand the UI in
 /// `Thinking`), flag the worker dead and surface a visible error note.
@@ -484,6 +497,43 @@ mod tests {
             !app.is_busy(),
             "the error note must unstick the app from Thinking"
         );
+    }
+
+    /// B2: Esc must set the shared cancel flag itself. The worker only drains
+    /// `commands` between turns, so the queued `Cancel` alone cannot stop an
+    /// in-flight stream or a tool that is already running.
+    #[test]
+    fn esc_sets_shared_cancel_during_stream_and_before_mutation() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut app = test_app();
+        let mut dead = false;
+        app.begin_turn();
+
+        request_cancel(&cancel, &tx, &mut app, &mut dead);
+
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "Esc must raise the flag the stream watcher and pre-mutation guard race"
+        );
+        assert!(!dead, "a live worker is not dead");
+        // The command is queued for when the worker reaches its loop.
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Cancel)));
+    }
+
+    /// A cancel on a dead worker still raises the flag and reports death.
+    #[test]
+    fn esc_on_dead_worker_flags_death_and_sets_cancel() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut app = test_app();
+        let mut dead = false;
+        drop(rx);
+
+        request_cancel(&cancel, &tx, &mut app, &mut dead);
+
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(dead);
     }
 
     #[test]
