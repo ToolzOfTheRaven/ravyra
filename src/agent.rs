@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::llm::{tool_args_summary_of, visible_reply, LlmClient};
 use crate::memory;
 use crate::models::{ModelConfig, VisionMode};
+use crate::notify;
 use crate::prompt::system_prompt;
 use crate::session::Session;
 use crate::tools;
@@ -119,7 +120,7 @@ async fn setup_internet(config: &Config, ctx: &mut ToolContext) {
         InternetOutcome::Ready => {}
         InternetOutcome::Offline(reason) => {
             tools::internet::set_offline_reason(reason.clone());
-            eprintln!("pixy: {reason}");
+            notify::note(format!("pixy: {reason}"));
         }
     }
 }
@@ -346,7 +347,7 @@ pub async fn worker(
                 });
             }
             WorkerCommand::RestoreSession(session) => worker.restore_session(session),
-            WorkerCommand::ListModels => match worker.client.fetch_models().await {
+            WorkerCommand::ListModels => match worker.client.fetch_models(&worker.cancel).await {
                 Ok(models) if models.is_empty() => {
                     let _ = worker.events.send(UiEvent::Note(
                         "no models reported by server (GET /models returned empty list)"
@@ -1016,7 +1017,8 @@ async fn compact_if_needed(
             Some(settle_compaction(policy, after, gate, outcome))
         }
         Err(error) => {
-            eprintln!("compaction skipped (pipeline error): {error:#}");
+            // m2: the `CompactionFailed` event is what the user actually reads;
+            // a stderr line here would only smudge the frame being drawn.
             let _ = events.send(UiEvent::CompactionFailed(error.to_string()));
             None
         }
@@ -1039,7 +1041,9 @@ fn settle_compaction(
         return outcome;
     }
     if gate.give_up() {
-        eprintln!("compaction exhausted: still at/above the trigger line after compaction");
+        // m2: the outcome note carries this to the UI; stderr would smudge the
+        // frame it is drawn into.
+        notify::note("compaction exhausted: still at/above the trigger line after compaction");
     }
     CompactionOutcome {
         tokens_freed: outcome.tokens_freed,

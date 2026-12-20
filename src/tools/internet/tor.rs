@@ -28,7 +28,9 @@ static ROTATION_LOCK: Mutex<()> = Mutex::new(());
 /// client is owned by `ToolContext` and closed via [`crate::tools::ToolContext::shutdown`].
 pub async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> {
     super::set_bootstrap_state("bootstrapping (downloading consensus)…", false);
-    eprintln!("pixy: establishing Tor connection (first run can take ~1 minute)…");
+    // m2: through the sink. Pre-TUI this is stderr as before; if a run ever
+    // bootstraps later, it becomes a transcript note instead of frame garbage.
+    crate::notify::note("pixy: establishing Tor connection (first run can take ~1 minute)…");
     let state_dir = home.join("tor-state");
     let cache_dir = home.join("tor-cache");
     std::fs::create_dir_all(&state_dir).context("creating the Tor state directory")?;
@@ -48,7 +50,7 @@ pub async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> 
         }
     };
     super::set_bootstrap_state("bootstrapped (embedded Arti)", true);
-    eprintln!("pixy: Tor connection established");
+    crate::notify::note("pixy: Tor connection established");
     Ok(client)
 }
 
@@ -76,7 +78,9 @@ pub fn isolated(client: &Arc<TorClient<PreferredRuntime>>) -> Arc<TorClient<Pref
     let _guard = ROTATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let rotated = client.isolated_client();
     CIRCUIT_ROTATIONS.fetch_add(1, Ordering::Relaxed);
-    eprintln!("pixy: rotating Tor circuit — new isolation, fresh path");
+    // m2: rotations happen mid-turn, from inside a retry — exactly when the UI
+    // is drawing. stderr here would smudge the transcript.
+    crate::notify::note("pixy: rotating Tor circuit — new isolation, fresh path");
     rotated
 }
 

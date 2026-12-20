@@ -5,6 +5,7 @@ mod llm;
 mod memory;
 mod models;
 mod net;
+mod notify;
 mod persona;
 mod plan;
 mod prompt;

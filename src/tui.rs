@@ -21,6 +21,7 @@ use crate::agent::{self, WorkerCommand};
 use crate::compaction;
 use crate::config::Config;
 use crate::llm::LlmClient;
+use crate::notify;
 use crate::persona::Persona;
 use crate::tools::ToolContext;
 use crate::ui::app::{App, InputAction, UiEvent};
@@ -47,11 +48,22 @@ pub async fn run_tui(config: Config, tools: ToolContext) -> Result<()> {
     let mut config = config;
     ensure_user_profile(&mut terminal, &mut config)?;
     let mut graphics = Graphics::new();
-    let result = event_loop(&mut terminal, config, tools, &mut graphics).await;
+    // m2: the diagnostic channel is built here rather than inside the loop,
+    // because the startup probes already need somewhere to put a note.
+    // `warn_if_vision_unknown` and the internet-offline message both fire
+    // before the worker exists, and both used to write straight to stderr —
+    // into the alternate screen, mid-frame.
+    let (diag_tx, diag_rx) = mpsc::unbounded_channel();
+    notify::set_sink(Some(diag_tx));
+    let result = event_loop(&mut terminal, config, tools, &mut graphics, diag_rx).await;
     // Tear down image layers before leaving the alternate screen; a panic
     // mid-loop is covered by the panic hook's terminal restore.
     graphics.cleanup();
     restore_terminal();
+    // m2: the screen belongs to the shell again, so diagnostics go back to
+    // stderr. Left registered, a late worker note would be sent into a channel
+    // nobody reads and vanish.
+    notify::clear_sink();
     result
 }
 
@@ -139,6 +151,7 @@ async fn event_loop(
     config: Config,
     mut tools: ToolContext,
     graphics: &mut Graphics,
+    mut diag_rx: mpsc::UnboundedReceiver<String>,
 ) -> Result<()> {
     let client = LlmClient::new(config.clone());
 
@@ -207,6 +220,11 @@ async fn event_loop(
 
     while !should_quit {
         if !worker_dead {
+            // m2: diagnostics first, so a note raised by the code that just ran
+            // appears above the events it produced rather than after them.
+            if drain_diagnostics(&mut diag_rx, &mut app) {
+                dirty = true;
+            }
             let (applied, dead) = drain_events(&mut ev_rx, &mut app, graphics);
             worker_dead = dead;
             if applied {
@@ -417,6 +435,24 @@ fn drain_events(
         applied = true;
     }
     (applied, dead)
+}
+
+/// Forward every pending diagnostic into the transcript as a note.
+///
+/// Returns whether anything arrived. m2: this is the only path a worker
+/// diagnostic takes to the screen — stderr would write into the middle of a
+/// ratatui frame.
+///
+/// Drained unconditionally, worker alive or not: a note raised by a tool that
+/// outlived the worker still belongs in the transcript, and dropping it here
+/// would lose the one message that explains why the turn stopped.
+fn drain_diagnostics(rx: &mut mpsc::UnboundedReceiver<String>, app: &mut App) -> bool {
+    let mut applied = false;
+    while let Ok(message) = rx.try_recv() {
+        app.apply_event(UiEvent::Note(message));
+        applied = true;
+    }
+    applied
 }
 
 /// Interrupt the in-flight turn.

@@ -168,7 +168,9 @@ async fn accept_loop(relay: Arc<Relay>, listener: TcpListener) {
                 });
             }
             Err(error) => {
-                eprintln!("pixy: SOCKS5 relay accept loop ended: {error}");
+                // m2: through the sink. The relay task outlives the turn that
+                // started it, so this fires while the TUI is drawing.
+                crate::notify::note(format!("pixy: SOCKS5 relay accept loop ended: {error}"));
                 return;
             }
         }
@@ -347,7 +349,9 @@ async fn relay_failure<S>(stream: &mut S, target: &str, reason: &str) -> Result<
 where
     S: AsyncWrite + Unpin,
 {
-    eprintln!("pixy: SOCKS5 relay refusing {target}: {reason}");
+    // m2: a refusal happens inside a running tool call; stderr would land in
+    // the middle of the frame.
+    crate::notify::note(format!("pixy: SOCKS5 relay refusing {target}: {reason}"));
     let response = reply_bytes(reply::HOST_UNREACHABLE);
     let _ = stream.write_all(&response).await;
     let _ = stream.flush().await;
