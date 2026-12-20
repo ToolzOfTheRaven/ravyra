@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::journal;
 
 /// A bash background job: handle + where its combined output lands.
 pub struct JobRecord {
@@ -458,6 +459,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "bash",
     "jobs",
     "remember",
+    "journal",
     "internet",
     "draw_picture",
     "view_image",
@@ -475,6 +477,7 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "bash" => bash::run_bash(ctx, call).await,
         "jobs" => jobs::run_jobs(ctx, call),
         "remember" => remember(ctx, call),
+        "journal" => journal::run(ctx, call),
         "internet" => internet::run_internet(ctx, call).await,
         "draw_picture" => draw_picture::run(ctx, call),
         "view_image" => view_image::run(ctx, call),
@@ -576,6 +579,7 @@ pub fn tool_schemas(config: &Config) -> Value {
                 "fact": "string, required — concise durable fact to store (max 500 chars)"
             }
         },
+        journal::schema(),
         draw_picture::schema()
     ]);
     // Only advertised to image-capable models (P6: the tool surface should show

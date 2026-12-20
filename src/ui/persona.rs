@@ -69,6 +69,13 @@ pub struct PersonaForm {
     focus: usize,
     /// Transient message shown when a submit was rejected (e.g. empty name).
     error: Option<String>,
+    /// Voice few-shots carried through untouched.
+    ///
+    /// The form has no field for them, so without this a submit would rebuild
+    /// `PixyProfile` from the buffers alone and silently delete every example
+    /// the user hand-wrote into `persona.yaml`. Editing the form must never be
+    /// able to destroy data it does not display.
+    voice_examples: Vec<String>,
 }
 
 impl PersonaForm {
@@ -170,6 +177,7 @@ impl PersonaForm {
             fields,
             focus: 0,
             error: None,
+            voice_examples: pixy.voice_examples.clone(),
         }
     }
 
@@ -316,6 +324,7 @@ impl PersonaForm {
             interests: field_text(9),
             behavior: field_text(10),
             appearance: field_text(11),
+            voice_examples: self.voice_examples.clone(),
         };
         Some(Persona {
             user_name: Some(user_name),
@@ -547,7 +556,7 @@ mod tests {
         next_field(&mut form, 1); // gender
         form.handle_key(KeyCode::Right); // male
         next_field(&mut form, 1);
-        typed(&mut form, "Berlin");
+        typed(&mut form, "Testville");
         next_field(&mut form, 1);
         typed(&mut form, "game dev");
         next_field(&mut form, 1);
@@ -560,7 +569,7 @@ mod tests {
         assert_eq!(persona.user_name.as_deref(), Some("Alex"));
         assert_eq!(persona.user_age, Some(30));
         assert_eq!(persona.user_gender.as_deref(), Some("male"));
-        assert_eq!(persona.user_location.as_deref(), Some("Berlin"));
+        assert_eq!(persona.user_location.as_deref(), Some("Testville"));
         assert_eq!(persona.user_occupation.as_deref(), Some("game dev"));
         assert_eq!(persona.user_interests.as_deref(), Some("synthwave"));
         assert_eq!(persona.pixy, PixyProfile::default());
@@ -576,7 +585,7 @@ mod tests {
         next_field(&mut form, 1);
         form.handle_key(KeyCode::Right); // skip → male
         next_field(&mut form, 1);
-        typed(&mut form, "Berlin");
+        typed(&mut form, "Testville");
         next_field(&mut form, 1);
         typed(&mut form, "neon rain");
         next_field(&mut form, 1);
@@ -589,7 +598,7 @@ mod tests {
         };
         assert_eq!(persona.pixy.age, Some(22));
         assert_eq!(persona.pixy.gender.as_deref(), Some("male"));
-        assert_eq!(persona.pixy.location.as_deref(), Some("Berlin"));
+        assert_eq!(persona.pixy.location.as_deref(), Some("Testville"));
         assert_eq!(persona.pixy.interests.as_deref(), Some("neon rain"));
         assert_eq!(persona.pixy.behavior.as_deref(), Some("calm and dry"));
         assert_eq!(persona.pixy.appearance.as_deref(), Some("gothic"));

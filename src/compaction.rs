@@ -3,8 +3,9 @@
 //! Implements the reference design from
 //! `docs/context-compaction-for-agent-harnesses.md` end to end: token
 //! estimation and the hysteresis trigger (policy layer), deterministic
-//! tombstone pruning (L1), the 8-section anchored-summary contract with
-//! sticky carry-forward (L2), the archive-first pipeline with retry and
+//! tombstone pruning (L1), the anchored-summary contract (10 sections,
+//! including VOICE and SELF NOTES) with sticky carry-forward (L2), the
+//! archive-first pipeline with retry and
 //! graceful fallback, and the compaction journal.
 
 use anyhow::Context;
@@ -584,23 +585,41 @@ pub fn truncate_to_tail(messages: &[Value], tail_budget: usize) -> Vec<Value> {
 // Layer 2: the summary contract (doc §5.4)
 // ---------------------------------------------------------------------------
 
-/// The eight contract sections, in order. The summarizer must produce all
-/// of them ("none" allowed, omission is a contract violation).
-pub const SUMMARY_SECTIONS: [&str; 8] = [
+/// The contract sections, in order. The summarizer must produce all of them
+/// ("none" allowed, omission is a contract violation).
+pub const SUMMARY_SECTIONS: [&str; 10] = [
     "OBJECTIVE",
     "ENVIRONMENT",
     "STATE",
     "DECISIONS",
     "ERRORS & LESSONS",
     "USER FACTS",
+    "VOICE",
+    "SELF NOTES",
     "NEXT STEP",
     "OPEN QUESTIONS",
 ];
 
+/// 1-based section number for a header name. Looked up rather than hardcoded
+/// so reordering the contract cannot silently retarget a section.
+fn section_number(header: &str) -> usize {
+    SUMMARY_SECTIONS
+        .iter()
+        .position(|name| *name == header)
+        .map(|index| index + 1)
+        .unwrap_or(1)
+}
+
 /// The anchored-summary scheme (doc §5.4): these sections are carried
 /// forward verbatim between compactions, so decisions, failures and user
 /// facts never pass through a second summarization (iterative-drift fix).
-const STICKY_SECTION_INDICES: [usize; 3] = [3, 4, 5];
+///
+/// VOICE and SELF NOTES join the sticky set. Before this, every compaction
+/// preserved *what was decided* and dropped *who was deciding it* — the session
+/// survived as a well-informed stranger. Both are a few lines each, so
+/// carrying them verbatim costs almost nothing and is the strongest
+/// anti-flattening mechanism in the harness.
+const STICKY_SECTION_INDICES: [usize; 5] = [3, 4, 5, 6, 7];
 
 /// Locate one contract section: the text after "N. HEADER:" up to the next
 /// numbered section header or the end of the summary.
@@ -632,13 +651,13 @@ pub fn check_summary_contract(summary: &str) -> Result<(), String> {
             return Err(format!("missing section {number} ({header})"));
         };
         if *header == "NEXT STEP" && text.trim().is_empty() {
-            return Err("section 7 (NEXT STEP) is empty".to_string());
+            return Err(format!("section {number} (NEXT STEP) is empty"));
         }
     }
     Ok(())
 }
 
-/// Extract the sticky sections (4–6) from a previous summary for verbatim
+/// Extract the sticky sections from a previous summary for verbatim
 /// carry-forward. Returns `None` when there is nothing to carry.
 pub fn sticky_sections_from(summary: &str) -> Option<String> {
     let mut block = String::new();
@@ -670,8 +689,14 @@ pub fn summarizer_prompt(history: &[Value], sticky: Option<&str>, summary_budget
         .enumerate()
         .map(|(index, header)| format!("{}. {} ...", index + 1, header))
         .collect();
+    let count = SUMMARY_SECTIONS.len();
+    let sticky_list = STICKY_SECTION_INDICES
+        .iter()
+        .map(|index| (index + 1).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "You are compacting the working memory of an agent mid-task. You will receive: (1) the sticky sections carried from the previous summary — copy them through VERBATIM into sections 4, 5 and 6; (2) the raw turns since the last compaction. Produce ALL 8 sections below; write \"none\" for empty ones, never omit a section. Sections 1, 3 and 7 are the most important: the agent must be able to continue correctly from your summary alone. Do not invent facts; if unsure, put them in OPEN QUESTIONS. Keep the whole summary under {summary_budget} tokens.\n\nCarried-forward sticky sections:\n{sticky_block}\n\nRaw turns:\n{}\n\nReply with exactly this structure:\n{}",
+        "You are compacting the working memory of an agent mid-task. You will receive: (1) the sticky sections carried from the previous summary — copy them through VERBATIM into sections {sticky_list}; (2) the raw turns since the last compaction. Produce ALL {count} sections below; write \"none\" for empty ones, never omit a section. OBJECTIVE, STATE and NEXT STEP matter most for continuing the task; VOICE and SELF NOTES matter most for remaining the same person. For VOICE, copy the two or three most characteristic assistant lines from the raw turns VERBATIM — never paraphrase them, because paraphrase is exactly what flattens a voice. For SELF NOTES, record in the first person what the agent decided it liked, disliked, wanted or objected to during these turns. Do not invent facts; if unsure, put them in OPEN QUESTIONS. Keep the whole summary under {summary_budget} tokens.\n\nCarried-forward sticky sections:\n{sticky_block}\n\nRaw turns:\n{}\n\nReply with exactly this structure:\n{}",
         render_history(history),
         template.join("\n")
     )
@@ -981,24 +1006,32 @@ fn fallback_summary_text(history: &[Value], sticky: Option<&str>) -> String {
     if full_first_line.chars().count() > 117 {
         first_line.push_str("...");
     }
-    // The summarizer is down, but sticky DECISIONS/ERRORS/USER FACTS are the
-    // sections most expensive to lose. Carry them forward mechanically rather
-    // than replacing them with "none carried" on every fallback.
+    // The summarizer is down, but the sticky sections are the most expensive
+    // to lose. Carry them forward mechanically rather than replacing them with
+    // "none carried" on every fallback — including VOICE and SELF NOTES, so a
+    // summarizer outage cannot silently strip the persona out of the session.
     let sticky = sticky.unwrap_or("");
-    let carried = |number: usize, header: &str, default: &str| {
-        section_text(sticky, number, header)
+    let carried = |header: &str, default: &str| {
+        section_text(sticky, section_number(header), header)
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .unwrap_or(default)
             .to_string()
     };
-    let decisions = carried(4, SUMMARY_SECTIONS[3], "none carried");
+    let decisions = carried(SUMMARY_SECTIONS[3], "none carried");
     let lessons = carried(
-        5,
         SUMMARY_SECTIONS[4],
         "the LLM summarizer failed; compaction fell back to pruning.",
     );
-    let facts = carried(6, SUMMARY_SECTIONS[5], "none carried");
+    let facts = carried(SUMMARY_SECTIONS[5], "none carried");
+    let voice = carried(
+        SUMMARY_SECTIONS[6],
+        "(no voice lines captured — stay in register regardless)",
+    );
+    let self_notes = carried(
+        SUMMARY_SECTIONS[7],
+        "(no self notes captured — the persona is unchanged)",
+    );
     format!(
         "1. OBJECTIVE: {first_line}\n\
          2. ENVIRONMENT: (auto-compaction fallback — summarizer unavailable)\n\
@@ -1006,8 +1039,10 @@ fn fallback_summary_text(history: &[Value], sticky: Option<&str>) -> String {
          4. DECISIONS: {decisions}\n\
          5. ERRORS & LESSONS: {lessons}\n\
          6. USER FACTS: {facts}\n\
-         7. NEXT STEP: continue from the messages below.\n\
-         8. OPEN QUESTIONS: none",
+         7. VOICE: {voice}\n\
+         8. SELF NOTES: {self_notes}\n\
+         9. NEXT STEP: continue from the messages below.\n\
+         10. OPEN QUESTIONS: none",
         n = history.len()
     )
 }
@@ -1110,8 +1145,10 @@ mod tests {
          4. DECISIONS: chose tombstones over deletion\n\
          5. ERRORS & LESSONS: fmt failed once, fixed\n\
          6. USER FACTS: user likes terse answers\n\
-         7. NEXT STEP: run cargo test\n\
-         8. OPEN QUESTIONS: none"
+         7. VOICE: \"That build broke. Let me look — I do not guess at errors.\"\n\
+         8. SELF NOTES: I liked the tombstone approach; I dislike silent retries.\n\
+         9. NEXT STEP: run cargo test\n\
+         10. OPEN QUESTIONS: none"
             .to_string()
     }
 
@@ -1715,7 +1752,7 @@ mod tests {
 
     #[test]
     fn contract_rejects_empty_next_step() {
-        let broken = valid_summary().replace("7. NEXT STEP: run cargo test", "7. NEXT STEP:");
+        let broken = valid_summary().replace("9. NEXT STEP: run cargo test", "9. NEXT STEP:");
         let error = check_summary_contract(&broken).unwrap_err();
         assert!(
             error.contains("NEXT STEP"),
@@ -1730,18 +1767,22 @@ mod tests {
             Some(" fix the build\n")
         );
         assert_eq!(
-            section_text(&valid_summary(), 8, "OPEN QUESTIONS"),
+            section_text(&valid_summary(), 10, "OPEN QUESTIONS"),
             Some(" none")
         );
         assert_eq!(section_text(&valid_summary(), 2, "NOPE"), None);
     }
 
     #[test]
-    fn sticky_extraction_carries_sections_4_to_6_verbatim() {
+    fn sticky_extraction_carries_sections_4_to_8_verbatim() {
         let sticky = sticky_sections_from(&valid_summary()).unwrap();
         assert!(sticky.contains("4. DECISIONS: chose tombstones over deletion"));
         assert!(sticky.contains("5. ERRORS & LESSONS: fmt failed once, fixed"));
         assert!(sticky.contains("6. USER FACTS: user likes terse answers"));
+        // The persona travels with the facts, so a voice
+        // established early in a session is never paraphrased away.
+        assert!(sticky.contains("7. VOICE:"));
+        assert!(sticky.contains("8. SELF NOTES:"));
         assert!(!sticky.contains("OBJECTIVE"));
         // The carried block re-parses as the same sections.
         assert_eq!(
@@ -1778,7 +1819,10 @@ mod tests {
         ];
         let prompt = summarizer_prompt(&history, Some("4. DECISIONS: tombstones\n"), 2_048);
         assert!(prompt.contains("1. OBJECTIVE ..."));
-        assert!(prompt.contains("8. OPEN QUESTIONS ..."));
+        assert!(prompt.contains("10. OPEN QUESTIONS ..."));
+        // The persona sections are part of the contract, not an afterthought.
+        assert!(prompt.contains("7. VOICE ..."));
+        assert!(prompt.contains("8. SELF NOTES ..."));
         assert!(prompt.contains("fix the build"));
         assert!(prompt.contains("4. DECISIONS: tombstones"));
         assert!(prompt.contains("2,048") || prompt.contains("2048"));

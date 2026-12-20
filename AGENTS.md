@@ -72,9 +72,14 @@ the system prompt via `prompt::system_prompt(&Persona)`:
 - the **user profile**: `user_name`, optional `user_age`, `user_gender`,
   `user_location`, `user_occupation`, `user_interests`;
 - the **pixy profile** (nested `pixy:` block): optional `age`, `gender`,
-  `location`, `interests`, `behavior`, `appearance` — unset fields fall back
-  to the `DEFAULT_PIXY_*` constants in `prompt.rs` (the classic 22-year-old
-  gothic girl from Berlin).
+  `location`, `interests`, `behavior`, `appearance`, `voice_examples`.
+
+**Identity has no defaults.** `persona.yaml` is the only source: an unset field
+is omitted from the prompt, never replaced by a hardcoded fallback. A default
+there would be an identity the user never chose, and it silently contradicts the
+configured profile. The name is the floor — with an empty profile the prompt
+says only "You ARE Pixy." Never write a name, age, place or occupation into
+source or tests; fixtures use synthetic values.
 
 **Appearance settings:** `~/.pixy/settings.yaml` holds appearance config only
 — today just `theme`. Personas never live there.

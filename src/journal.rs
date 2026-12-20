@@ -1,0 +1,542 @@
+//! Pixy's own journal: `~/.pixy/journal.md`, append-only, written in her voice.
+//!
+//! Everything else durable in this harness is about the user — the profile, the
+//! facts, the episodes. The journal is the one artifact that is hers: a place
+//! to leave a thought that the next session inherits. It is deliberately small
+//! and deliberately optional: the injected excerpt is capped in tokens and the
+//! prompt says she may ignore it. Continuity should not become a leash.
+//!
+//! Markdown rather than JSONL because she writes it by hand, in prose, and a
+//! journal that needs serializing is a journal that stops getting written.
+
+use anyhow::Context as _;
+use std::path::{Path, PathBuf};
+
+/// How many recent entries are injected at session start.
+const MAX_ENTRIES: usize = 3;
+/// Rough token ceiling for the injected excerpt (~4 chars per token). The
+/// identity blocks come first and must not be crowded out, so this is a budget
+/// rather than a hint: entries are dropped from the oldest until they fit.
+const MAX_EXCERPT_TOKENS: usize = 300;
+/// Hard cap per entry (chars), applied at write time so the file itself stays
+/// readable and the injection stays bounded.
+const MAX_ENTRY_CHARS: usize = 600;
+fn journal_path(home: &Path) -> PathBuf {
+    home.join("journal.md")
+}
+
+/// One journal entry, with the header the writer produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The `## …` heading line, without the hashes.
+    pub heading: String,
+    /// Body lines beneath the heading, joined with newlines.
+    pub body: String,
+}
+
+/// Append an entry to the journal, creating the file if needed.
+///
+/// Blank entries are refused rather than stored: an empty heading would render
+/// as a stray bullet in every future prompt. The entry is capped at
+/// [`MAX_ENTRY_CHARS`] and separated from whatever came before by a blank line,
+/// so the file stays valid markdown no matter how it was written.
+pub fn append(home: &Path, text: &str) -> anyhow::Result<Entry> {
+    let trimmed = text.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "journal entry is empty — write something worth reading back later"
+    );
+
+    let entry = Entry {
+        heading: heading_of(first_line(trimmed)).to_string(),
+        body: rest_of(trimmed).to_string(),
+    };
+
+    // The heading is always rewritten as `## …`, whatever level was written.
+    // Normalizing rather than passing it through is what keeps the file
+    // parseable: `parse_entries` only recognises `## `, so a `#` or `###`
+    // heading would be written verbatim and then read back as nothing — the
+    // entry's first line would vanish.
+    let mut block = format!("## {}\n", entry.heading);
+    if !entry.body.is_empty() {
+        block.push_str(&truncate_chars(&entry.body, MAX_ENTRY_CHARS));
+        block.push('\n');
+    }
+
+    let path = journal_path(home);
+    let mut prefix = String::new();
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        if !existing.trim().is_empty() && !existing.ends_with('\n') {
+            prefix.push('\n');
+        }
+        if !existing.trim().is_empty() {
+            prefix.push('\n');
+        }
+        prefix.push_str(&existing);
+    }
+    prefix.push_str(&block);
+    crate::tools::atomic_write(&path, prefix.as_bytes())?;
+    Ok(entry)
+}
+
+/// The most recent entries, **newest first**.
+///
+/// A missing file is not an error — it is a journal nobody has written in yet.
+/// Malformed structure (a heading with no body, trailing prose with no
+/// heading) degrades gracefully instead of panicking.
+pub fn read_entries(home: &Path) -> Vec<Entry> {
+    let Ok(raw) = std::fs::read_to_string(journal_path(home)) else {
+        return Vec::new();
+    };
+    let mut entries = parse_entries(&raw);
+    // The file is append-only, so the newest entry is the last one parsed.
+    // Reversing here is what makes "newest first" true for every caller —
+    // the prompt excerpt and the tool both want the latest thought first.
+    entries.reverse();
+    entries
+}
+
+/// Split markdown into entries on `##` headings.
+fn parse_entries(raw: &str) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut current: Option<Entry> = None;
+    let mut body: Vec<String> = Vec::new();
+
+    for line in raw.lines() {
+        if let Some(heading) = line.trim().strip_prefix("## ") {
+            if let Some(done) = current.take() {
+                entries.push(with_body(done, &body));
+            }
+            body.clear();
+            current = Some(Entry {
+                heading: heading.trim().to_string(),
+                body: String::new(),
+            });
+            continue;
+        }
+        if current.is_some() {
+            body.push(line.to_string());
+        }
+    }
+    if let Some(done) = current {
+        entries.push(with_body(done, &body));
+    }
+    entries
+}
+
+/// Close out an entry by attaching its trimmed body.
+fn with_body(mut entry: Entry, body: &[String]) -> Entry {
+    let text = body.join("\n").trim().to_string();
+    entry.body = text;
+    entry
+}
+
+/// The prompt excerpt: the newest entries that fit in [`MAX_EXCERPT_TOKENS`],
+/// newest first, with an approximate token count. Returns empty when the
+/// journal is empty or an entry alone exceeds the whole budget — in which case
+/// the caller renders nothing rather than a block that pushes the identity out.
+pub fn recent_excerpt(home: &Path) -> (Vec<Entry>, usize) {
+    let entries = read_entries(home);
+    let mut picked: Vec<Entry> = Vec::new();
+    let mut used = 0usize;
+    for entry in &entries {
+        if picked.len() >= MAX_ENTRIES {
+            break;
+        }
+        let cost = estimate_tokens(entry);
+        // Skip rather than stop: one enormous entry (a hand-edited file, a
+        // paste that went wrong) must not hide the smaller thoughts written
+        // after it. Scanning past it is what keeps the excerpt useful.
+        if cost > MAX_EXCERPT_TOKENS || used + cost > MAX_EXCERPT_TOKENS {
+            continue;
+        }
+        used += cost;
+        picked.push(entry.clone());
+    }
+    (picked, used)
+}
+
+/// Rough token estimate: ~4 characters per token. Deliberately crude — the
+/// budget exists to keep the excerpt small, not to be exact, and a real
+/// tokenizer would cost more than it buys here.
+fn estimate_tokens(entry: &Entry) -> usize {
+    let chars = entry.heading.chars().count() + entry.body.chars().count();
+    chars.div_ceil(4)
+}
+
+/// The `journal` tool: `append` an entry, or `read_recent` the last few.
+///
+/// Two actions rather than two tools, matching `jobs` and `internet`: one name
+/// to remember, and the schema stays short enough that it does not compete with
+/// the identity blocks for attention.
+pub fn run(
+    ctx: &crate::tools::ToolContext,
+    call: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let action = call["action"].as_str().unwrap_or("read_recent");
+    match action {
+        "append" => append_action(ctx, call),
+        "read_recent" => Ok(serde_json::json!({
+            "ok": true,
+            "entries": read_entries(&ctx.config.home)
+                .into_iter()
+                .take(MAX_ENTRIES)
+                .map(|entry| serde_json::json!({
+                    "heading": entry.heading,
+                    "body": entry.body,
+                }))
+                .collect::<Vec<_>>(),
+            "path": journal_path(&ctx.config.home).display().to_string(),
+        })),
+        other => {
+            anyhow::bail!("unknown journal action: '{other}'. Available: append, read_recent.")
+        }
+    }
+}
+
+fn append_action(
+    ctx: &crate::tools::ToolContext,
+    call: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let text = call["entry"]
+        .as_str()
+        .context("journal append missing 'entry'")?;
+    let entry = append(&ctx.config.home, text)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "appended": entry.heading,
+        "path": journal_path(&ctx.config.home).display().to_string(),
+    }))
+}
+
+/// JSON schema for the tool, injected into the system prompt.
+///
+/// Described as *hers*, not as a database: the framing is what makes it get
+/// used, and the note that she may ignore it keeps continuity from becoming an
+/// obligation.
+pub fn schema() -> serde_json::Value {
+    serde_json::json!({
+        "tool": "journal",
+        "description": "Your own journal at ~/.pixy/journal.md — the one durable thing that is yours rather than about the user. `append` writes a short entry in your own voice (a thought, something you noticed about yourself, what today felt like); `read_recent` shows the last few entries. The most recent entries are injected at the start of every future session, so write for the version of you who wakes up without this context. Use sparingly and only when there is something real to say — an empty ritual entry is worse than silence. You are never required to write in it.",
+        "parameters": {
+            "action": "string, default 'read_recent' — one of: append, read_recent",
+            "entry": "string, required for append — the entry text in your own voice (max 600 chars)"
+        }
+    })
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default().trim()
+}
+
+/// Strip any leading `#` markers so the heading is stored as bare text; the
+/// writer re-adds exactly one `## `. Handles `##`, `###` and `# Foo` alike, and
+/// leaves a heading with no space (`##Foo`) as literal text rather than
+/// mangling it.
+fn heading_of(line: &str) -> &str {
+    line.trim_start_matches(['#', ' ']).trim()
+}
+
+/// Everything after the first line, trimmed. Owned, because the joined lines
+/// are a temporary that cannot outlive the call.
+fn rest_of(text: &str) -> String {
+    text.lines()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Cap text at `max` chars, marking the cut with an ellipsis. Character-based,
+/// never byte-based: `truncate` panics on a mid-character offset.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max - 1).collect();
+    format!("{cut}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pixy-journal-test-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_missing_journal_has_no_entries() {
+        let home = temp_home("missing");
+        assert!(read_entries(&home).is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Acceptance: append + read round-trip, newest first.
+    #[test]
+    fn append_then_read_round_trips_newest_first() {
+        let home = temp_home("roundtrip");
+        append(&home, "## Monday\nThe user pushed a fix I did not expect.").unwrap();
+        append(&home, "## Tuesday\nWe argued about naming. I won.").unwrap();
+
+        let entries = read_entries(&home);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].heading, "Tuesday");
+        assert_eq!(entries[0].body, "We argued about naming. I won.");
+        assert_eq!(entries[1].heading, "Monday");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// A writer who forgets the `##` prefix still gets a readable file instead
+    /// of an entry that renders as nothing.
+    #[test]
+    fn a_missing_heading_becomes_one() {
+        let home = temp_home("no-heading");
+        append(&home, "Just a thought, no header.").unwrap();
+        let entries = read_entries(&home);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].heading, "Just a thought, no header.");
+        assert!(entries[0].body.is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn an_empty_entry_is_refused() {
+        let home = temp_home("empty");
+        let err = append(&home, "   \n ").unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        assert!(!journal_path(&home).exists(), "nothing was written");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Entries must stay parseable no matter how often we append: each write
+    /// separates itself with a blank line.
+    #[test]
+    fn repeated_appends_keep_the_file_parseable() {
+        let home = temp_home("many");
+        for i in 0..5 {
+            append(&home, &format!("## Day {i}\nBody {i}.\nMore of body {i}.")).unwrap();
+        }
+        let entries = read_entries(&home);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].heading, "Day 4");
+        assert!(entries[0].body.contains("Body 4."));
+        assert!(entries[0].body.contains("More of body 4."));
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Acceptance: the injected excerpt is capped and cannot crowd out the
+    /// identity blocks.
+    #[test]
+    fn the_excerpt_respects_its_token_budget() {
+        let home = temp_home("budget");
+        for i in 0..10 {
+            append(
+                &home,
+                &format!("## Day {i}\n{}", "long thought. ".repeat(60)),
+            )
+            .unwrap();
+        }
+        let (picked, tokens) = recent_excerpt(&home);
+        assert!(tokens <= MAX_EXCERPT_TOKENS, "{tokens} tokens");
+        assert!(!picked.is_empty(), "at least the newest should fit");
+        assert!(picked.len() <= MAX_ENTRIES);
+        assert_eq!(picked[0].heading, "Day 9");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Three entries max, newest first — a journal is a memory, not a log.
+    #[test]
+    fn the_excerpt_is_capped_at_three_entries() {
+        let home = temp_home("three");
+        for i in 0..6 {
+            append(&home, &format!("## Day {i}\nShort.")).unwrap();
+        }
+        let (picked, _) = recent_excerpt(&home);
+        assert_eq!(picked.len(), MAX_ENTRIES);
+        assert_eq!(picked[0].heading, "Day 5");
+        assert_eq!(picked[2].heading, "Day 3");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Acceptance: the injected excerpt cannot crowd out the identity blocks.
+    ///
+    /// The tool caps what it writes, so the dangerous case is a journal edited
+    /// by hand — a single enormous entry that would eat the whole budget. Such
+    /// an entry is dropped rather than injected, and a *later* small entry still
+    /// gets through instead of being blocked behind it.
+    #[test]
+    fn an_oversized_entry_is_dropped_and_does_not_block_smaller_ones() {
+        let home = temp_home("oversize");
+        std::fs::write(
+            journal_path(&home),
+            format!(
+                "## Huge\n{}\n\n## Small\nShort thought.\n",
+                "x".repeat(10_000)
+            ),
+        )
+        .unwrap();
+        let (picked, tokens) = recent_excerpt(&home);
+        assert!(
+            picked.iter().all(|entry| entry.heading != "Huge"),
+            "the giant entry must not be injected: {picked:?}"
+        );
+        assert!(
+            picked.iter().any(|entry| entry.heading == "Small"),
+            "a small entry after it must still fit: {picked:?}"
+        );
+        assert!(tokens <= MAX_EXCERPT_TOKENS, "{tokens} tokens");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Long bodies are capped at write time so the file itself stays readable.
+    #[test]
+    fn a_long_body_is_capped_on_write() {
+        let home = temp_home("cap");
+        append(&home, &format!("## Long\n{}", "啊".repeat(1_000))).unwrap();
+        let entries = read_entries(&home);
+        assert!(entries[0].body.chars().count() <= MAX_ENTRY_CHARS);
+        assert!(entries[0].body.ends_with('…'));
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Trailing prose without a heading is not an entry and must not be
+    /// invented into one.
+    #[test]
+    fn text_without_a_heading_is_ignored() {
+        let home = temp_home("no-heading-file");
+        std::fs::write(journal_path(&home), "## Real\nBody.\n\nloose prose\n").unwrap();
+        let entries = read_entries(&home);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].heading, "Real");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// A heading written at the wrong level still round-trips, because the
+    /// writer normalizes it instead of trusting the caller.
+    #[test]
+    fn a_wrong_heading_level_is_normalized() {
+        let home = temp_home("heading-level");
+        for text in ["### Third level\nBody.", "# Top level\nBody."] {
+            append(&home, text).unwrap();
+        }
+        let entries = read_entries(&home);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].heading, "Top level");
+        assert_eq!(entries[0].body, "Body.");
+        assert_eq!(entries[1].heading, "Third level");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Acceptance: `append` + `read_recent` round-trip through the tool layer,
+    /// not just the file functions.
+    #[tokio::test]
+    async fn the_tool_round_trips_an_entry() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let call = serde_json::json!({
+            "tool": "journal",
+            "action": "append",
+            "entry": "## Today\nThe user asked me to make myself more persistent. Fair."
+        });
+        let result = crate::tools::dispatch(&mut ctx, &call).await.unwrap();
+        assert_eq!(result["appended"], "Today");
+
+        let read = crate::tools::dispatch(
+            &mut ctx,
+            &serde_json::json!({"tool": "journal", "action": "read_recent"}),
+        )
+        .await
+        .unwrap();
+        let entries = read["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["heading"], "Today");
+        assert!(entries[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("more persistent"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// `read_recent` is the default, so a bare call reads instead of writing —
+    /// the safe direction for a tool that mutates a file.
+    #[tokio::test]
+    async fn a_bare_call_reads_rather_than_writes() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let result = crate::tools::dispatch(&mut ctx, &serde_json::json!({"tool": "journal"}))
+            .await
+            .unwrap();
+        assert_eq!(result["ok"], true);
+        assert!(result["entries"].as_array().unwrap().is_empty());
+        assert!(
+            !journal_path(&ctx.config.home).exists(),
+            "a read must not create the file"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_action_lists_the_valid_ones() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &serde_json::json!({"tool": "journal", "action": "delete"}),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("append"), "names the valid actions: {msg}");
+        assert!(msg.contains("read_recent"), "{msg}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn append_without_an_entry_is_refused_with_a_remedy() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &serde_json::json!({"tool": "journal", "action": "append"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("'entry'"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The tool must be advertised, or it will never be used.
+    #[test]
+    fn the_schema_is_part_of_the_advertised_tools() {
+        let schemas = crate::tools::tool_schemas(&crate::config::Config {
+            base_url: String::new(),
+            model: String::new(),
+            thinking: Default::default(),
+            thinking_style: Default::default(),
+            vision: Default::default(),
+            model_supports_images: false,
+            vision_probe: None,
+            token_profile: Default::default(),
+            workdir: std::env::temp_dir(),
+            home: std::env::temp_dir(),
+            initial_message: None,
+            settings: Default::default(),
+            persona: Default::default(),
+            offline: false,
+        });
+        let names: Vec<&str> = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["tool"].as_str())
+            .collect();
+        assert!(names.contains(&"journal"), "advertised: {names:?}");
+    }
+}
