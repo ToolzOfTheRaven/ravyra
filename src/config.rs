@@ -37,33 +37,81 @@ pub struct Config {
     pub offline: bool,
 }
 
+/// m3: whether an endpoint argument came from the user or from clap's default.
+///
+/// Comparing a parsed value against the built-in default cannot tell those two
+/// apart, so a user who explicitly passes the default endpoint would silently
+/// receive the saved `models.yaml` value instead. clap records the origin, so
+/// ask clap. This also folds away the manual `PIXY_BASE_URL`/`PIXY_MODEL`
+/// probes: an env var already arrives as clap's `EnvVariable` source.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArgSources {
+    pub base_url_explicit: bool,
+    pub model_explicit: bool,
+}
+
+impl ArgSources {
+    pub fn from_matches(matches: &clap::ArgMatches) -> Self {
+        let explicit = |id: &str| {
+            matches
+                .value_source(id)
+                .is_some_and(|source| source != clap::parser::ValueSource::DefaultValue)
+        };
+        Self {
+            base_url_explicit: explicit("base_url"),
+            model_explicit: explicit("model"),
+        }
+    }
+}
+
+/// Resolve the endpoint against the saved `models.yaml`.
+///
+/// A saved value only wins for arguments the user did not supply, so an
+/// explicit `--base-url` that happens to equal the built-in default is still
+/// respected rather than overwritten.
+fn resolve_endpoint(
+    saved: Option<&ModelConfig>,
+    cli_base_url: &str,
+    cli_model: &str,
+    sources: ArgSources,
+) -> (String, String) {
+    let mut base_url = cli_base_url.to_string();
+    let mut model = cli_model.to_string();
+    if let Some(saved) = saved {
+        if !sources.base_url_explicit {
+            base_url = saved.base_url.clone();
+        }
+        if !sources.model_explicit {
+            model = saved.model.clone();
+        }
+    }
+    (base_url, model)
+}
+
 impl Config {
-    pub fn from_cli(cli: super::Cli) -> Result<Self> {
+    pub fn from_cli(cli: super::Cli, sources: ArgSources) -> Result<Self> {
         let home = expand_tilde(&cli.home).context("resolving home directory")?;
         std::fs::create_dir_all(&home).context("creating pixy home directory")?;
         let workdir = std::fs::canonicalize(&cli.workdir).context("resolving workdir")?;
         let settings = Settings::load(&home).context("loading settings")?;
         let persona = Persona::load(&home).context("loading personas")?;
 
-        let default_base = "http://127.0.0.1:8080/v1";
-        let default_model = "qwen4-35b-a3b-ud-iq4_xs";
-        let mut base_url = cli.base_url.clone();
-        let mut model = cli.model.clone();
+        let saved = ModelConfig::load(&home)
+            .context("loading model config")?
+            .map(|saved| {
+                saved
+                    .validated_local()
+                    .context("invalid saved models.yaml; refusing non-local endpoint")
+            })
+            .transpose()?;
+        let (base_url, model) =
+            resolve_endpoint(saved.as_ref(), &cli.base_url, &cli.model, sources);
         let mut thinking = ThinkingMode::Off;
         let mut thinking_style = ThinkingStyle::None;
         let mut vision = VisionMode::Auto;
         let mut token_profile = TokenProfile::default();
 
-        if let Some(saved) = ModelConfig::load(&home).context("loading model config")? {
-            let saved = saved
-                .validated_local()
-                .context("invalid saved models.yaml; refusing non-local endpoint")?;
-            if cli.base_url == default_base && std::env::var("PIXY_BASE_URL").is_err() {
-                base_url = saved.base_url;
-            }
-            if cli.model == default_model && std::env::var("PIXY_MODEL").is_err() {
-                model = saved.model;
-            }
+        if let Some(saved) = saved {
             thinking = saved.thinking;
             vision = saved.vision;
             thinking_style = saved.thinking_style;
@@ -154,6 +202,8 @@ fn dirs_home() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Cli;
+    use clap::{CommandFactory, FromArgMatches};
 
     #[test]
     fn apply_model_config_resets_the_probe_and_resolves_through_the_rule() {
@@ -195,5 +245,53 @@ mod tests {
         assert_eq!(config.vision_probe, None);
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// m3: an endpoint passed explicitly beats the saved `models.yaml` even
+    /// when it is byte-identical to the built-in default, while omitting the
+    /// flags still lets the saved config win.
+    #[test]
+    fn explicit_default_cli_value_overrides_models_yaml() {
+        // The env vars would otherwise be read as an explicit source.
+        for var in ["PIXY_BASE_URL", "PIXY_MODEL"] {
+            std::env::remove_var(var);
+        }
+        let root = std::env::temp_dir().join(format!("pixy-cfg-m3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("models.yaml"),
+            "base_url: http://127.0.0.1:9999/v1\nmodel: saved-model\n",
+        )
+        .unwrap();
+
+        // `--home` points at the fixture, so a stray real `~/.pixy/models.yaml`
+        // cannot be what the assertions read.
+        let resolve = |argv: &[&str]| {
+            let mut full: Vec<&str> = vec!["pixy", "--home", home.to_str().unwrap()];
+            full.extend_from_slice(argv);
+            let matches = Cli::command().try_get_matches_from(full).unwrap();
+            let cli = Cli::from_arg_matches(&matches).unwrap();
+            Config::from_cli(cli, ArgSources::from_matches(&matches)).unwrap()
+        };
+
+        // No flags: the saved endpoint wins.
+        let config = resolve(&[]);
+        assert_eq!(config.base_url, "http://127.0.0.1:9999/v1");
+        assert_eq!(config.model, "saved-model");
+
+        // The same values passed explicitly: the CLI wins, even though they are
+        // identical to the defaults clap would have filled in.
+        let config = resolve(&[
+            "--base-url",
+            "http://127.0.0.1:8080/v1",
+            "--model",
+            "qwen4-35b-a3b-ud-iq4_xs",
+        ]);
+        assert_eq!(config.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(config.model, "qwen4-35b-a3b-ud-iq4_xs");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1089,8 +1089,9 @@ impl LoopGuard {
             return LoopVerdict::Ok;
         }
         let sig = format!(
-            "{}\u{0}{}",
+            "{}{}{}",
             tool_call_signature(call),
+            SIG_SEP,
             tool_result_signature(result)
         );
         self.recent.push_back(sig);
@@ -1271,9 +1272,20 @@ fn short_call_label(call: &Value) -> String {
     }
 }
 
-/// Label for a stored JSON call signature (best-effort).
+/// Separator between the call JSON and the result fingerprint inside a stored
+/// loop-guard signature. NUL cannot occur in JSON text — it is escaped as
+/// `\u0000` — so an argument can never be mistaken for the boundary.
+const SIG_SEP: char = '\u{0}';
+
+/// Label for a stored loop-guard signature (best-effort).
+///
+/// A stored signature is `"{call_json}{SIG_SEP}{result_hash}"`. Parsing the
+/// whole string as JSON never succeeds — the trailing hash is not JSON — so
+/// every cycle label used to come out as `"?"`. Split on the separator and
+/// label only the call half.
 fn short_sig_label(sig: &str) -> String {
-    serde_json::from_str::<Value>(sig)
+    let call_part = sig.split(SIG_SEP).next().unwrap_or(sig);
+    serde_json::from_str::<Value>(call_part)
         .ok()
         .map(|v| short_call_label(&v))
         .unwrap_or_else(|| "?".to_string())
@@ -2672,6 +2684,40 @@ mod tests {
         }
         assert!(saw_warn, "alternating cycle should warn");
         assert!(saw_stop, "persisting alternating cycle should stop");
+    }
+
+    /// m4: a stored signature is `call\0result_hash`, so the cycle label has to
+    /// split it before parsing. Parsing the whole string always failed and every
+    /// cycle warning read `"?"`.
+    #[test]
+    fn stored_signature_labels_as_its_call_not_a_question_mark() {
+        let call = json!({"tool":"bash","command":"cargo test"});
+        let result = json!({"ok":true,"output":"done"});
+        let sig = format!(
+            "{}{}{}",
+            tool_call_signature(&call),
+            SIG_SEP,
+            tool_result_signature(&result)
+        );
+        assert_eq!(short_sig_label(&sig), "bash cargo test");
+
+        // The label matches what the live call produces, so a cycle warning and
+        // a run-length warning name the same thing.
+        assert_eq!(short_sig_label(&sig), short_call_label(&call));
+
+        // An argument containing the separator character still splits correctly,
+        // because JSON escapes it rather than emitting a raw NUL.
+        let tricky = json!({"tool":"bash","command":"echo a\u{0}b"});
+        let tricky_sig = format!(
+            "{}{}{}",
+            tool_call_signature(&tricky),
+            SIG_SEP,
+            tool_result_signature(&result)
+        );
+        assert_eq!(short_sig_label(&tricky_sig), short_call_label(&tricky));
+
+        // Unparsable input still degrades instead of panicking.
+        assert_eq!(short_sig_label("not json"), "?");
     }
 
     #[test]

@@ -17,7 +17,7 @@ mod tui;
 mod ui;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use std::path::PathBuf;
 
 /// Pixy's own agent harness — run independently of pi-agent.
@@ -69,8 +69,11 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let config = config::Config::from_cli(cli)?;
+    // Parse into `ArgMatches` first: the endpoint arguments need their clap
+    // value source, which `Cli::parse()` throws away (m3).
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    let config = config::Config::from_cli(cli, config::ArgSources::from_matches(&matches))?;
     ui::theme::configure();
     if let Some(theme) = config.settings.theme.as_deref() {
         let _ = ui::theme::set_theme_name(theme);

@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too, as are m1–m2; m3–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too, as are m1–m4; m5–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -25,11 +25,11 @@ A clean test/lint run is a good baseline, but the blockers below were behavioral
 
 ## Remediation status
 
-The three P0 blockers are fixed in place, every major issue (M1–M12) is closed, and the minor cluster is being worked from the top: m1–m2 are done, m3–m16 remain.
+The three P0 blockers are fixed in place, every major issue (M1–M12) is closed, and the minor cluster is being worked from the top: m1–m4 are done, m5–m16 remain.
 
 | Check | Result after remediation |
 |---|---|
-| `cargo test` | `544 passed; 0 failed; 4 ignored` (548 tests total) |
+| `cargo test` | `546 passed; 0 failed; 4 ignored` (550 tests total) |
 | `cargo clippy --all-targets` | clean |
 | `cargo fmt --check` | clean |
 
@@ -58,6 +58,8 @@ The three P0 blockers are fixed in place, every major issue (M1–M12) is closed
 |---|---|---|
 | m1 — unbounded error-body read | **Fixed** | 3 added |
 | m2 — worker diagnostics write into the alternate screen | **Fixed** | n/a (wiring) |
+| m3 — explicit CLI defaults cannot override `models.yaml` | **Fixed** | 1 added |
+| m4 — loop-cycle labels are always `"?"` | **Fixed** | 1 added |
 
 Verified end to end on the built binary: `pixy --no-internet "hi"` starts in Offline Mode with no probe and no Tor bootstrap, and still answers. `--no-internet=true` and `PIXY_OFFLINE=true` behave identically.
 
@@ -73,7 +75,7 @@ Three blockers undermined core user-facing guarantees. **All three are now fixed
 2. **Esc did not actually cancel an in-flight turn**; it only changed the UI locally while the stream and side-effectful tools kept running. — *fixed*
 3. **A successful internet probe followed by failed Tor bootstrap aborted the entire binary**, even for users who never call `internet`. — *fixed*
 
-Resource cleanup on session restore, UTF-8-safe SSE decoding, durable user messages on image errors, capability-probe consistency, path-confinement hardening, bounded background-job output and documentation sync are all fixed. The three architectural items — compaction checkpointing, portable token accounting and the duplicated HTTP policy — are closed too. In the minor cluster, m1 (a stalled error body could hang a turn) and m2 (worker diagnostics corrupting frames) are fixed; m3–m16 remain: localized correctness, observability and maintainability defects with straightforward fixes.
+Resource cleanup on session restore, UTF-8-safe SSE decoding, durable user messages on image errors, capability-probe consistency, path-confinement hardening, bounded background-job output and documentation sync are all fixed. The three architectural items — compaction checkpointing, portable token accounting and the duplicated HTTP policy — are closed too. In the minor cluster, m1 (a stalled error body could hang a turn), m2 (worker diagnostics corrupting frames), m3 (an explicit CLI endpoint losing to `models.yaml`) and m4 (loop-cycle labels rendering as `"?"`) are fixed; m5–m16 remain: localized correctness, observability and maintainability defects with straightforward fixes.
 
 ---
 
@@ -173,7 +175,7 @@ sequenceDiagram
 - **Prompt-injection hygiene.** Durable memory is injected as untrusted data, not instructions.
 - **Vision discipline.** One `resolve_image_support` rule, probes before session seeding, conditional schema advertisement, and a test guarding seed order.
 - **Good lifecycle hygiene on the normal path.** Explicit shutdown reaps jobs and closes Tor; one-shot mode reaps even on error.
-- **Healthy engineering baseline.** 548 tests, clean clippy, clean rustfmt, inline tests next to the code they cover.
+- **Healthy engineering baseline.** 550 tests, clean clippy, clean rustfmt, inline tests next to the code they cover.
 
 ---
 
@@ -481,7 +483,15 @@ The two transports stay separate on purpose, and that is now documented rather t
 
 - **m3 — Explicit CLI defaults cannot override `models.yaml`.** `src/config.rs:37-55`: saved values win whenever the CLI value equals the built-in default and the env var is unset. Use clap value sources to distinguish “defaulted” from “explicitly passed”.
 
+  **Status: FIXED.** `ArgSources::from_matches()` reads clap's own `ValueSource` for each endpoint argument, and `resolve_endpoint()` lets the saved config win only for arguments the user did not supply. `main()` parses into `ArgMatches` rather than `Cli::parse()`, because the latter discards the origin. The manual `std::env::var("PIXY_BASE_URL")`/`PIXY_MODEL` probes are gone: an env var already arrives as clap's `EnvVariable` source, so the origin check covers flag and env in one rule instead of two mechanisms that could disagree. `resolve_endpoint` is a free function, so the precedence rule is testable without touching the real home directory.
+
+  **Test:** `explicit_default_cli_value_overrides_models_yaml` — with a fixture `models.yaml`, omitting the flags takes the saved endpoint while passing the built-in default explicitly keeps the CLI value. The fixture is reached through `--home`, so a stray real `~/.pixy/models.yaml` cannot satisfy the assertions.
+
 - **m4 — Loop-cycle labels are always `"?"`.** `src/agent.rs:940-944`, `src/agent.rs:1123-1128`: signatures are `"{call_json}\0{result_hash}"`, but `short_sig_label()` parses the whole string as JSON. Split on `\0` before parsing the call part.
+
+  **Status: FIXED.** `short_sig_label()` splits on the separator and labels only the call half, so a cycle warning now names the calls it is warning about. The separator is the `SIG_SEP` constant rather than an inline `\u{0}` literal in both `check()` and the parser, so the writer and the reader cannot drift apart again. NUL is a safe boundary because JSON escapes it as `\u0000` — an argument can never contain a raw one.
+
+  **Test:** `stored_signature_labels_as_its_call_not_a_question_mark` — a stored signature labels as `bash cargo test`, matches what the live call produces, survives an argument containing the separator character, and still degrades to `"?"` on unparsable input.
 
 - **m5 — User-attached images are not downscaled.** `src/agent.rs:1517-1548`: the 8 MB cap is enforced, but original bytes are sent. `view_image` already downsizes to 1568 px; reuse that path before base64 encoding to avoid server vision-limit rejections.
 
@@ -533,7 +543,7 @@ The two transports stay separate on purpose, and that is now documented rather t
 1. **M8:** checkpoint compaction and replay summaries on restore. — *done*
 2. ~~**M10/M11:** backend-aware thinking fields and portable token accounting.~~ — done: one request shape (`ThinkingStyle`), plus server-reported usage, live calibration and a `TokenProfile` knob.
 3. ~~**M12:** consolidate HTTP/TLS policy across the reqwest and Tor paths.~~ — done: shared `src/net.rs` policy; only the transports and their TLS trust stay separate, deliberately.
-4. Fix the minor cluster m1–m16 in batches, with focused tests for each contract. — *in progress: m1 and m2 are done (3 tests added for m1); m3–m16 remain, and this is the highest-value work left*
+4. Fix the minor cluster m1–m16 in batches, with focused tests for each contract. — *in progress: m1–m4 are done (5 tests added); m5–m16 remain, and this is the highest-value work left*
 
 ### P3 — Roadmap items already implied by the design
 
@@ -574,7 +584,8 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 - `stalled_error_body_stops_at_the_cap_instead_of_hanging` ✅
 - `cancel_breaks_out_of_a_stalled_error_body` ✅
 - `fetch_models_reports_a_stalled_error_body` ✅
-- `explicit_default_cli_value_overrides_models_yaml`
+- `explicit_default_cli_value_overrides_models_yaml` ✅
+- `stored_signature_labels_as_its_call_not_a_question_mark` ✅
 - `sse_accepts_data_without_space`
 
 ---
@@ -594,4 +605,4 @@ The harness has a solid skeleton and unusually thoughtful tool contracts for a p
 
 P0, P1 and P2 are all complete. State teardown and the path/output boundaries are hardened (M1, M5, M6, M7), the documentation matches the code (M9), compaction is durable (M8), the reasoning request shape is backend-aware (M10), token accounting is portable (M11 — server-reported usage as the primary signal, live calibration against it, a documented fallback with a profile knob), and the HTTP policy is centralized (M12 — shared `src/net.rs`, with only the transports and their TLS trust remaining separate by design).
 
-The highest-value remaining work is the minor cluster m3–m16. None of them is a blocker and each has a straightforward fix, but m16 in particular is worth doing soon: `tokens.rs` accepts `data:` with or without the space, while the content parser at `src/llm.rs:502` still requires the exact `data: ` prefix, so a server emitting the other form silently loses its stream. m1 and m2 are now closed — the error-body read is bounded and cancel-aware, and worker diagnostics reach the transcript instead of the alternate screen. With the major issues closed, the remaining roadmap items can be added without compromising the core loop.
+The highest-value remaining work is the minor cluster m5–m16. None of them is a blocker and each has a straightforward fix, but m16 in particular is worth doing soon: `tokens.rs` accepts `data:` with or without the space, while the content parser at `src/llm.rs:502` still requires the exact `data: ` prefix, so a server emitting the other form silently loses its stream. m1–m4 are now closed — the error-body read is bounded and cancel-aware, worker diagnostics reach the transcript instead of the alternate screen, an explicit CLI endpoint survives a saved `models.yaml`, and loop-cycle warnings name the calls they detected. With the major issues closed, the remaining roadmap items can be added without compromising the core loop.
