@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1 and M2 are fixed too; M3–M12 and m1–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M4 are fixed too; M5–M12 and m1–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -26,7 +26,7 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 
 | Check | Result after remediation |
 |---|---|
-| `cargo test --bin pixy` | `486 passed; 0 failed; 4 ignored` (490 tests total) |
+| `cargo test --bin pixy` | `489 passed; 0 failed; 4 ignored` (493 tests total) |
 | `cargo clippy --bin pixy --all-targets` | clean |
 | `cargo fmt --check` | clean |
 
@@ -40,6 +40,8 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 |---|---|---|
 | M1 — session restore leaks jobs and the SOCKS relay | **Fixed** | 1 added |
 | M2 — streamed UTF-8 decoded per arbitrary chunk | **Fixed** | 3 added |
+| M3 — user message lost when image validation fails | **Fixed** | 1 added |
+| M4 — vision probe borrows capability from an unrelated model | **Fixed** | 2 added |
 
 Verified end to end on the built binary: `pixy --no-internet "hi"` starts in Offline Mode with no probe and no Tor bootstrap, and still answers. `--no-internet=true` and `PIXY_OFFLINE=true` behave identically.
 
@@ -286,6 +288,10 @@ This is especially likely with the persona’s `♡`/`♥`, CJK locales, emoji, 
 
 ### M3 — User message is lost when image validation fails
 
+**Status: FIXED.** Both early-return paths in `run_turn()` now persist the user's prose as a plain-text turn with an explicit `[attachment not sent: <cause>]` note before returning, so the durable transcript matches what the TUI showed and the model sees the request on the next turn. `persist_attachment_error()` is the single place that builds that record.
+
+**Test:** `image_validation_failure_still_persists_user_text`.
+
 **Evidence:** `src/agent.rs:429-462`, `src/agent.rs:1517-1548`.
 
 If images are attached but the model is not image-capable, or if `build_user_message()` fails (too many images, >8 MB, invalid payload), `run_turn()` emits an error and returns `Ok(())` before `session.push_message()`. The TUI already displayed the user text, so UI and durable transcript diverge; the model never sees the request, and `/sessions` restore loses it.
@@ -295,6 +301,10 @@ If images are attached but the model is not image-capable, or if `build_user_mes
 ---
 
 ### M4 — Vision probe borrows capability from an unrelated model
+
+**Status: FIXED.** `parse_model_supports_images()` now resolves the configured id only, with the same single-advertised-model exception `parse_context_window()` uses. An absent id returns `None`, so `resolve_image_support()` falls back to its conservative default instead of advertising `view_image` to a text-only endpoint. `VisionMode::On/Off` remains the explicit override.
+
+**Tests:** `vision_probe_does_not_borrow_first_model_capability`, `vision_probe_accepts_the_only_advertised_model`.
 
 **Evidence:** `src/llm.rs:267-272`, `src/llm.rs:354-360`, `src/tui.rs:162-172`, `src/agent.rs:79-86`.
 
@@ -446,8 +456,8 @@ For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`
 ### P1 — Correctness, security, and cost
 
 1. ~~**M2:** incremental UTF-8 SSE decoding.~~ — done, 3 tests.
-2. **M3:** never drop a user turn on attachment errors.
-3. **M4:** stop borrowing vision capability from unrelated models.
+2. ~~**M3:** never drop a user turn on attachment errors.~~ — done, 1 test.
+3. ~~**M4:** stop borrowing vision capability from unrelated models.~~ — done, 2 tests.
 4. **M5:** invert the temp-file age check correctly.
 5. **M6:** canonicalize the longest existing ancestor before accepting non-existent targets.
 6. **M7:** bound background-job output reads.
@@ -482,8 +492,8 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 - `tor_bootstrap_failure_degrades_to_offline_mode` ✅
 - `restoring_session_reaps_jobs_and_stops_relay` ✅
 - `sse_chunk_split_multibyte_character_is_not_corrupted` ✅
-- `image_validation_failure_still_persists_user_text`
-- `vision_probe_does_not_borrow_first_model_capability`
+- `image_validation_failure_still_persists_user_text` ✅
+- `vision_probe_does_not_borrow_first_model_capability` ✅
 - `fresh_full_output_file_survives_pruning`
 - `symlinked_parent_with_missing_leaf_is_rejected`
 - `jobs_poll_uses_bounded_output`

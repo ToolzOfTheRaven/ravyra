@@ -498,9 +498,14 @@ impl Worker {
         }
         let user_text = effective_user_text(text, &user_text, &candidates, &image_paths);
         if !image_paths.is_empty() && !self.tools.config.model_supports_images {
-            let _ = self.events.send(UiEvent::Error(
-                "image(s) were attached, but the current model is not configured as image-capable. Enable vision or use a vision model.".to_string(),
-            ));
+            let error = anyhow::anyhow!(
+                "the current model is not configured as image-capable; enable vision or use a vision model"
+            );
+            let _ = self.events.send(UiEvent::Error(error.to_string()));
+            // M3: the TUI already shows the user's text. Dropping the turn here
+            // would leave the durable transcript without it, so the model never
+            // sees the request and a `/sessions` restore loses it too.
+            self.persist_attachment_error(&user_text, &error)?;
             return Ok(());
         }
         if !image_paths.is_empty() {
@@ -518,11 +523,24 @@ impl Worker {
             Ok(message) => message,
             Err(error) => {
                 let _ = self.events.send(UiEvent::Error(error.to_string()));
+                self.persist_attachment_error(&user_text, &error)?;
                 return Ok(());
             }
         };
         self.session.push_message(message)?;
         self.streaming_conversation().await
+    }
+
+    /// Persist the user's prose as plain text with an explicit note about why
+    /// the attachment could not be sent (M3). Without this the UI and the
+    /// session diverge: the user sees their message, the transcript does not.
+    fn persist_attachment_error(&mut self, user_text: &str, error: &anyhow::Error) -> Result<()> {
+        let content = format!(
+            "{user_text}\n\n[attachment not sent: {error}]",
+            user_text = user_text.trim(),
+            error = error
+        );
+        self.session.push("user", &content)
     }
 
     /// Messages for the next model call: the session plus a transient
@@ -2081,6 +2099,37 @@ mod tests {
         std::fs::write(&path, vec![0u8; (MAX_IMAGE_BYTES as usize) + 1]).unwrap();
         let err = build_user_message("x", &[path]).unwrap_err().to_string();
         assert!(err.contains("too large"));
+    }
+
+    /// M3: an attachment error must not swallow the user's message. The TUI has
+    /// already rendered it, so the transcript needs a plain-text copy or the
+    /// model and any later `/sessions` restore never see the request.
+    #[tokio::test]
+    async fn image_validation_failure_still_persists_user_text() {
+        let (config, dir) = temp_config();
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, b"not really a png").unwrap();
+        let (events, _received) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: CompactionGate::default(),
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+        };
+        worker.tools.config.model_supports_images = false;
+
+        worker.run_turn("compare @shot.png for me").await.unwrap();
+
+        let last = worker.session.messages.last().unwrap();
+        let content = last["content"].as_str().unwrap();
+        assert_eq!(last["role"], json!("user"));
+        assert!(content.contains("compare"), "prose was lost: {content}");
+        assert!(content.contains("attachment not sent"), "{content}");
     }
 
     /// M1: a restore must tear down the outgoing context's OS resources.

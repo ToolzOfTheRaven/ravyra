@@ -288,12 +288,19 @@ fn apply_thinking_mode(body: &mut Value, mode: ThinkingMode) {
 }
 
 /// Best-effort: infer whether a model supports image/vision inputs from /models metadata.
+///
+/// M4: the entry must be the configured model. Falling back to `data.first()`
+/// lets a typo or stale alias borrow vision from an unrelated model, which
+/// advertises `view_image` and sends image payloads a text-only endpoint
+/// rejects. The single-entry exception mirrors `parse_context_window`; explicit
+/// `VisionMode::On/Off` stays the override path.
 fn parse_model_supports_images(body: &Value, model: &str) -> Option<bool> {
     let data = body["data"].as_array()?;
-    let entry = data
-        .iter()
-        .find(|m| m["id"].as_str() == Some(model))
-        .or_else(|| data.first())?;
+    let entry = match data.iter().find(|m| m["id"].as_str() == Some(model)) {
+        Some(entry) => entry,
+        None if data.len() == 1 => data.first()?,
+        None => return None,
+    };
 
     for key in [
         "supports_vision",
@@ -1521,6 +1528,34 @@ mod tests {
             parse_model_supports_images(&body, "qwen4-35b-a3b-ud-iq4_xs"),
             Some(true)
         );
+    }
+
+    /// M4: a configured id that is absent from /models must not inherit the
+    /// first entry's vision flag — that advertises `view_image` to a text-only
+    /// endpoint and sends payloads it rejects.
+    #[test]
+    fn vision_probe_does_not_borrow_first_model_capability() {
+        let body = json!({"data": [
+            {"id": "vision-model", "supports_vision": true},
+            {"id": "text-model", "supports_vision": false}
+        ]});
+        assert_eq!(parse_model_supports_images(&body, "typo-model"), None);
+        assert_eq!(
+            parse_model_supports_images(&body, "text-model"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_model_supports_images(&body, "vision-model"),
+            Some(true)
+        );
+    }
+
+    /// With exactly one advertised model there is nothing to borrow from, so
+    /// the single-entry exception still applies (mirrors parse_context_window).
+    #[test]
+    fn vision_probe_accepts_the_only_advertised_model() {
+        let body = json!({"data": [{"id": "only", "supports_vision": true}]});
+        assert_eq!(parse_model_supports_images(&body, "configured"), Some(true));
     }
 
     #[test]
