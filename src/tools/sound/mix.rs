@@ -179,8 +179,8 @@ pub fn parse_mix(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Resul
         let resolved = ctx
             .resolve_path(&json!({"file_path": name}))
             .map_err(|error| anyhow!("layers[{index}] ({name}): {error}"))?;
-        let (samples, rate) = read_layer(&resolved)
-            .with_context(|| format!("layers[{index}] ({name})"))?;
+        let (samples, rate) =
+            read_layer(&resolved).with_context(|| format!("layers[{index}] ({name})"))?;
 
         match sample_rate {
             None => sample_rate = Some(rate),

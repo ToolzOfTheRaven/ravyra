@@ -119,9 +119,7 @@ impl Curve {
         match name.trim().to_ascii_lowercase().as_str() {
             "linear" | "lin" => Ok(Self::Linear),
             "exp" | "exponential" => Ok(Self::Exponential),
-            other => anyhow::bail!(
-                "unknown curve '{other}'. Use 'linear' or 'exp' (exponential)."
-            ),
+            other => anyhow::bail!("unknown curve '{other}'. Use 'linear' or 'exp' (exponential)."),
         }
     }
 }
@@ -193,9 +191,9 @@ impl Waveform {
             "square" => Ok(Self::Square),
             "saw" | "sawtooth" => Ok(Self::Saw),
             "triangle" | "tri" => Ok(Self::Triangle),
-            other => anyhow::bail!(
-                "unknown waveform '{other}'. Use sine, square, saw or triangle."
-            ),
+            other => {
+                anyhow::bail!("unknown waveform '{other}'. Use sine, square, saw or triangle.")
+            }
         }
     }
 
@@ -221,7 +219,11 @@ impl Waveform {
                 Waveform::Square => 0.0,
                 Waveform::Saw => 1.0 / harmonic as f64,
                 Waveform::Triangle if harmonic % 2 == 1 => {
-                    let sign = if (harmonic / 2).is_multiple_of(2) { 1.0 } else { -1.0 };
+                    let sign = if (harmonic / 2).is_multiple_of(2) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                     sign / (harmonic * harmonic) as f64
                 }
                 Waveform::Triangle => 0.0,
@@ -255,7 +257,11 @@ struct Lcg(u64);
 impl Lcg {
     fn new(seed: u64) -> Self {
         // A zero state is a fixed point for an LCG, so nudge it awake.
-        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
     }
 
     fn next_f64(&mut self) -> f64 {
@@ -479,7 +485,10 @@ mod tests {
 
         let tri = Waveform::Triangle.partials(100.0, 2_000.0);
         assert!(tri.iter().all(|p| (p.freq / 100.0) % 2.0 == 1.0));
-        assert!(tri.iter().any(|p| p.amp < 0.0), "triangle needs negative partials");
+        assert!(
+            tri.iter().any(|p| p.amp < 0.0),
+            "triangle needs negative partials"
+        );
     }
 
     /// Band-limiting: nothing may be placed above the Nyquist guard.
@@ -637,7 +646,9 @@ mod tests {
         assert!(err.contains("44100"), "{err}");
         let err = check_freq(-5.0).unwrap_err().to_string();
         assert!(err.contains("positive"), "{err}");
-        let err = check_partial_count(MAX_PARTIALS + 1).unwrap_err().to_string();
+        let err = check_partial_count(MAX_PARTIALS + 1)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains(&MAX_PARTIALS.to_string()), "{err}");
     }
 
@@ -660,12 +671,15 @@ mod tests {
     #[test]
     fn a_voice_describes_itself_for_the_receipt() {
         let voice = Voice {
-            partials: vec![Partial::new(440.0, 0.5), Partial {
-                freq: 200.0,
-                amp: 1.0,
-                phase: 0.0,
-                glide_to: Some(600.0),
-            }],
+            partials: vec![
+                Partial::new(440.0, 0.5),
+                Partial {
+                    freq: 200.0,
+                    amp: 1.0,
+                    phase: 0.0,
+                    glide_to: Some(600.0),
+                },
+            ],
             noise: Some(NoiseSpec {
                 amount: 0.2,
                 lowpass: 0.5,

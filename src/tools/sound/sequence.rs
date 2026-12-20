@@ -289,7 +289,12 @@ impl Arrangement {
             let note = chord.arp[(step as usize) % chord.arp.len()];
             let voice = pitch_shift(&self.lead.samples, note / self.lead.reference_hz);
             let at = bar_start + step as f64 * spacing;
-            add(out, &voice, to_frames(at, self.sample_rate), section.arp_gain);
+            add(
+                out,
+                &voice,
+                to_frames(at, self.sample_rate),
+                section.arp_gain,
+            );
         }
     }
 }
@@ -312,16 +317,28 @@ pub fn bar_drum_events(bar_start_secs: f64, beat_secs: f64) -> Vec<DrumEvent> {
     for index in 0..STEPS_PER_BAR {
         let at = bar_start_secs + index as f64 * step;
         if index % 4 == 0 {
-            events.push(DrumEvent { voice: DrumVoice::Kick, at_secs: at });
+            events.push(DrumEvent {
+                voice: DrumVoice::Kick,
+                at_secs: at,
+            });
         }
         if index % 8 == 4 {
-            events.push(DrumEvent { voice: DrumVoice::Snare, at_secs: at });
+            events.push(DrumEvent {
+                voice: DrumVoice::Snare,
+                at_secs: at,
+            });
         }
         if index % 2 == 0 {
-            events.push(DrumEvent { voice: DrumVoice::Hat, at_secs: at });
+            events.push(DrumEvent {
+                voice: DrumVoice::Hat,
+                at_secs: at,
+            });
         }
         if index % 4 == 2 {
-            events.push(DrumEvent { voice: DrumVoice::OpenHat, at_secs: at });
+            events.push(DrumEvent {
+                voice: DrumVoice::OpenHat,
+                at_secs: at,
+            });
         }
     }
     events
@@ -456,8 +473,8 @@ fn read_stem(
     let resolved = ctx
         .resolve_path(&json!({"file_path": name}))
         .map_err(|error| anyhow!("{label} ({name}): {error}"))?;
-    let bytes = std::fs::read(&resolved)
-        .with_context(|| format!("{label} ({name}) — render it first"))?;
+    let bytes =
+        std::fs::read(&resolved).with_context(|| format!("{label} ({name}) — render it first"))?;
     wav::decode_wav(&bytes).with_context(|| format!("{label} ({name})"))
 }
 
@@ -500,9 +517,18 @@ pub fn parse_arrangement(
     let sections = parse_sections(call)?;
     check_sections_cover(&sections, bars)?;
 
-    let fade_in = mix::check_secs(call["fade_in"].as_f64().unwrap_or(DEFAULT_FADE_IN), "fade_in")?;
-    let fade_out = mix::check_secs(call["fade_out"].as_f64().unwrap_or(DEFAULT_FADE_OUT), "fade_out")?;
-    let peak = call["peak"].as_f64().unwrap_or(DEFAULT_PEAK).clamp(0.0, 1.0);
+    let fade_in = mix::check_secs(
+        call["fade_in"].as_f64().unwrap_or(DEFAULT_FADE_IN),
+        "fade_in",
+    )?;
+    let fade_out = mix::check_secs(
+        call["fade_out"].as_f64().unwrap_or(DEFAULT_FADE_OUT),
+        "fade_out",
+    )?;
+    let peak = call["peak"]
+        .as_f64()
+        .unwrap_or(DEFAULT_PEAK)
+        .clamp(0.0, 1.0);
 
     Ok(Arrangement {
         chords,
@@ -566,11 +592,10 @@ pub fn parse_arp(entry: &Value, index: usize) -> anyhow::Result<Vec<f64>> {
     );
     let mut out = Vec::with_capacity(notes.len());
     for (position, note) in notes.iter().enumerate() {
-        let hz = note
-            .as_f64()
-            .with_context(|| format!("chords[{index}].arp[{position}] must be a frequency in Hz"))?;
-        synth::check_freq(hz)
-            .with_context(|| format!("chords[{index}].arp[{position}]"))?;
+        let hz = note.as_f64().with_context(|| {
+            format!("chords[{index}].arp[{position}] must be a frequency in Hz")
+        })?;
+        synth::check_freq(hz).with_context(|| format!("chords[{index}].arp[{position}]"))?;
         out.push(hz);
     }
     Ok(out)
@@ -609,7 +634,10 @@ fn parse_kit(
         }
     }
     anyhow::ensure!(
-        !kit.kick.is_empty() || !kit.snare.is_empty() || !kit.hat.is_empty() || !kit.open_hat.is_empty(),
+        !kit.kick.is_empty()
+            || !kit.snare.is_empty()
+            || !kit.hat.is_empty()
+            || !kit.open_hat.is_empty(),
         "the kit names no readable stem — point at least one voice at a WAV file"
     );
     Ok(kit)
@@ -629,9 +657,11 @@ fn parse_lead(
     };
     let (samples, rate) = read_stem(ctx, name, "lead")?;
     rates.check("lead", name, rate)?;
-    let reference_hz =
-        synth::check_freq(object["reference_hz"].as_f64().unwrap_or(440.0))?;
-    Ok(Lead { samples, reference_hz })
+    let reference_hz = synth::check_freq(object["reference_hz"].as_f64().unwrap_or(440.0))?;
+    Ok(Lead {
+        samples,
+        reference_hz,
+    })
 }
 
 /// Parse the sections, falling back to the reference arrangement when the caller
@@ -663,11 +693,17 @@ pub fn parse_sections(call: &Value) -> anyhow::Result<Vec<Section>> {
         };
         out.push(Section {
             bars: bars as u32,
-            pad_gain: check_gain(entry["pad_gain"].as_f64().unwrap_or(DEFAULT_PAD_GAIN), index)?,
+            pad_gain: check_gain(
+                entry["pad_gain"].as_f64().unwrap_or(DEFAULT_PAD_GAIN),
+                index,
+            )?,
             bass: entry["bass"].as_bool().unwrap_or(true),
             drums: entry["drums"].as_bool().unwrap_or(true),
             arp_steps: entry["arp_steps"].as_u64().unwrap_or(0) as u32,
-            arp_gain: check_gain(entry["arp_gain"].as_f64().unwrap_or(DEFAULT_ARP_GAIN), index)?,
+            arp_gain: check_gain(
+                entry["arp_gain"].as_f64().unwrap_or(DEFAULT_ARP_GAIN),
+                index,
+            )?,
             lowpass,
         });
     }
@@ -725,9 +761,7 @@ mod tests {
     fn the_grid_lays_four_on_the_floor() {
         // 100 BPM: one beat is 0.6s, so a bar is 2.4s.
         let events = bar_drum_events(0.0, 0.6);
-        let count = |voice: DrumVoice| {
-            events.iter().filter(|event| event.voice == voice).count()
-        };
+        let count = |voice: DrumVoice| events.iter().filter(|event| event.voice == voice).count();
         assert_eq!(count(DrumVoice::Kick), 4, "a kick on every beat");
         assert_eq!(count(DrumVoice::Snare), 2, "snares on 2 and 4");
         assert_eq!(count(DrumVoice::Hat), 8, "closed hats on the eighths");
@@ -737,7 +771,10 @@ mod tests {
     #[test]
     fn the_grid_starts_where_the_bar_starts() {
         let events = bar_drum_events(4.8, 0.6);
-        let first = events.iter().map(|event| event.at_secs).fold(f64::MAX, f64::min);
+        let first = events
+            .iter()
+            .map(|event| event.at_secs)
+            .fold(f64::MAX, f64::min);
         assert!((first - 4.8).abs() < 1e-9, "first hit at {first}");
     }
 
@@ -769,10 +806,16 @@ mod tests {
     #[test]
     fn a_lowpass_darkens_a_bright_signal() {
         // Alternating samples at 8kHz are a 4kHz square: the brightest thing here.
-        let bright: Vec<f64> = (0..2000).map(|index| if index % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let bright: Vec<f64> = (0..2000)
+            .map(|index| if index % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
         let dark = lowpass(&bright, 200.0, 8000);
-        let rms = |slice: &[f64]| (slice.iter().map(|v| v * v).sum::<f64>() / slice.len() as f64).sqrt();
-        assert!(rms(&dark) < rms(&bright) * 0.2, "the filter barely did anything");
+        let rms =
+            |slice: &[f64]| (slice.iter().map(|v| v * v).sum::<f64>() / slice.len() as f64).sqrt();
+        assert!(
+            rms(&dark) < rms(&bright) * 0.2,
+            "the filter barely did anything"
+        );
         assert_eq!(dark.len(), bright.len(), "the filter keeps the length");
     }
 
@@ -788,17 +831,38 @@ mod tests {
     #[test]
     fn sections_tile_the_arrangement_in_order() {
         let sections = vec![
-            Section { bars: 2, pad_gain: 0.3, bass: false, drums: false, arp_steps: 0, arp_gain: 0.0, lowpass: None },
-            Section { bars: 3, pad_gain: 0.3, bass: true, drums: true, arp_steps: 0, arp_gain: 0.0, lowpass: None },
+            Section {
+                bars: 2,
+                pad_gain: 0.3,
+                bass: false,
+                drums: false,
+                arp_steps: 0,
+                arp_gain: 0.0,
+                lowpass: None,
+            },
+            Section {
+                bars: 3,
+                pad_gain: 0.3,
+                bass: true,
+                drums: true,
+                arp_steps: 0,
+                arp_gain: 0.0,
+                lowpass: None,
+            },
         ];
         let offsets = section_offsets(&sections);
         assert_eq!(offsets[0].0, 0);
-        assert_eq!(offsets[1].0, 2, "the second section starts where the first ended");
+        assert_eq!(
+            offsets[1].0, 2,
+            "the second section starts where the first ended"
+        );
     }
 
     #[test]
     fn sections_that_miss_bars_are_refused_with_both_numbers() {
-        let err = check_sections_cover(&default_sections(), 20).unwrap_err().to_string();
+        let err = check_sections_cover(&default_sections(), 20)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("25"), "{err}");
         assert!(err.contains("20"), "{err}");
     }
@@ -846,8 +910,17 @@ mod tests {
         assert_eq!(samples[0], 0.0, "the track starts from silence");
         assert!((samples[50] - 1.0).abs() < 1e-9, "the middle is untouched");
         // 0.01s at 1kHz is ten frames of fade on each leg.
-        assert!(samples[95] > samples[99], "the tail must fall: {} -> {}", samples[95], samples[99]);
-        assert!(samples[99] < 0.2, "the last frame must be nearly out: {}", samples[99]);
+        assert!(
+            samples[95] > samples[99],
+            "the tail must fall: {} -> {}",
+            samples[95],
+            samples[99]
+        );
+        assert!(
+            samples[99] < 0.2,
+            "the last frame must be nearly out: {}",
+            samples[99]
+        );
     }
 
     #[test]

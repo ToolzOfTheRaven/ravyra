@@ -26,9 +26,7 @@ pub mod wav;
 use anyhow::Context as _;
 use preset::{Preset, PRESETS};
 use serde_json::{json, Value};
-use synth::{
-    Curve, Envelope, NoiseSpec, Partial, Voice, Waveform, DEFAULT_SAMPLE_RATE,
-};
+use synth::{Curve, Envelope, NoiseSpec, Partial, Voice, Waveform, DEFAULT_SAMPLE_RATE};
 
 /// Default output peak: loud, but with headroom so a sum of partials cannot
 /// clip on the way out.
@@ -77,10 +75,7 @@ pub fn schema() -> Value {
 }
 
 /// Dispatch one `sound` call.
-pub fn run(
-    ctx: &crate::tools::ToolContext,
-    call: &Value,
-) -> anyhow::Result<Value> {
+pub fn run(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Result<Value> {
     match call["action"].as_str().unwrap_or("presets") {
         "presets" => Ok(presets_action()),
         "render" => render_action(ctx, call),
@@ -107,13 +102,16 @@ fn presets_action() -> Value {
 
 fn render_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Result<Value> {
     let path = ctx.resolve_path(call)?;
-    let duration = synth::check_duration(
-        call["duration"].as_f64().unwrap_or(1.0),
-    )?;
+    let duration = synth::check_duration(call["duration"].as_f64().unwrap_or(1.0))?;
     let sample_rate = synth::check_sample_rate(
-        call["sample_rate"].as_u64().unwrap_or(DEFAULT_SAMPLE_RATE as u64) as u32,
+        call["sample_rate"]
+            .as_u64()
+            .unwrap_or(DEFAULT_SAMPLE_RATE as u64) as u32,
     )?;
-    let peak = call["peak"].as_f64().unwrap_or(DEFAULT_PEAK).clamp(0.0, 1.0);
+    let peak = call["peak"]
+        .as_f64()
+        .unwrap_or(DEFAULT_PEAK)
+        .clamp(0.0, 1.0);
 
     let (voice, preset) = build_voice(call, sample_rate)?;
     synth::require_sound(&voice)?;
@@ -163,15 +161,13 @@ fn mix_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Result<V
     let fade_out = call["fade_out"].as_f64().unwrap_or(DEFAULT_FADE_OUT);
     mix::check_secs(fade_in, "fade_in")?;
     mix::check_secs(fade_out, "fade_out")?;
-    let peak = call["peak"].as_f64().unwrap_or(DEFAULT_PEAK).clamp(0.0, 1.0);
+    let peak = call["peak"]
+        .as_f64()
+        .unwrap_or(DEFAULT_PEAK)
+        .clamp(0.0, 1.0);
 
-    let (samples, gain) = mix::combine(
-        &parsed.tracks,
-        parsed.sample_rate,
-        fade_in,
-        fade_out,
-        peak,
-    )?;
+    let (samples, gain) =
+        mix::combine(&parsed.tracks, parsed.sample_rate, fade_in, fade_out, peak)?;
     let bytes = wav::encode_wav(&samples, parsed.sample_rate)?;
     crate::tools::atomic_write(&path, &bytes)
         .with_context(|| format!("writing {}", path.display()))?;
@@ -205,7 +201,9 @@ fn sequence_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Res
 
     // Measured rather than requested: the glue pass moves the ceiling, so the
     // receipt reports what the file holds instead of what was asked for.
-    let peak = samples.iter().fold(0.0f64, |acc, value| acc.max(value.abs()));
+    let peak = samples
+        .iter()
+        .fold(0.0f64, |acc, value| acc.max(value.abs()));
     Ok(json!({
         "ok": true,
         "path": path.display().to_string(),
@@ -271,9 +269,8 @@ pub(crate) fn build_voice(
     call: &Value,
     sample_rate: u32,
 ) -> anyhow::Result<(Voice, Option<Preset>)> {
-    let fundamental = synth::check_freq(
-        call["fundamental"].as_f64().unwrap_or(DEFAULT_FUNDAMENTAL),
-    )?;
+    let fundamental =
+        synth::check_freq(call["fundamental"].as_f64().unwrap_or(DEFAULT_FUNDAMENTAL))?;
 
     let mut preset = None;
     let mut voice = if let Some(name) = call["preset"].as_str() {
@@ -303,7 +300,10 @@ pub(crate) fn build_voice(
             !partials.is_empty(),
             "wave '{name}' at {fundamental}Hz produced no partials — pass a lower fundamental or a higher sample_rate"
         );
-        Voice { partials, noise: None }
+        Voice {
+            partials,
+            noise: None,
+        }
     } else {
         Voice::default()
     };
@@ -320,13 +320,10 @@ pub(crate) fn build_voice(
 fn parse_partials(partials: &[Value]) -> anyhow::Result<Vec<Partial>> {
     let mut out = Vec::with_capacity(partials.len());
     for (index, entry) in partials.iter().enumerate() {
-        let freq = entry["freq"]
-            .as_f64()
-            .with_context(|| {
-                format!("partials[{index}] is missing a numeric 'freq' (the frequency in Hz)")
-            })?;
-        synth::check_freq(freq)
-            .with_context(|| format!("partials[{index}] has freq {freq}"))?;
+        let freq = entry["freq"].as_f64().with_context(|| {
+            format!("partials[{index}] is missing a numeric 'freq' (the frequency in Hz)")
+        })?;
+        synth::check_freq(freq).with_context(|| format!("partials[{index}] has freq {freq}"))?;
         let amp = entry["amp"].as_f64().unwrap_or(1.0);
         anyhow::ensure!(
             amp.is_finite() && amp.abs() <= 100.0,
@@ -405,7 +402,10 @@ fn build_envelope(call: &Value) -> anyhow::Result<Option<Envelope>> {
     let envelope = Envelope {
         attack: read("attack", default.attack)?,
         decay: read("decay", default.decay)?,
-        sustain: object["sustain"].as_f64().unwrap_or(default.sustain).clamp(0.0, 1.0),
+        sustain: object["sustain"]
+            .as_f64()
+            .unwrap_or(default.sustain)
+            .clamp(0.0, 1.0),
         release: read("release", default.release)?,
     };
     Ok(Some(envelope))
@@ -458,7 +458,10 @@ mod tests {
         // 0.5s at 8kHz is 4000 frames.
         assert_eq!(result["frames"], 4000);
         assert!(result["bytes"].as_u64().unwrap() >= 44);
-        assert!(result["rms"].as_f64().unwrap() > 0.0, "the file is not silent");
+        assert!(
+            result["rms"].as_f64().unwrap() > 0.0,
+            "the file is not silent"
+        );
         assert!(workdir(&ctx).join("bell.wav").exists());
         std::fs::remove_dir_all(dir).ok();
     }
@@ -704,15 +707,15 @@ mod tests {
     #[tokio::test]
     async fn the_presets_action_lists_every_preset() {
         let (mut ctx, dir) = crate::tools::test_tool_context();
-        let result = crate::tools::dispatch(
-            &mut ctx,
-            &json!({"tool": "sound", "action": "presets"}),
-        )
-        .await
-        .unwrap();
+        let result =
+            crate::tools::dispatch(&mut ctx, &json!({"tool": "sound", "action": "presets"}))
+                .await
+                .unwrap();
         let presets = result["presets"].as_array().unwrap();
         assert_eq!(presets.len(), PRESETS.len());
-        assert!(presets.iter().all(|p| p["description"].as_str().unwrap().len() > 5));
+        assert!(presets
+            .iter()
+            .all(|p| p["description"].as_str().unwrap().len() > 5));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -751,7 +754,8 @@ mod tests {
             .unwrap_or_else(|error| panic!("{} failed: {error}", preset.slug()));
             assert!(
                 result["rms"].as_f64().unwrap() > 0.0,
-                "{} rendered silence", preset.slug()
+                "{} rendered silence",
+                preset.slug()
             );
         }
         std::fs::remove_dir_all(dir).ok();
@@ -780,13 +784,10 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_action_lists_the_valid_ones() {
         let (mut ctx, dir) = crate::tools::test_tool_context();
-        let err = crate::tools::dispatch(
-            &mut ctx,
-            &json!({"tool": "sound", "action": "explode"}),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
+        let err = crate::tools::dispatch(&mut ctx, &json!({"tool": "sound", "action": "explode"}))
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("render"), "{err}");
         assert!(err.contains("inspect"), "{err}");
         std::fs::remove_dir_all(dir).ok();
@@ -805,7 +806,10 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("preset"), "{err}");
-        assert!(!workdir(&ctx).join("empty.wav").exists(), "nothing was written");
+        assert!(
+            !workdir(&ctx).join("empty.wav").exists(),
+            "nothing was written"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1055,13 +1059,18 @@ mod tests {
     async fn a_sequence_arranges_its_stems_into_a_track() {
         let (mut ctx, dir) = crate::tools::test_tool_context();
         render_track_stems(&mut ctx).await;
-        let result = crate::tools::dispatch(&mut ctx, &sequence_call("song.wav")).await.unwrap();
+        let result = crate::tools::dispatch(&mut ctx, &sequence_call("song.wav"))
+            .await
+            .unwrap();
         assert_eq!(result["ok"], true);
         assert!((result["bpm"].as_f64().unwrap() - 100.0).abs() < 1e-9);
         assert_eq!(result["bars"], 4);
         // Four bars of 4/4 at 100 BPM is 9.6s, and 8kHz makes 76800 frames.
         assert_eq!(result["frames"], 76800);
-        assert!(result["rms"].as_f64().unwrap() > 0.0, "the track is not silent");
+        assert!(
+            result["rms"].as_f64().unwrap() > 0.0,
+            "the track is not silent"
+        );
         assert!(workdir(&ctx).join("song.wav").exists());
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1072,7 +1081,9 @@ mod tests {
     async fn the_sequence_receipt_reports_the_arrangement() {
         let (mut ctx, dir) = crate::tools::test_tool_context();
         render_track_stems(&mut ctx).await;
-        let result = crate::tools::dispatch(&mut ctx, &sequence_call("song.wav")).await.unwrap();
+        let result = crate::tools::dispatch(&mut ctx, &sequence_call("song.wav"))
+            .await
+            .unwrap();
         assert_eq!(result["chords"], 1);
         assert!((result["bar_secs"].as_f64().unwrap() - 2.4).abs() < 1e-9);
         let sections = result["sections"].as_array().unwrap();
@@ -1197,7 +1208,13 @@ mod tests {
                 std::fs::write(dir.join(format!("{stem}.wav")), bytes).unwrap();
             }
         }
-        for stem in ["lead_pluck", "drum_kick", "drum_snare", "drum_hat", "drum_ohat"] {
+        for stem in [
+            "lead_pluck",
+            "drum_kick",
+            "drum_snare",
+            "drum_hat",
+            "drum_ohat",
+        ] {
             let bytes = std::fs::read(format!("{stem}.wav"))
                 .unwrap_or_else(|error| panic!("{stem}.wav missing: {error}"));
             std::fs::write(dir.join(format!("{stem}.wav")), bytes).unwrap();
@@ -1231,9 +1248,16 @@ mod tests {
         // The arrangement is a full minute, and the reference sections tile it.
         assert!((result["duration_secs"].as_f64().unwrap() - 60.0).abs() < 1e-6);
         assert_eq!(result["sections"].as_array().unwrap().len(), 6);
-        assert!(result["rms"].as_f64().unwrap() > 0.05, "the track is too quiet");
+        assert!(
+            result["rms"].as_f64().unwrap() > 0.05,
+            "the track is too quiet"
+        );
 
-        std::fs::copy(dir.join("cyberpunk_track.wav"), out_dir.join("cyberpunk_track.wav")).unwrap();
+        std::fs::copy(
+            dir.join("cyberpunk_track.wav"),
+            out_dir.join("cyberpunk_track.wav"),
+        )
+        .unwrap();
         println!("reference track written to {}", out_dir.display());
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1338,10 +1362,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let (samples, rate) = wav::decode_wav(
-            &std::fs::read(workdir(&ctx).join("bell.wav")).unwrap(),
-        )
-        .unwrap();
+        let (samples, rate) =
+            wav::decode_wav(&std::fs::read(workdir(&ctx).join("bell.wav")).unwrap()).unwrap();
         let window = |from: usize, to: usize| {
             let slice = &samples[from..to];
             (slice.iter().map(|s| s * s).sum::<f64>() / slice.len() as f64).sqrt()
@@ -1375,16 +1397,17 @@ mod tests {
         )
         .await
         .unwrap();
-        let (samples, rate) = wav::decode_wav(
-            &std::fs::read(workdir(&ctx).join("organ.wav")).unwrap(),
-        )
-        .unwrap();
+        let (samples, rate) =
+            wav::decode_wav(&std::fs::read(workdir(&ctx).join("organ.wav")).unwrap()).unwrap();
         let window = |from: usize, to: usize| {
             let slice = &samples[from..to];
             (slice.iter().map(|s| s * s).sum::<f64>() / slice.len() as f64).sqrt()
         };
         let early = window(rate as usize / 4, rate as usize / 4 + rate as usize / 10);
-        let late = window(3 * rate as usize / 4, 3 * rate as usize / 4 + rate as usize / 10);
+        let late = window(
+            3 * rate as usize / 4,
+            3 * rate as usize / 4 + rate as usize / 10,
+        );
         assert!(
             late > early * 0.7,
             "an organ must hold: early {early:.4} late {late:.4}"
@@ -1412,17 +1435,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result["envelope"]["decay"], 0.0);
-        let (samples, rate) = wav::decode_wav(
-            &std::fs::read(workdir(&ctx).join("bell_flat.wav")).unwrap(),
-        )
-        .unwrap();
+        let (samples, rate) =
+            wav::decode_wav(&std::fs::read(workdir(&ctx).join("bell_flat.wav")).unwrap()).unwrap();
         let window = |from: usize, to: usize| {
             let slice = &samples[from..to];
             (slice.iter().map(|s| s * s).sum::<f64>() / slice.len() as f64).sqrt()
         };
         let peak = samples.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
         let early = window(rate as usize / 4, rate as usize / 4 + rate as usize / 10);
-        let late = window(3 * rate as usize / 4, 3 * rate as usize / 4 + rate as usize / 10);
+        let late = window(
+            3 * rate as usize / 4,
+            3 * rate as usize / 4 + rate as usize / 10,
+        );
         // A bell is peaky (crest factor ~2.4), so its RMS sits below the peak —
         // what matters is that a flat envelope holds the same level throughout.
         assert!(peak > 0.8, "the render is too quiet: {peak:.4}");
@@ -1521,7 +1545,10 @@ mod tests {
         assert_eq!(result["layers"].as_array().unwrap().len(), 2);
         // 0.2s at 8kHz, both layers the same length.
         assert_eq!(result["frames"], 1600);
-        assert!(result["rms"].as_f64().unwrap() > 0.0, "the mix is not silent");
+        assert!(
+            result["rms"].as_f64().unwrap() > 0.0,
+            "the mix is not silent"
+        );
         assert!(workdir(&ctx).join("track.wav").exists());
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1588,10 +1615,8 @@ mod tests {
         .unwrap();
         // 0.1s of silence plus 0.1s of tone.
         assert_eq!(result["frames"], 1600);
-        let (samples, _) = wav::decode_wav(
-            &std::fs::read(workdir(&ctx).join("delayed.wav")).unwrap(),
-        )
-        .unwrap();
+        let (samples, _) =
+            wav::decode_wav(&std::fs::read(workdir(&ctx).join("delayed.wav")).unwrap()).unwrap();
         assert!(
             samples[..800].iter().all(|s| s.abs() < 1e-6),
             "the lead-in must be silent"

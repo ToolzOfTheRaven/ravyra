@@ -381,7 +381,8 @@ mod tests {
             let partial = &voice.partials[0];
             assert!(
                 partial.freq > partial.glide_to.unwrap(),
-                "{} must glide down", preset.slug()
+                "{} must glide down",
+                preset.slug()
             );
         }
     }
@@ -410,11 +411,16 @@ mod tests {
             assert_eq!(
                 curve,
                 Curve::Exponential,
-                "{} should fall exponentially", preset.slug()
+                "{} should fall exponentially",
+                preset.slug()
             );
             // Late in a long render the envelope has to be nearly gone.
             let late = envelope.at(0.9, 1.0, curve);
-            assert!(late < 0.05, "{} is still at {late:.3} near the end", preset.slug());
+            assert!(
+                late < 0.05,
+                "{} is still at {late:.3} near the end",
+                preset.slug()
+            );
             // And it must be loud early: a hit starts fast.
             let early = envelope.at(0.01, 1.0, curve);
             assert!(early > 0.5, "{} never gets loud: {early:.3}", preset.slug());
@@ -428,7 +434,11 @@ mod tests {
             let envelope = preset.envelope();
             let curve = preset.curve();
             let middle = envelope.at(0.5, 1.0, curve);
-            assert!(middle > 0.9, "{} fades in the middle: {middle:.3}", preset.slug());
+            assert!(
+                middle > 0.9,
+                "{} fades in the middle: {middle:.3}",
+                preset.slug()
+            );
         }
     }
 
@@ -448,7 +458,8 @@ mod tests {
             let end = envelope.at(1.0, 1.0, preset.curve());
             assert!(
                 end < 0.001,
-                "{} ends at {end:.5}, which is still audible", preset.slug()
+                "{} ends at {end:.5}, which is still audible",
+                preset.slug()
             );
         }
     }

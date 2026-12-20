@@ -139,12 +139,7 @@ pub fn decode_wav(bytes: &[u8]) -> anyhow::Result<(Vec<f64>, u32)> {
 }
 
 /// Convert a PCM/float payload to mono `f64` in -1..1.
-fn decode_samples(
-    data: &[u8],
-    format: u16,
-    bits: u16,
-    channels: u16,
-) -> anyhow::Result<Vec<f64>> {
+fn decode_samples(data: &[u8], format: u16, bits: u16, channels: u16) -> anyhow::Result<Vec<f64>> {
     let bytes_per_sample = (u32::from(bits) / 8) as usize;
     anyhow::ensure!(
         bytes_per_sample >= 1,
@@ -424,7 +419,9 @@ mod tests {
 
     #[test]
     fn a_non_riff_file_is_refused_by_name() {
-        let err = decode_wav(b"this is not audio at all").unwrap_err().to_string();
+        let err = decode_wav(b"this is not audio at all")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("RIFF"), "{err}");
     }
 
@@ -464,7 +461,10 @@ mod tests {
         bytes.extend_from_slice(&2u32.to_le_bytes());
         bytes.extend_from_slice(&[0u8; 2]);
         let err = decode_wav(&bytes).unwrap_err().to_string();
-        assert!(err.contains("ulaw") || err.contains("7 is not supported"), "{err}");
+        assert!(
+            err.contains("ulaw") || err.contains("7 is not supported"),
+            "{err}"
+        );
         assert!(err.contains("float"), "{err}");
     }
 }
