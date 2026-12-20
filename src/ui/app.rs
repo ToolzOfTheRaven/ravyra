@@ -4386,12 +4386,12 @@ mod tests {
             Some(settings_dialog::SettingsDialog::Persona(_))
         ));
 
-        // Name the user, then Tab across the remaining 11 fields; Enter on
+        // Name the user, then Tab across the remaining 12 fields; Enter on
         // the last one submits the whole form.
         for c in "Alex".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
-        for _ in 0..11 {
+        for _ in 0..12 {
             app.handle_key(key(KeyCode::Tab));
         }
         assert!(matches!(
