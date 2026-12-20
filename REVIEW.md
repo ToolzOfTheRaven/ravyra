@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M10 are fixed too; M11, M12 and m1–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too; m1–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -14,6 +14,9 @@
 | `cargo clippy --all-targets` | clean |
 | `cargo fmt --all -- --check` | clean |
 | Rust source size | `33,669` lines across `src/**/*.rs` |
+
+*These are the counts as of the original review. Current counts are in* Remediation status.
+
 | `git status --short` before this review | clean |
 
 A clean test/lint run is a good baseline, but the blockers below were behavioral and integration-level: they were not covered by the inline suite at the time of the review. That is no longer true for B1–B3 — each now has named regression tests.
@@ -22,12 +25,12 @@ A clean test/lint run is a good baseline, but the blockers below were behavioral
 
 ## Remediation status
 
-The three P0 blockers are fixed in place. Everything else in this document is still open.
+The three P0 blockers are fixed in place, and every major issue (M1–M12) is closed. The minor cluster m1–m16 is still open.
 
 | Check | Result after remediation |
 |---|---|
-| `cargo test --bin pixy` | `492 passed; 0 failed; 4 ignored` (496 tests total) |
-| `cargo clippy --bin pixy --all-targets` | clean |
+| `cargo test` | `536 passed; 0 failed; 4 ignored` (540 tests total) |
+| `cargo clippy --all-targets` | clean |
 | `cargo fmt --check` | clean |
 
 | Blocker | Status | Regression tests |
@@ -45,7 +48,11 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 | M5 — full-output pruning deletes fresh truncation-recovery files | **Fixed** | 1 added |
 | M6 — workdir confinement bypassed via an existing symlinked parent | **Fixed** | 1 added |
 | M7 — background-job output read into memory without a cap | **Fixed** | 1 added |
+| M8 — compaction is not checkpointed | **Fixed** | 3 added |
 | M9 — source-of-truth documentation has drifted materially | **Fixed** | n/a |
+| M10 — thinking mode sends three nonstandard fields at once | **Fixed** | 3 added |
+| M11 — context token accounting is calibrated to one server/model | **Fixed** | 3 added |
+| M12 — two HTTP/TLS stacks coexist | **Fixed** | 2 added |
 
 Verified end to end on the built binary: `pixy --no-internet "hi"` starts in Offline Mode with no probe and no Tor bootstrap, and still answers. `--no-internet=true` and `PIXY_OFFLINE=true` behave identically.
 
@@ -61,7 +68,7 @@ Three blockers undermined core user-facing guarantees. **All three are now fixed
 2. **Esc did not actually cancel an in-flight turn**; it only changed the UI locally while the stream and side-effectful tools kept running. — *fixed*
 3. **A successful internet probe followed by failed Tor bootstrap aborted the entire binary**, even for users who never call `internet`. — *fixed*
 
-The most important follow-up work is resource cleanup on session restore, UTF-8-safe SSE decoding, durable user messages on image errors, capability-probe consistency, path-confinement hardening, bounded background-job output, and documentation sync. Several of these are small, testable fixes; a few are architectural (compaction checkpointing, portable token accounting, duplicated HTTP stack).
+Resource cleanup on session restore, UTF-8-safe SSE decoding, durable user messages on image errors, capability-probe consistency, path-confinement hardening, bounded background-job output and documentation sync are all fixed. The three architectural items — compaction checkpointing, portable token accounting and the duplicated HTTP policy — are closed too. What remains is the minor cluster m1–m16: localized correctness, observability and maintainability defects with straightforward fixes.
 
 ---
 
@@ -161,7 +168,7 @@ sequenceDiagram
 - **Prompt-injection hygiene.** Durable memory is injected as untrusted data, not instructions.
 - **Vision discipline.** One `resolve_image_support` rule, probes before session seeding, conditional schema advertisement, and a test guarding seed order.
 - **Good lifecycle hygiene on the normal path.** Explicit shutdown reaps jobs and closes Tor; one-shot mode reaps even on error.
-- **Healthy engineering baseline.** 474 tests, clean clippy, clean rustfmt, inline tests next to the code they cover.
+- **Healthy engineering baseline.** 540 tests, clean clippy, clean rustfmt, inline tests next to the code they cover.
 
 ---
 
@@ -423,7 +430,17 @@ For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`
 
 `ClassWeights` are explicitly “measured against the live server’s own `usage.prompt_tokens`” with roughly 10% margin. The harness otherwise accepts any OpenAI-compatible endpoint. A different tokenizer can under-count and overflow the real window, or over-count and compact far too early. Image token constants are likewise back-solved from one observed 131k overflow.
 
-**Fix:** use server-reported usage when available, expose model-specific calibration profiles, or integrate a real tokenizer where feasible. Keep the heuristic as fallback and document its calibration target.
+**Fix:** use server-reported usage when available, expose model-specific calibration profiles, or integrate a real tokenizer where feasible. Keep the heuristic as fallback and document its calibration target. — *done*
+
+**Status: FIXED.** Three parts, because one of them alone would not have been honest:
+
+1. **Server-reported usage is now the primary signal.** `LlmClient` parses `usage.prompt_tokens` off the SSE stream (top-level *and* nested under the choice, since the field name differs across the ecosystem — `prompt_tokens`, `input_tokens`, `prompt_eval_count`, `prompt_eval_length`, `input_token_count` all recognised) and carries it on `AssistantTurn.prompt_tokens`. A usage-only chunk with no content delta is read by its own parser, so it is not mistaken for "nothing arrived" and dropped.
+2. **`TokenCalibration` learns the correction.** The worker pairs its estimate with the server's count via `TokenMeter::observe` and applies the learned ratio to every later estimate. Deliberately **asymmetric**: an under-count is corrected in full (that is the failure that overflows the window and gets the request rejected), an over-count only half-way (chasing downward corrections aggressively is how a harness starts under-counting on the next, differently-shaped request). Moving average, two samples before it moves at all, clamped to 0.5×–4×, and a ±5% noise band is treated as "already right" rather than stored as drift. This also folds in what a per-character heuristic can never see: image tiles, chat-template overhead and tokenizer quirks become one measured number instead of a guess.
+3. **The heuristic is the documented fallback, with a profile knob.** `models::TokenProfile` (`generic` | `conservative`) is persisted as `token_profile` in `models.yaml` (`#[serde(default)]`, so existing files load unchanged) and set from the `/model` dialog's `tokenizer` field. `conservative` prices every class 25% above `generic` for an endpoint whose tokenizer is unknown — derived from `GENERIC` by a test rather than hand-fitted, so the two tables cannot drift. The calibration target is stated in the module docs: **one** OpenAI-compatible server serving a Qwen-family MoE model, which is exactly why calibration exists.
+
+The meter is reset on a model switch (`Worker::apply_model_config`): a correction measured against the wrong tokenizer is worse than no correction at all. The trigger, the exhaustion check and the UI meter all price off the same corrected number, so they cannot disagree. The compaction inputs were also bundled into a `CompactionCheck` struct, which replaced an 8-argument function.
+
+**Tests:** `token_meter_prices_with_its_configured_profile`, `token_meter_without_calibration_matches_the_plain_count`, `token_meter_follows_the_servers_reported_count`, `model_dialog_round_trips_the_tokenizer_profile`, plus the `tokens.rs` suite (`under_counting_is_corrected_upward`, `over_counting_is_corrected_only_half_way`, `a_report_inside_the_noise_band_does_not_move_the_count`, `the_correction_is_clamped_to_a_sane_band`, `zero_estimates_and_zero_reports_are_ignored`, `the_corrected_count_rounds_up`, `the_conservative_weights_are_the_generic_ones_scaled_up`, `every_spelling_of_prompt_tokens_is_recognised`, `a_usage_object_nested_under_the_choice_is_found`).
 
 ---
 
@@ -433,7 +450,13 @@ For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`
 
 `reqwest` handles `/models` and `/chat/completions`; the `internet` tool hand-rolls HTTP/1.1 over Tor `DataStream`s using `tokio-rustls`/`rustls`. Some duplication is unavoidable because Arti streams are not reqwest transports, but the harness now maintains two sets of headers, redirects, timeouts, body limits, TLS trust decisions, and error shapes.
 
-**Fix:** keep Arti for circuit isolation but funnel ordinary HTTPS through one client abstraction where possible; at minimum centralize timeout/error/body-limit policy so the two stacks cannot drift.
+**Fix:** keep Arti for circuit isolation but funnel ordinary HTTPS through one client abstraction where possible; at minimum centralize timeout/error/body-limit policy so the two stacks cannot drift. — *done*
+
+**Status: FIXED.** The policy is centralized in a new `src/net.rs` and the duplication that remains is the duplication that *has* to remain. Both stacks now read one number for: the redirect budget (`MAX_REDIRECTS`), the response-head cap (`MAX_HEAD_BYTES`), the zip-bomb rule (`compressed_body_limit` + `GZIP_RAW_MULTIPLIER`), the connect/header/stream-idle/metadata timeouts, and the error-body cap. `is_redirect`, `is_endpoint_failure` and `classify_status` are shared, and `StatusVerdict` (`Success` | `Endpoint` | `Refused`) replaces the two private, differently-named predicates (`is_exit_failure` in the Tor stack, an inline `status >= 400` in the model client) that used to encode the same distinction twice.
+
+The two transports stay separate on purpose, and that is now documented rather than accidental: an Arti `DataStream` is not a reqwest transport, so they cannot share a client. The TLS trust decisions stay separate too — the model endpoint is usually plain HTTP to a local server while `internet` verifies against the Mozilla root set through Tor. That difference is the *reason* for two stacks, not an oversight to paper over. A test pins the shared redirect budget so the two cannot silently diverge again.
+
+**Tests:** `the_shared_redirect_budget_is_one_number`, `the_status_verdicts_split_below_400_from_endpoint_from_refused`, `only_an_endpoint_failure_is_worth_retrying`, `redirects_and_endpoint_failures_are_disjoint`, `the_compressed_body_cap_is_the_decoded_cap_times_the_multiplier`, `the_timeouts_are_ordered_from_connect_to_stream_silence`.
 
 ---
 
@@ -495,9 +518,9 @@ For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`
 ### P2 — Architecture hardening
 
 1. **M8:** checkpoint compaction and replay summaries on restore. — *done*
-2. **M10/M11:** backend-aware thinking fields and portable token accounting. — *M10 done; M11 open*
-3. **M12:** consolidate HTTP/TLS policy across the reqwest and Tor paths.
-4. Fix the minor cluster m1–m16 in batches, with focused tests for each contract.
+2. ~~**M10/M11:** backend-aware thinking fields and portable token accounting.~~ — done: one request shape (`ThinkingStyle`), plus server-reported usage, live calibration and a `TokenProfile` knob.
+3. ~~**M12:** consolidate HTTP/TLS policy across the reqwest and Tor paths.~~ — done: shared `src/net.rs` policy; only the transports and their TLS trust stay separate, deliberately.
+4. Fix the minor cluster m1–m16 in batches, with focused tests for each contract. — *open; this is the highest-value remaining work*
 
 ### P3 — Roadmap items already implied by the design
 
@@ -528,6 +551,13 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 - `compaction_checkpoints_the_compacted_context_into_the_transcript` ✅
 - `load_replays_the_latest_checkpoint_instead_of_the_superseded_history` ✅
 - `thinking_mode_sends_exactly_one_backend_shape` ✅
+- `compaction_checkpoints_the_compacted_context_into_the_transcript` ✅
+- `token_meter_prices_with_its_configured_profile` ✅
+- `token_meter_follows_the_servers_reported_count` ✅
+- `under_counting_is_corrected_upward` ✅
+- `over_counting_is_corrected_only_half_way` ✅
+- `the_shared_redirect_budget_is_one_number` ✅
+- `the_status_verdicts_split_below_400_from_endpoint_from_refused` ✅
 - `explicit_default_cli_value_overrides_models_yaml`
 - `sse_accepts_data_without_space`
 
@@ -546,4 +576,6 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 
 The harness has a solid skeleton and unusually thoughtful tool contracts for a project of this size. The three blockers were concentrated in narrow integration seams — attachment parsing, Esc cancellation wiring, and Tor startup policy — and were fixed without redesigning the worker model, which is the strongest signal that the architecture underneath is sound.
 
-P0 is complete, and P1 is now complete too: state teardown and the path/output boundaries are hardened (M1, M5, M6, M7) and the documentation matches the code (M9). P2 is now partly done as well — compaction is durable (M8) and the reasoning request shape is backend-aware (M10). The highest-value remaining work is portable token accounting (M11), the HTTP/TLS consolidation (M12) and the minor cluster behind them. Once those are done, the remaining roadmap items can be added without compromising the core loop.
+P0, P1 and P2 are all complete. State teardown and the path/output boundaries are hardened (M1, M5, M6, M7), the documentation matches the code (M9), compaction is durable (M8), the reasoning request shape is backend-aware (M10), token accounting is portable (M11 — server-reported usage as the primary signal, live calibration against it, a documented fallback with a profile knob), and the HTTP policy is centralized (M12 — shared `src/net.rs`, with only the transports and their TLS trust remaining separate by design).
+
+The highest-value remaining work is the minor cluster m1–m16. None of them is a blocker and each has a straightforward fix, but m16 in particular is worth doing soon: `tokens.rs` accepts `data:` with or without the space, while the content parser at `src/llm.rs:502` still requires the exact `data: ` prefix, so a server emitting the other form silently loses its stream. With the major issues closed, the remaining roadmap items can be added without compromising the core loop.

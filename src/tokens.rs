@@ -1,0 +1,733 @@
+//! Token estimation for the context window, plus live calibration against the
+//! server's own accounting.
+//!
+//! M11: the character-class weights below were fitted against **one** server's
+//! `usage.prompt_tokens` with roughly a 10% margin. The harness accepts any
+//! OpenAI-compatible endpoint, and every model ships a different tokenizer, so
+//! a fixed heuristic is wrong in one direction or the other: under-count and
+//! the server rejects the request (it never truncates), over-count and
+//! compaction fires far too early and burns a summarizer round for nothing.
+//!
+//! So the heuristic is no longer the whole answer. It is the *starting point*,
+//! and once the server reports `usage.prompt_tokens` for a request we sent,
+//! [`TokenCalibration`] learns the ratio between our estimate and the truth and
+//! corrects future counts. It also fixes what a per-character heuristic can
+//! never see: image tiles, chat-template overhead and tokenizer quirks are
+//! folded into one measured number instead of being guessed.
+//!
+//! The heuristic stays the fallback — a server that reports nothing simply keeps
+//! the documented weights, and `TokenProfile::Conservative` is the explicit
+//! choice for an endpoint whose tokenizer is unknown.
+
+/// Weight of one character class, in thousandths of a token.
+///
+/// Per-1000 integers keep the count in integer math; a single divisor is wrong
+/// in both directions on the payloads this harness sends (code, JSON tool
+/// results, tables, CJK, digits), where characters-per-token ranges from ~2 to
+/// ~11.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassWeights {
+    /// ASCII letters: cheap, they merge into word-pieces.
+    pub ascii_letter: u32,
+    /// ASCII digits: a BPE merges them poorly, roughly one token each.
+    pub digit: u32,
+    /// ASCII punctuation: `"`, `{`, `;`, `|` are near their own token.
+    pub ascii_punct: u32,
+    /// Ordinary spaces: mostly absorbed into the following word.
+    pub space: u32,
+    /// Newlines: a line break is its own token in most chat templates.
+    pub newline: u32,
+    /// Tabs: tool output is indented with them, priced like a newline.
+    pub tab: u32,
+    /// Cyrillic letters: roughly one token per three to four characters.
+    pub cyrillic: u32,
+    /// CJK ideographs, kana and hangul: roughly one token per two characters.
+    pub cjk: u32,
+    /// Accented Latin letters (ä ö ü ß é …): word-pieces split early, so one
+    /// costs several times an ASCII letter.
+    pub accented: u32,
+    /// Anything else non-ASCII (emoji, box drawing, CJK punctuation …).
+    pub other: u32,
+}
+
+impl ClassWeights {
+    /// Token weight of one character, in thousandths.
+    pub fn weight_of(self, character: char) -> u32 {
+        match classify(character) {
+            CharacterClass::AsciiLetter => self.ascii_letter,
+            CharacterClass::Digit => self.digit,
+            CharacterClass::AsciiPunctuation => self.ascii_punct,
+            CharacterClass::Space => self.space,
+            CharacterClass::Newline => self.newline,
+            CharacterClass::Tab => self.tab,
+            CharacterClass::Cyrillic => self.cyrillic,
+            CharacterClass::Cjk => self.cjk,
+            CharacterClass::AccentedLetter => self.accented,
+            CharacterClass::Other => self.other,
+        }
+    }
+
+    /// Multiply every class by `num/den`, rounding up.
+    ///
+    /// Derives [`CONSERVATIVE`] from [`GENERIC`] instead of hand-fitting a
+    /// second set of numbers that would drift from the first. Test-only: the
+    /// shipped tables are constants, and this is what keeps them honest.
+    #[cfg(test)]
+    fn scaled(self, num: u32, den: u32) -> Self {
+        let scale =
+            |weight: u32| (u64::from(weight) * u64::from(num)).div_ceil(u64::from(den)) as u32;
+        Self {
+            ascii_letter: scale(self.ascii_letter),
+            digit: scale(self.digit),
+            ascii_punct: scale(self.ascii_punct),
+            space: scale(self.space),
+            newline: scale(self.newline),
+            tab: scale(self.tab),
+            cyrillic: scale(self.cyrillic),
+            cjk: scale(self.cjk),
+            accented: scale(self.accented),
+            other: scale(self.other),
+        }
+    }
+}
+
+/// Weights fitted against the local development server with a ~10% safety
+/// margin: over-counting fires compaction slightly early, under-counting gets
+/// the request rejected — the failure mode this module exists to prevent.
+///
+/// **Calibration target:** one OpenAI-compatible server serving a Qwen-family
+/// MoE model. That is a single data point, which is exactly why
+/// [`TokenCalibration`] exists — every other endpoint corrects from here.
+pub const GENERIC: ClassWeights = ClassWeights {
+    ascii_letter: 215,
+    digit: 1_240,
+    ascii_punct: 650,
+    space: 115,
+    newline: 1_490,
+    tab: 1_115,
+    cyrillic: 280,
+    cjk: 490,
+    accented: 1_050,
+    other: 900,
+};
+
+/// Prices every class 25% above [`GENERIC`], for an endpoint whose tokenizer is
+/// unknown.
+///
+/// Deliberate asymmetry: over-counting costs an early compaction, under-counting
+/// costs a rejected request and a lost turn. When nothing is known about a
+/// server, err on the expensive side. Live calibration overrides this as soon
+/// as the server reports usage, so the penalty is temporary.
+pub const CONSERVATIVE: ClassWeights = ClassWeights {
+    ascii_letter: 269,
+    digit: 1_550,
+    ascii_punct: 813,
+    space: 144,
+    newline: 1_863,
+    tab: 1_394,
+    cyrillic: 350,
+    cjk: 613,
+    accented: 1_313,
+    other: 1_125,
+};
+
+/// Which set of character weights to estimate with.
+///
+/// Persisted as `token_profile` in `models.yaml`, because the right answer is a
+/// property of the endpoint, not of the harness.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TokenProfile {
+    /// The fitted default. Correct for the calibration target, corrected by
+    /// [`TokenCalibration`] everywhere else.
+    #[default]
+    Generic,
+    /// Every class priced 25% higher: for an endpoint whose tokenizer is
+    /// unknown, where an early compaction beats a rejected request.
+    Conservative,
+}
+
+impl TokenProfile {
+    /// The weights this profile estimates with.
+    pub fn weights(self) -> ClassWeights {
+        match self {
+            TokenProfile::Generic => GENERIC,
+            TokenProfile::Conservative => CONSERVATIVE,
+        }
+    }
+
+    /// Display name for the status line and the `/model` dialog.
+    pub fn label(self) -> &'static str {
+        match self {
+            TokenProfile::Generic => "generic",
+            TokenProfile::Conservative => "conservative",
+        }
+    }
+
+    /// Parse a profile name (case/separator insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().replace(['-', ' '], "_").as_str() {
+            "generic" | "default" | "auto" => Some(Self::Generic),
+            "conservative" | "safe" | "pessimistic" => Some(Self::Conservative),
+            _ => None,
+        }
+    }
+
+    /// Profile names, for the `/model` dialog and error messages.
+    pub const NAMES: [&'static str; 2] = ["generic", "conservative"];
+}
+
+/// The token-costing class of one character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharacterClass {
+    AsciiLetter,
+    Digit,
+    AsciiPunctuation,
+    Space,
+    Newline,
+    Tab,
+    Cyrillic,
+    Cjk,
+    AccentedLetter,
+    Other,
+}
+
+/// Classify one character for token costing.
+///
+/// The CJK ranges cover the blocks that actually appear in sessions (kana, CJK
+/// ideographs, hangul, CJK punctuation); everything else non-ASCII is one coarse
+/// class, because a tokenizer's behaviour there is unpredictable enough that a
+/// flat charge is the honest answer.
+fn classify(character: char) -> CharacterClass {
+    let code = character as u32;
+    if code == b'\n' as u32 {
+        return CharacterClass::Newline;
+    }
+    if code == b'\t' as u32 {
+        return CharacterClass::Tab;
+    }
+    if character.is_whitespace() {
+        return CharacterClass::Space;
+    }
+    if code < 0x80 {
+        return if character.is_ascii_alphabetic() {
+            CharacterClass::AsciiLetter
+        } else if character.is_ascii_digit() {
+            CharacterClass::Digit
+        } else {
+            CharacterClass::AsciiPunctuation
+        };
+    }
+    if is_cjk(code) {
+        return CharacterClass::Cjk;
+    }
+    if (0x0400..=0x06FF).contains(&code) {
+        return CharacterClass::Cyrillic;
+    }
+    if is_accented_latin(code) {
+        return CharacterClass::AccentedLetter;
+    }
+    CharacterClass::Other
+}
+
+/// CJK ideographs plus the kana, hangul and CJK-punctuation blocks.
+fn is_cjk(code: u32) -> bool {
+    (0x3000..=0x303F).contains(&code) // CJK symbols and punctuation
+        || (0x3040..=0x30FF).contains(&code) // hiragana + katakana
+        || (0x3400..=0x4DBF).contains(&code) // ext A
+        || (0x4E00..=0x9FFF).contains(&code) // unified ideographs
+        || (0xAC00..=0xD7AF).contains(&code) // hangul syllables
+        || (0xF900..=0xFAFF).contains(&code) // compatibility ideographs
+}
+
+/// True for accented Latin letters (ä ö ü ß é ñ …) and Greek.
+///
+/// A range table rather than a Unicode crate: the estimate only has to tell
+/// "letter that tokenizers split" apart from "symbol or emoji", and these are
+/// the blocks that appear in real sessions. Anything outside falls to `Other`.
+fn is_accented_latin(code: u32) -> bool {
+    (0x00C0..=0x024F).contains(&code) // Latin Extended-A/B
+        || (0x1E00..=0x1EFF).contains(&code) // Latin Extended Additional
+        || (0x0370..=0x03FF).contains(&code) // Greek and Coptic
+}
+
+/// Estimate tokens in `text` with explicit weights.
+///
+/// Rounds up: a partial token still occupies the window.
+pub fn estimate_with(weights: ClassWeights, text: &str) -> usize {
+    let mut weighted = 0u64;
+    for character in text.chars() {
+        weighted += u64::from(weights.weight_of(character));
+    }
+    weighted.div_ceil(1_000) as usize
+}
+
+/// Estimate tokens in `text` with the default profile's weights.
+pub fn estimate(text: &str) -> usize {
+    estimate_with(GENERIC, text)
+}
+
+// ---------------------------------------------------------------------------
+// Live calibration against the server's own usage accounting
+// ---------------------------------------------------------------------------
+
+/// One thousandths-per-mille correction factor: 1000 means the estimate is
+/// exact, 2000 means the server counted twice what we predicted.
+const EXACT_MILLI: u32 = 1_000;
+
+/// Ratio outside this band is treated as noise and not chased.
+const NOISE_BAND_MILLI: u32 = 50;
+
+/// Samples required before any correction is applied, so one unusual response
+/// cannot move the count for the rest of the session.
+const MIN_SAMPLES: usize = 2;
+
+/// Weight of one new observation in the moving average, in thousandths (250 =
+/// 1/4). Expressed in the same units as the ratio so the blend is one integer
+/// expression instead of two divisions that would each round independently.
+const NEW_SAMPLE_MILLI: u32 = 250;
+const OLD_SAMPLE_MILLI: u32 = EXACT_MILLI - NEW_SAMPLE_MILLI;
+
+/// Hard clamps on the correction, so a single malformed or bizarre report can
+/// never make the count useless in either direction.
+const RATIO_MIN_MILLI: u32 = 500;
+const RATIO_MAX_MILLI: u32 = 4_000;
+
+/// Running correction between our estimate and the server's own count.
+///
+/// The server reports `usage.prompt_tokens` for a request; we know what we
+/// estimated for that same request. The ratio is the ground truth for *this*
+/// endpoint and *this* model, including everything a character heuristic cannot
+/// see — image tiles, chat-template overhead, tokenizer quirks.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenCalibration {
+    /// Moving average of the correction, in thousandths.
+    ratio_milli: u32,
+    samples: usize,
+}
+
+impl Default for TokenCalibration {
+    fn default() -> Self {
+        Self {
+            // Start at "the estimate is exact": the weights already carry their
+            // own margin, so an uncalibrated session behaves exactly as before.
+            ratio_milli: EXACT_MILLI,
+            samples: 0,
+        }
+    }
+}
+
+impl TokenCalibration {
+    /// Whether a correction is being applied yet.
+    pub fn is_active(&self) -> bool {
+        self.samples >= MIN_SAMPLES
+    }
+
+    /// Observations folded in so far, and the current correction in
+    /// thousandths (1000 = no correction).
+    ///
+    /// Read by the tests that pin the convergence behaviour; the runtime path
+    /// only ever calls [`observe`](Self::observe) and [`apply`](Self::apply).
+    #[cfg(test)]
+    fn samples(&self) -> usize {
+        self.samples
+    }
+
+    #[cfg(test)]
+    fn ratio_milli(&self) -> u32 {
+        self.ratio_milli
+    }
+
+    /// Fold one (estimate, server-reported) pair into the average.
+    ///
+    /// Asymmetric on purpose. Under-counting is corrected **in full**: it is the
+    /// failure that overflows the window and gets the request rejected. Over-
+    /// counting is corrected only **half-way**, because it merely compacts early
+    /// — and chasing a downward correction aggressively is exactly how a harness
+    /// ends up under-counting on the next, differently-shaped request.
+    pub fn observe(&mut self, estimated: usize, reported: usize) {
+        if estimated == 0 || reported == 0 {
+            return;
+        }
+        let ratio = (reported as u64 * 1_000 / estimated as u64) as u32;
+        let target = if ratio >= EXACT_MILLI {
+            ratio
+        } else {
+            EXACT_MILLI - (EXACT_MILLI - ratio) / 2
+        };
+        let target = target.clamp(RATIO_MIN_MILLI, RATIO_MAX_MILLI);
+        // Inside the noise band the estimate is already right; pull toward exact
+        // instead of storing a wobble as if it were drift.
+        let target = if target.abs_diff(EXACT_MILLI) <= NOISE_BAND_MILLI {
+            EXACT_MILLI
+        } else {
+            target
+        };
+        // Blend in the new observation, one integer expression so the two
+        // halves cannot round apart from each other.
+        let blended = u64::from(self.ratio_milli) * u64::from(OLD_SAMPLE_MILLI)
+            + u64::from(target) * u64::from(NEW_SAMPLE_MILLI);
+        self.ratio_milli = (blended / u64::from(EXACT_MILLI)) as u32;
+        self.samples += 1;
+    }
+
+    /// Apply the learned correction to one estimate, rounding up.
+    ///
+    /// Rounds up because the corrected number is the one compared against the
+    /// trigger line: a rounded-down correction would quietly under-count.
+    pub fn apply(&self, estimated: usize) -> usize {
+        if !self.is_active() {
+            return estimated;
+        }
+        let scaled = estimated as u64 * u64::from(self.ratio_milli) + 999;
+        (scaled / 1_000) as usize
+    }
+
+    /// Forget everything learned.
+    ///
+    /// A model switch already builds a fresh meter (see
+    /// `Worker::apply_model_config`), so this exists for the test that pins the
+    /// reset behaviour rather than for a second way to reach it.
+    #[cfg(test)]
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Pull a prompt-token count out of one SSE line.
+///
+/// Usage rides on a chunk that carries no content delta, and some servers only
+/// report it on the final chunk (or with `stream_options`). Reading it here,
+/// separately from the content-delta parser, means a usage-only chunk is not
+/// mistaken for "nothing arrived" and dropped.
+///
+/// `None` for anything that is not a `data:` line, for `[DONE]`, and for a
+/// chunk without a usable count — all of which are the normal case.
+pub fn parse_prompt_tokens_usage(line: &str) -> Option<usize> {
+    let data = line.strip_prefix("data:")?.trim();
+    if data == "[DONE]" || data.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    // `usage` is a top-level field on OpenAI-compatible streams; a few servers
+    // nest it under the choice, so both are tried.
+    parse_prompt_tokens(&parsed["usage"])
+        .or_else(|| parse_prompt_tokens(&parsed["choices"][0]["usage"]))
+}
+
+/// Pull a prompt-token count out of a server-reported `usage` object.
+///
+/// The field name differs across the OpenAI-compatible ecosystem, so every
+/// spelling seen in the wild is tried. Returns `None` when the payload carries
+/// no usable count — that is the normal case for a server that does not report
+/// usage, and the caller keeps the plain heuristic.
+pub fn parse_prompt_tokens(usage: &serde_json::Value) -> Option<usize> {
+    for key in [
+        "prompt_tokens",
+        "input_tokens",
+        "prompt_eval_count",
+        "prompt_eval_length",
+        "input_token_count",
+    ] {
+        if let Some(count) = usage.get(key).and_then(serde_json::Value::as_u64) {
+            return usize::try_from(count).ok().filter(|count| *count > 0);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn estimate_rounds_up() {
+        assert_eq!(estimate(""), 0);
+        // Four letters = 860 thousandths, rounded up to one token.
+        assert_eq!(estimate("abcd"), 1);
+        assert_eq!(estimate("abcde"), 2);
+        // 1000 letters = 215_000 thousandths.
+        assert_eq!(estimate(&"x".repeat(1_000)), 215);
+    }
+
+    /// The point of the class weights: a single divisor is wrong in both
+    /// directions, so each class has to be priced on its own.
+    #[test]
+    fn estimate_prices_hard_classes_above_letters() {
+        let letters = estimate(&"a".repeat(100));
+        let digits = estimate(&"1".repeat(100));
+        let punctuation = estimate(&"|".repeat(100));
+        assert!(digits > letters, "digits must cost more than letters");
+        assert!(
+            punctuation > letters,
+            "punctuation must cost more than letters"
+        );
+    }
+
+    #[test]
+    fn estimate_counts_characters_not_bytes() {
+        assert_eq!(estimate("ä"), 2);
+        let german = "äöü".repeat(400); // 1200 chars, 2400 bytes
+        assert_eq!(estimate(&german), 1260);
+    }
+
+    /// M11: the conservative profile must actually be more expensive, and by a
+    /// known factor — a "safe" profile that counts less is worse than none.
+    #[test]
+    fn the_conservative_profile_costs_more_than_the_default() {
+        for sample in [
+            "fn main() {}",
+            "const X: usize = 4_096;",
+            "你好，世界",
+            "äöüß éèê",
+            "|{};\n\t",
+        ] {
+            let generic = estimate_with(TokenProfile::Generic.weights(), sample);
+            let conservative = estimate_with(TokenProfile::Conservative.weights(), sample);
+            assert!(
+                conservative >= generic,
+                "conservative must never count less than generic: {sample:?}"
+            );
+        }
+        // And it is materially higher, not a rounding nudge.
+        let sample = "the quick brown fox jumps over the lazy dog".repeat(20);
+        let generic = estimate_with(TokenProfile::Generic.weights(), &sample);
+        let conservative = estimate_with(TokenProfile::Conservative.weights(), &sample);
+        assert!(
+            conservative * 4 >= generic * 5,
+            "conservative should be ~25% above generic: {generic} vs {conservative}"
+        );
+    }
+
+    #[test]
+    fn profile_names_parse_case_and_separator_insensitively() {
+        assert_eq!(
+            TokenProfile::from_name("Generic"),
+            Some(TokenProfile::Generic)
+        );
+        assert_eq!(
+            TokenProfile::from_name("conservative"),
+            Some(TokenProfile::Conservative)
+        );
+        assert_eq!(
+            TokenProfile::from_name(" Conservative "),
+            Some(TokenProfile::Conservative)
+        );
+        assert_eq!(
+            TokenProfile::from_name("safe"),
+            Some(TokenProfile::Conservative)
+        );
+        assert_eq!(TokenProfile::from_name("nonsense"), None);
+    }
+
+    /// The conservative weights are derived from the generic ones, so a change
+    /// to the fitted set propagates instead of leaving two hand-fitted tables.
+    #[test]
+    fn the_conservative_weights_are_the_generic_ones_scaled_up() {
+        assert_eq!(CONSERVATIVE, GENERIC.scaled(5, 4));
+    }
+
+    #[test]
+    fn an_uncalibrated_session_counts_exactly_what_the_heuristic_says() {
+        let calibration = TokenCalibration::default();
+        assert!(!calibration.is_active());
+        assert_eq!(calibration.ratio_milli(), EXACT_MILLI);
+        assert_eq!(calibration.apply(1_234), 1_234);
+        assert_eq!(calibration.samples(), 0);
+    }
+
+    /// The whole point of M11: a server that counts twice what we predicted must
+    /// pull the count up, and only after it has been observed more than once.
+    #[test]
+    fn under_counting_is_corrected_upward() {
+        let mut calibration = TokenCalibration::default();
+        calibration.observe(1_000, 2_000);
+        assert!(
+            !calibration.is_active(),
+            "one sample is not enough to move it"
+        );
+        assert_eq!(calibration.apply(1_000), 1_000);
+
+        calibration.observe(1_000, 2_000);
+        assert!(calibration.is_active());
+        assert!(
+            calibration.apply(1_000) > 1_000,
+            "a 2x under-count must raise the estimate"
+        );
+        assert!(
+            calibration.apply(1_000) < 2_000,
+            "one sample moves the average, it does not jump to it"
+        );
+    }
+
+    /// Over-counting is corrected half-way, never in full: chasing a downward
+    /// correction aggressively is how a harness starts under-counting later.
+    #[test]
+    fn over_counting_is_corrected_only_half_way() {
+        let mut calibration = TokenCalibration::default();
+        // The server reports half of what we estimated.
+        for _ in 0..20 {
+            calibration.observe(2_000, 1_000);
+        }
+        let corrected = calibration.apply(2_000);
+        assert!(
+            corrected > 1_000,
+            "must not fully chase the downward report"
+        );
+        assert!(
+            corrected < 2_000,
+            "but it should still come down: {corrected}"
+        );
+    }
+
+    /// A report inside the noise band is not drift and must not be stored as one.
+    #[test]
+    fn a_report_inside_the_noise_band_does_not_move_the_count() {
+        let mut calibration = TokenCalibration::default();
+        for _ in 0..20 {
+            calibration.observe(1_000, 1_010); // 1% off
+        }
+        assert!(!calibration.is_active() || calibration.ratio_milli() == EXACT_MILLI);
+        assert_eq!(calibration.apply(5_000), 5_000);
+    }
+
+    /// One bizarre report must not wreck the count for the rest of the session.
+    #[test]
+    fn the_correction_is_clamped_to_a_sane_band() {
+        let mut calibration = TokenCalibration::default();
+        for _ in 0..50 {
+            calibration.observe(100, 10_000_000); // absurd
+        }
+        assert!(
+            calibration.ratio_milli() <= RATIO_MAX_MILLI,
+            "ratio {} escaped the clamp",
+            calibration.ratio_milli()
+        );
+
+        let mut other = TokenCalibration::default();
+        for _ in 0..50 {
+            other.observe(1_000_000, 1); // also absurd
+        }
+        assert!(other.ratio_milli() >= RATIO_MIN_MILLI);
+    }
+
+    /// Degenerate reports are ignored rather than dividing by zero or storing a
+    /// nonsense ratio.
+    #[test]
+    fn zero_estimates_and_zero_reports_are_ignored() {
+        let mut calibration = TokenCalibration::default();
+        calibration.observe(0, 500);
+        calibration.observe(500, 0);
+        assert_eq!(calibration.samples(), 0);
+        assert_eq!(calibration.apply(100), 100);
+    }
+
+    #[test]
+    fn a_reset_forgets_everything_learned() {
+        let mut calibration = TokenCalibration::default();
+        for _ in 0..5 {
+            calibration.observe(1_000, 3_000);
+        }
+        assert!(calibration.is_active());
+        calibration.reset();
+        assert!(!calibration.is_active());
+        assert_eq!(calibration.ratio_milli(), EXACT_MILLI);
+    }
+
+    /// The corrected count rounds up: it is compared against the trigger line, so
+    /// rounding down would quietly under-count.
+    #[test]
+    fn the_corrected_count_rounds_up() {
+        let calibration = TokenCalibration {
+            ratio_milli: 1_500,
+            samples: MIN_SAMPLES,
+        };
+        // 1 token * 1.5 = 1.5 -> 2.
+        assert_eq!(calibration.apply(1), 2);
+        assert_eq!(calibration.apply(0), 0);
+    }
+
+    /// Usage arrives on a chunk with no content delta. Reading it through the
+    /// content parser would drop it, so it gets its own reader.
+    #[test]
+    fn a_usage_only_chunk_yields_the_count() {
+        let line = r#"data: {"choices":[],"usage":{"prompt_tokens":4096,"completion_tokens":12}}"#;
+        assert_eq!(parse_prompt_tokens_usage(line), Some(4_096));
+    }
+
+    /// Some servers nest `usage` under the choice instead of at the top level.
+    #[test]
+    fn a_usage_object_nested_under_the_choice_is_found() {
+        let line = r#"data: {"choices":[{"delta":{"content":"hi"},"usage":{"input_tokens":777}}]}"#;
+        assert_eq!(parse_prompt_tokens_usage(line), Some(777));
+    }
+
+    /// A content chunk carries no usage and must not produce a count.
+    #[test]
+    fn a_content_chunk_carries_no_usage() {
+        let line = r#"data: {"choices":[{"delta":{"content":"hello"}}]}"#;
+        assert_eq!(parse_prompt_tokens_usage(line), None);
+    }
+
+    /// The non-`data` lines of an SSE stream (comments, `event:`, blank lines)
+    /// are ignored rather than erroring.
+    #[test]
+    fn non_data_sse_lines_are_ignored() {
+        for line in [
+            ": keep-alive",
+            "event: message",
+            "",
+            "data: [DONE]",
+            "data:",
+            "data: not json",
+        ] {
+            assert_eq!(parse_prompt_tokens_usage(line), None, "{line:?}");
+        }
+    }
+
+    /// Both `data: ` and `data:` (no space) are legal SSE, so both parse.
+    #[test]
+    fn the_optional_space_after_the_data_colon_is_accepted() {
+        assert_eq!(
+            parse_prompt_tokens_usage("data: {\"usage\":{\"prompt_tokens\":5}}"),
+            Some(5)
+        );
+        assert_eq!(
+            parse_prompt_tokens_usage("data:{\"usage\":{\"prompt_tokens\":6}}"),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn every_spelling_of_prompt_tokens_is_recognised() {
+        for key in [
+            "prompt_tokens",
+            "input_tokens",
+            "prompt_eval_count",
+            "prompt_eval_length",
+            "input_token_count",
+        ] {
+            assert_eq!(
+                parse_prompt_tokens(&json!({key: 4_096})),
+                Some(4_096),
+                "{key}"
+            );
+        }
+    }
+
+    /// A server that does not report usage is the normal case, not an error: it
+    /// yields `None` and the caller keeps the plain heuristic.
+    #[test]
+    fn a_missing_or_zero_usage_count_is_not_a_number() {
+        assert_eq!(parse_prompt_tokens(&json!({"completion_tokens": 12})), None);
+        assert_eq!(parse_prompt_tokens(&json!({"prompt_tokens": 0})), None);
+        assert_eq!(parse_prompt_tokens(&json!({"prompt_tokens": "lots"})), None);
+        assert_eq!(parse_prompt_tokens(&json!({})), None);
+    }
+
+    /// A float count is not a token count — reject it instead of truncating.
+    #[test]
+    fn a_non_integer_usage_count_is_rejected() {
+        assert_eq!(parse_prompt_tokens(&json!({"prompt_tokens": 12.7})), None);
+    }
+}

@@ -10,6 +10,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+// M11: the token-estimation profile is persisted with the endpoint it belongs
+// to. Only the enum travels through serde here; the weights themselves live in
+// `crate::tokens`.
+use crate::tokens::TokenProfile;
+
 /// Name of the models config file inside the pixy home dir.
 pub const MODELS_FILE: &str = "models.yaml";
 
@@ -200,6 +205,13 @@ pub struct ModelConfig {
     /// OpenAI-compatible server accepts.
     #[serde(default)]
     pub thinking_style: ThinkingStyle,
+    /// Which character-class weights estimate this endpoint's token count (M11).
+    ///
+    /// A property of the *server and model*, not of the harness: the fitted
+    /// default is right for one tokenizer and wrong for every other. Defaults
+    /// to `generic`, so existing `models.yaml` files load unchanged.
+    #[serde(default)]
+    pub token_profile: TokenProfile,
 }
 
 impl ModelConfig {
@@ -223,6 +235,7 @@ impl ModelConfig {
             thinking,
             vision,
             thinking_style: ThinkingStyle::None,
+            token_profile: TokenProfile::default(),
         }
     }
 
@@ -269,18 +282,20 @@ impl ModelConfig {
             thinking: self.thinking,
             vision: self.vision,
             thinking_style: self.thinking_style,
+            token_profile: self.token_profile,
         })
     }
 
     /// A short display string for the status/transcript.
     pub fn summary(&self) -> String {
         format!(
-            "{} @ {} (thinking: {}, style: {}, vision: {})",
+            "{} @ {} (thinking: {}, style: {}, vision: {}, tokens: {})",
             self.model,
             self.base_url,
             self.thinking.label(),
             self.thinking_style.label(),
-            self.vision.label()
+            self.vision.label(),
+            self.token_profile.label()
         )
     }
 }
@@ -421,6 +436,53 @@ mod tests {
         assert_eq!(loaded.model, "qwen-local");
         assert_eq!(loaded.thinking, ThinkingMode::High);
         assert_eq!(loaded.vision, VisionMode::On);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// M11: a `models.yaml` written before this field existed must still load —
+    /// the default fills it in rather than rejecting the whole file.
+    #[test]
+    fn a_config_without_a_token_profile_loads_as_the_default() {
+        let dir = std::env::temp_dir().join(format!("pixy-models-tok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MODELS_FILE),
+            "base_url: http://127.0.0.1:8080/v1\nmodel: qwen-local\n",
+        )
+        .unwrap();
+        let loaded = ModelConfig::load(&dir).unwrap().expect("loads");
+        assert_eq!(loaded.token_profile, TokenProfile::Generic);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The profile round-trips through YAML, so a user's choice survives a restart.
+    #[test]
+    fn the_token_profile_round_trips_through_yaml() {
+        let dir = std::env::temp_dir().join(format!("pixy-models-tokrt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = ModelConfig::new("http://localhost:8080/v1", "qwen-local", ThinkingMode::Off);
+        cfg.token_profile = TokenProfile::Conservative;
+        cfg.save(&dir).unwrap();
+        let loaded = ModelConfig::load(&dir).unwrap().unwrap();
+        assert_eq!(loaded.token_profile, TokenProfile::Conservative);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An unknown profile name is a user typo, not a silent fallback: rejecting
+    /// it at load time is better than estimating with weights nobody chose.
+    #[test]
+    fn an_unknown_token_profile_name_is_rejected_at_load() {
+        let dir = std::env::temp_dir().join(format!("pixy-models-tokbad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MODELS_FILE),
+            "base_url: http://127.0.0.1:8080/v1\nmodel: qwen-local\ntoken_profile: vibes\n",
+        )
+        .unwrap();
+        assert!(ModelConfig::load(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

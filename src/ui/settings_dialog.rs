@@ -20,6 +20,7 @@ use crate::models::{
 };
 use crate::persona::Persona;
 use crate::session::SessionInfo;
+use crate::tokens::TokenProfile;
 use crate::ui::persona::{self, PersonaForm};
 use crate::ui::{glyphs, theme};
 
@@ -109,6 +110,10 @@ impl ModelDialog {
             .iter()
             .position(|label| ThinkingStyle::from_name(label) == Some(cfg.thinking_style))
             .unwrap_or(0);
+        let profile_selected = TokenProfile::NAMES
+            .iter()
+            .position(|label| TokenProfile::from_name(label) == Some(cfg.token_profile))
+            .unwrap_or(0);
         let fields = vec![
             Field {
                 label: "url",
@@ -145,6 +150,14 @@ impl ModelDialog {
                 value: FieldValue::Choice {
                     options: VISION_OPTIONS.iter().map(|s| s.to_string()).collect(),
                     selected: vision_selected,
+                },
+            },
+            Field {
+                label: "tokenizer",
+                placeholder: "",
+                value: FieldValue::Choice {
+                    options: TokenProfile::NAMES.iter().map(|s| s.to_string()).collect(),
+                    selected: profile_selected,
                 },
             },
         ];
@@ -309,8 +322,27 @@ impl ModelDialog {
             FieldValue::Text { .. } => 0,
         };
         let vision = VISION_OPTIONS[vision_selected.min(VISION_OPTIONS.len() - 1)];
+        // M11: priced by label, not by position, so reordering the option list
+        // cannot silently change which weights a saved config means.
+        let profile_field = self
+            .fields
+            .iter()
+            .position(|field| field.label == "tokenizer")
+            .ok_or_else(|| "model dialog lost its tokenizer field".to_string())?;
+        let profile_selected = match &self.fields[profile_field].value {
+            FieldValue::Choice { selected, .. } => *selected,
+            FieldValue::Text { .. } => 0,
+        };
+        let token_profile = TokenProfile::from_name(
+            TokenProfile::NAMES
+                .get(profile_selected)
+                .copied()
+                .unwrap_or(TokenProfile::Generic.label()),
+        )
+        .unwrap_or_default();
         Ok(ModelConfig {
             thinking_style,
+            token_profile,
             ..ModelConfig::new_with_vision(
                 base_url,
                 model,
@@ -587,6 +619,12 @@ impl ModelDialog {
     pub fn field_count(&self) -> usize {
         self.fields.len()
     }
+
+    /// Label of the focused field, for tests that walk the form by name.
+    #[cfg(test)]
+    fn focused_label(&self) -> Option<&str> {
+        self.fields.get(self.focus).map(|field| field.label)
+    }
 }
 
 impl ThemesDialog {
@@ -775,17 +813,39 @@ mod tests {
         let mut dialog = ModelDialog::new(&cfg());
         dialog.handle_key(KeyCode::Left); // move cursor back one char in the URL
         dialog.handle_key(KeyCode::Char('X'));
-        dialog.handle_key(KeyCode::Tab); // model field
-        dialog.handle_key(KeyCode::Tab); // thinking field
+        // Walk to the thinking field by label, not by a hand-counted number of
+        // Tabs: adding a field must not silently desync this walk.
+        walk_to(&mut dialog, "thinking");
         assert_eq!(dialog.handle_key(KeyCode::Right), DialogAction::Continue);
-        dialog.handle_key(KeyCode::Tab); // thinking-style field
-        dialog.handle_key(KeyCode::Tab); // vision field
+        // Enter on the last field submits; walk the rest of the way there.
+        let remaining = dialog.field_count() - dialog.focus - 1;
+        for _ in 0..remaining {
+            dialog.handle_key(KeyCode::Tab);
+        }
         assert!(matches!(
             dialog.handle_key(KeyCode::Enter),
             DialogAction::Model(saved)
                 if saved.thinking == ThinkingMode::High
                     && saved.base_url == "http://127.0.0.1:8080/vX1"
         ));
+    }
+
+    /// Tab forward until `label` holds focus.
+    ///
+    /// Rewinds to the first field before walking: Enter on the last field
+    /// submits instead of wrapping, so a forward-only walk cannot reach a field
+    /// that sits above the one focus already rests on.
+    fn walk_to(dialog: &mut ModelDialog, label: &str) {
+        for _ in 0..dialog.field_count() {
+            dialog.handle_key(KeyCode::Up);
+        }
+        for _ in 0..dialog.field_count() {
+            if dialog.focused_label() == Some(label) {
+                return;
+            }
+            dialog.handle_key(KeyCode::Tab);
+        }
+        panic!("the model dialog has no field named {label}");
     }
 
     #[test]
@@ -857,11 +917,9 @@ mod tests {
             dialog.handle_key(KeyCode::Enter);
         }
         assert!(dialog.error.is_some(), "submit must have failed");
-        // Focus rests on the last (choice) field; step back to the model
-        // text field. Focus changes and cursor moves alone must not clear.
-        dialog.handle_key(KeyCode::Up);
-        dialog.handle_key(KeyCode::Up);
-        dialog.handle_key(KeyCode::Up);
+        // Focus rests on the last (choice) field; step back to the model text
+        // field. Focus changes and cursor moves alone must not clear.
+        walk_to(&mut dialog, "model");
         dialog.handle_key(KeyCode::Right);
         dialog.handle_key(KeyCode::Home);
         assert!(
@@ -872,6 +930,27 @@ mod tests {
         assert!(
             dialog.error.is_none(),
             "editing a value must clear the error"
+        );
+    }
+
+    /// M11: the tokenizer profile must round-trip through the form, and must
+    /// be chosen by label rather than by position — a reordered option list
+    /// cannot silently change which weights a saved config means.
+    #[test]
+    fn model_dialog_round_trips_the_tokenizer_profile() {
+        let mut saved_config = cfg();
+        saved_config.token_profile = TokenProfile::Conservative;
+        let mut dialog = ModelDialog::new(&saved_config);
+        let fields = dialog.fields.len();
+        for _ in 0..fields - 1 {
+            dialog.handle_key(KeyCode::Enter);
+        }
+        assert!(
+            matches!(
+                dialog.handle_key(KeyCode::Enter),
+                DialogAction::Model(saved) if saved.token_profile == TokenProfile::Conservative
+            ),
+            "a prefilled conservative profile must survive the form"
         );
     }
 

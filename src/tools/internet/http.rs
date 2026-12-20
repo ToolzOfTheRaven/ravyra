@@ -23,13 +23,13 @@ use tokio::io::{
 use tor_rtcompat::PreferredRuntime;
 use url::Url;
 
-/// Hard cap on redirects followed before the fetch fails loudly.
-const MAX_REDIRECTS: usize = 5;
-/// A response head larger than this is hostile or broken — refuse to parse.
-const MAX_HEAD_BYTES: usize = 64 * 1024;
-/// Gzip of HTML rarely beats ~16:1; bound the compressed read by this much
-/// of the decoded cap so a zip bomb can't run away.
-const GZIP_RAW_MULTIPLIER: usize = 16;
+// M12: the redirect budget, head cap, gzip multiplier and status verdicts are
+// shared with the reqwest stack through `crate::net`, so the two transports
+// cannot drift apart on policy. Only the transport itself stays here.
+use crate::net::{
+    classify_status, compressed_body_limit, is_redirect, StatusVerdict, MAX_HEAD_BYTES,
+    MAX_REDIRECTS,
+};
 
 /// What a failed request tells us about *where* it died.
 ///
@@ -91,13 +91,6 @@ pub fn classify(error: &anyhow::Error) -> FailureKind {
     error
         .downcast_ref::<ClassifiedFailure>()
         .map_or(FailureKind::Path, |failure| failure.kind)
-}
-
-/// The statuses that blame the *exit* rather than us: a broken relay, or one
-/// rate-limiting the whole Tor range. Both are worth a different exit; a 4xx
-/// verdict about our request is not.
-fn is_exit_failure(status: u16) -> bool {
-    status >= 500 || status == 429
 }
 
 /// A browser fingerprint: user agent plus the headers realistic browsers send.
@@ -214,24 +207,30 @@ async fn fetch_with_redirects(
             // Tag the failure where we still know the URL and the status, so
             // the retry layer can tell a broken exit from a target that simply
             // means no. Both arrive as a response, so without this tag the
-            // caller would have to guess from the error string.
-            if is_exit_failure(status) {
-                return Err(anyhow::Error::new(ClassifiedFailure {
-                    kind: FailureKind::Exit,
-                    detail: format!(
-                        "HTTP {status} from {url} — the Tor exit answered badly; a retry \
-                         may land on a different one"
-                    ),
-                }));
-            }
-            if status >= 400 {
-                return Err(anyhow::Error::new(ClassifiedFailure {
-                    kind: FailureKind::Target,
-                    detail: format!(
-                        "HTTP {status} from {url} — the target refused this request; \
-                         retrying on another circuit would not change its answer"
-                    ),
-                }));
+            // caller would have to guess from the error string. The verdict
+            // itself comes from the shared rule (M12).
+            match classify_status(status) {
+                StatusVerdict::Endpoint => {
+                    return Err(anyhow::Error::new(ClassifiedFailure {
+                        kind: FailureKind::Exit,
+                        detail: format!(
+                            "HTTP {status} from {url} — the Tor exit {}; a retry \
+                             may land on a different one",
+                            StatusVerdict::Endpoint.phrase()
+                        ),
+                    }));
+                }
+                StatusVerdict::Refused => {
+                    return Err(anyhow::Error::new(ClassifiedFailure {
+                        kind: FailureKind::Target,
+                        detail: format!(
+                            "HTTP {status} from {url} — {phrase}; retrying on another \
+                             circuit would not change its answer",
+                            phrase = StatusVerdict::Refused.phrase()
+                        ),
+                    }));
+                }
+                StatusVerdict::Success => {}
             }
             return Ok(HttpResponse {
                 status,
@@ -438,11 +437,6 @@ fn parse_headers(lines: impl Iterator<Item = String>) -> HashMap<String, String>
     headers
 }
 
-/// True for the status codes that carry a `Location` to follow.
-fn is_redirect(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
 /// Reads the body (chunked or until EOF) under the byte cap, then gunzips if
 /// the response said so.
 async fn read_body<R>(
@@ -459,11 +453,7 @@ where
     let gzip = headers
         .get("content-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
-    let raw_limit = if gzip {
-        max_bytes.saturating_mul(GZIP_RAW_MULTIPLIER)
-    } else {
-        max_bytes
-    };
+    let raw_limit = compressed_body_limit(max_bytes, gzip);
     let raw = if chunked {
         read_chunked(stream, raw_limit).await?
     } else {
@@ -560,6 +550,14 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
 
+    /// M12: this stack must read the *shared* redirect budget, not a private
+    /// copy. If the shared number changes, this test's expectation travels with
+    /// it — a hard-coded 5 here would silently pin the old policy.
+    #[test]
+    fn the_redirect_budget_comes_from_the_shared_policy() {
+        assert_eq!(MAX_REDIRECTS, crate::net::MAX_REDIRECTS);
+    }
+
     #[test]
     fn exit_failures_are_retryable_on_another_circuit() {
         assert!(FailureKind::Path.is_retryable());
@@ -587,13 +585,26 @@ mod tests {
         assert_eq!(classify(&err).label(), "the target refused us");
     }
 
+    /// The exit verdict is the shared endpoint verdict: a broken relay or a
+    /// rate-limited range blames the exit, a refusal about our request does not.
     #[test]
     fn only_broken_or_rate_limiting_exits_blame_the_exit() {
-        assert!(is_exit_failure(500));
-        assert!(is_exit_failure(503));
-        assert!(is_exit_failure(429));
-        assert!(!is_exit_failure(403));
-        assert!(!is_exit_failure(404));
-        assert!(!is_exit_failure(200));
+        assert_eq!(classify_status(500), StatusVerdict::Endpoint);
+        assert_eq!(classify_status(503), StatusVerdict::Endpoint);
+        assert_eq!(classify_status(429), StatusVerdict::Endpoint);
+        assert_eq!(classify_status(403), StatusVerdict::Refused);
+        assert_eq!(classify_status(404), StatusVerdict::Refused);
+        assert_eq!(classify_status(200), StatusVerdict::Success);
+    }
+
+    /// The gzip ceiling is the shared one, so this stack cannot quietly allow a
+    /// looser zip-bomb bound than the policy states.
+    #[test]
+    fn the_gzip_ceiling_comes_from_the_shared_policy() {
+        assert_eq!(
+            compressed_body_limit(2_000_000, true),
+            2_000_000 * crate::net::GZIP_RAW_MULTIPLIER
+        );
+        assert_eq!(compressed_body_limit(2_000_000, false), 2_000_000);
     }
 }
