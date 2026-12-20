@@ -24,7 +24,8 @@ cargo build --release
 
 - **Agent loop**: model -> tool call -> tool result -> repeat until the model answers.
 - **Tool protocol**: the model emits tool calls as text ```tool {"tool": ...}``` blocks (one per turn). Results are fed back as `TOOL_RESULT: ...` messages.
-- **Tools**: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (Tor), `draw_picture`, `view_image` (image-capable models only).
+- **Tools**: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (Tor), `draw_picture`, `sound`, `view_image` (image-capable models only).
+- **Sound**: `sound` renders WAV files by additive synthesis — summing sine waves, because every sound is one. Named presets (`bell`, `pluck`, `sweep`, `rain`, …), explicit partial stacks with pitch glides, or classic waveforms expanded into their harmonic series; shaped by an ADSR envelope with linear or exponential curves. No audio crate, deterministic renders, and `inspect` reads a file back to verify it.
 - **Safety/ergonomics**: read-before-overwrite/edit guards, fail-closed edits, bounded tool output with truncation markers, atomic file writes, persistent bash cwd, background jobs.
 - **No artificial tool-round limit**: the loop runs until the model returns a final answer, the user cancels, or an error occurs. `LoopGuard` is not a round cap — it detects repeated no-progress cycles (the same tool call plus result) and stops those, so a stuck loop cannot spin forever.
 - **Sessions**: append-only JSONL transcripts under `~/.pixy/sessions/`, scoped by working directory. The TUI `/sessions` picker restores sessions for the current folder. Compaction appends a checkpoint record, so a restore continues from the compacted context instead of re-summarizing the superseded history.
