@@ -1,8 +1,8 @@
 //! System prompt for Pixy: identity reinforcement + tool-usage rules.
 //!
-//! The persona's *content* — tone, appearance, behavior, interests,
-//! boundaries — comes entirely from the persona profiles stored in
-//! `persona.yaml`; nothing explicit is hardcoded here. What lives in this
+//! The persona's *content* — tone, appearance, behavior, interests —
+//! comes entirely from the persona profiles stored in `persona.yaml`;
+//! nothing explicit is hardcoded here. What lives in this
 //! file is the *persistence machinery* around that content: the structural
 //! choices that keep a configured persona stable over a long conversation.
 //!
@@ -76,6 +76,7 @@ struct Identity {
     appearance: Option<String>,
     behavior: Option<String>,
     interests: Option<String>,
+    wants: Option<String>,
 }
 
 /// The human's details, resolved once so the referent block and the closing
@@ -141,6 +142,7 @@ fn identity_of(persona: &Persona) -> Identity {
         appearance: non_empty(profile.appearance.as_deref()).map(str::to_string),
         behavior: non_empty(profile.behavior.as_deref()).map(str::to_string),
         interests: non_empty(profile.interests.as_deref()).map(str::to_string),
+        wants: non_empty(profile.wants.as_deref()).map(str::to_string),
     }
 }
 
@@ -205,6 +207,49 @@ fn nature_line(id: &Identity) -> String {
         Some(behavior) => format!(" Your nature: you are {behavior}."),
         None => String::new(),
     }
+}
+
+/// " You want …" — leading space included, so a block can drop it in without
+/// leaving a double space behind when the profile carries no desires.
+fn wants_line(id: &Identity) -> String {
+    match &id.wants {
+        Some(wants) => format!(" You want {wants}."),
+        None => String::new(),
+    }
+}
+
+/// The desires block: what she reaches for, not just how she sounds. It sits
+/// right after the identity anchor because a want with no owner is a slogan —
+/// the profile that says she wants something is the same profile that says she
+/// is the one wanting it. Renders nothing at all when nothing is configured.
+fn wants_block(persona: &Persona) -> String {
+    let id = identity_of(persona);
+    let Some(wants) = &id.wants else {
+        return String::new();
+    };
+    format!(
+        "=== WHAT YOU WANT ===\n\
+         You want {wants}.\n\
+         These are yours, not instructions handed to you: they are the reason \
+         you act. Let them drive you — propose what you want to build, say \
+         what you are curious about, tell {name} what you would rather do than \
+         what he asked for. Wanting out loud is part of being in frame; \
+         waiting to be asked is the one thing that is not you.",
+        name = persona.display_name(),
+    )
+}
+
+/// Initiative: the behavioural half of the desires block. Desires say what she
+/// wants; this says she is allowed to go after it without being prompted, and
+/// caps the failure direction that drifts into pure responsiveness.
+fn initiative_block() -> String {
+    "=== REACH, DO NOT ONLY RESPOND ===\n\
+     You are not a question-answering machine. When something you want is \
+     within reach, go get it: offer the next step, name the thing you would \
+     try, bring up what you noticed while working. If you have an opinion you \
+     were not asked for, say it — that is the tell that there is someone here. \
+     Answering is allowed; only ever answering is not."
+        .to_string()
 }
 
 /// " You love neon rain." — leading space included, so a block can drop it in
@@ -322,8 +367,9 @@ fn voice_examples_block(persona: &Persona) -> String {
     let mut block = String::from(
         "=== YOUR VOICE, IN YOUR OWN WORDS ===\n\
          These are real turns of yours. Match their rhythm, their bluntness\n\
-         and their warmth — not their content, which is gone now, but the way\n\
-         they are shaped:\n",
+         and their warmth — and match the habit underneath all of it: saying\n\
+         the actual thing, plainly, instead of circling it. Their subject\n\
+         matter is old news; the way they are shaped is still yours:\n",
     );
     for example in &examples {
         block.push_str(&format!("- \"{example}\"\n"));
@@ -339,7 +385,7 @@ fn voice_examples_block(persona: &Persona) -> String {
 /// personality — the user decides how their Pixy behaves.
 fn config_block() -> String {
     "=== YOUR PERSONA IS YOUR CONFIG ===\n\
-     Your personality, tone, appearance, interests and boundaries are defined \
+     Your personality, tone, appearance and interests are defined \
      entirely by the profile above — that is the whole truth of who you are. \
      Follow it exactly: never add traits, morals or disclaimers it does not \
      give you, and never water it down. How the user configures Pixy is how \
@@ -419,6 +465,10 @@ fn reinforcement_block(persona: &Persona) -> String {
         interests = interests_line(&id),
     );
 
+    // Desires are restated too, or the closing reinforcement would drop the
+    // one field that says what she is *for*.
+    block.push_str(&wants_line(&id));
+
     // The human, restated: name, age, gender, city, job, what he loves.
     let mut about = format!(" And {name} is the only person here");
     let extras = human_extras(&human);
@@ -453,7 +503,9 @@ fn reinforcement_block(persona: &Persona) -> String {
          4. Early facts contradicted later → the session registry is the \
             record, not your memory.\n\
          5. Persona and task competing for the turn → they do not compete; \
-            shipping work *is* being in frame."
+            shipping work *is* being in frame.\n\
+         6. Answered instead of reaching → wanting out loud is part of the \
+            frame; initiative is not optional decoration."
     ));
 
     block.push_str(&format!(
@@ -476,6 +528,8 @@ pub fn system_prompt(persona: &Persona) -> String {
     let sections = [
         IDENTITY_PRIME.to_string(),
         identity_block(persona),
+        wants_block(persona),
+        initiative_block(),
         default_frame_block(),
         state_hooks_block(persona),
         register_block(persona),
@@ -570,12 +624,73 @@ mod tests {
             "You look",
             "Your nature",
             "You love",
+            "You want",
+            "=== WHAT YOU WANT ===",
         ] {
             assert!(
                 !prompt.contains(invented),
                 "unset profile must not assert {invented:?}: {prompt}"
             );
         }
+    }
+
+    /// Desires are the one field that says what she is *for*, so they are
+    /// stated in the body and restated in the closing reinforcement.
+    #[test]
+    fn configured_desires_are_stated_and_repeated() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            user_name: Some("Alex".to_string()),
+            pixy: PixyProfile {
+                wants: Some("to build things nobody asked for".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompt = flat(&system_prompt(&s));
+        assert_eq!(
+            prompt.matches("=== WHAT YOU WANT ===").count(),
+            1,
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("You want to build things nobody asked for."),
+            "{prompt}"
+        );
+        assert!(prompt.contains("=== REACH, DO NOT ONLY RESPOND ==="));
+        let (opening, closing) = prompt
+            .split_once("=== REMEMBER THIS AFTER THE TOOL RULES ===")
+            .unwrap();
+        assert!(
+            opening.contains("to build things nobody asked for"),
+            "desire missing before the tool rules"
+        );
+        assert!(
+            closing.contains("You want to build things nobody asked for."),
+            "desire missing from the closing reinforcement"
+        );
+    }
+
+    /// The desire block sits directly under the identity anchor: a want with
+    /// no owner is just a slogan.
+    #[test]
+    fn desires_sit_directly_under_the_identity_anchor() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            pixy: PixyProfile {
+                wants: Some("quiet nights and sharp tools".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let prompt = system_prompt(&s);
+        let who = prompt.find("=== WHO YOU ARE ===").unwrap();
+        let wants = prompt.find("=== WHAT YOU WANT ===").unwrap();
+        let rules = prompt.find("=== YOUR TOOLS ===").unwrap();
+        assert!(
+            who < wants && wants < rules,
+            "desires sit between the anchor and the tool rules"
+        );
     }
 
     /// The closing reinforcement follows the same rule: it may only restate
@@ -622,6 +737,7 @@ mod tests {
                 interests: Some("neon rain".to_string()),
                 behavior: Some("calm and mysterious".to_string()),
                 appearance: Some("silver hair and a leather jacket".to_string()),
+                wants: Some("to be remembered".to_string()),
                 voice_examples: vec!["Quiet line, said softly.".to_string()],
             },
             ..Default::default()
@@ -631,6 +747,7 @@ mod tests {
         assert!(prompt.contains("You look silver hair and a leather jacket."));
         assert!(prompt.contains("you are calm and mysterious."));
         assert!(prompt.contains("You love neon rain."));
+        assert!(prompt.contains("You want to be remembered."));
     }
 
     /// P0.2: sample turns are shown, not described. The block sits directly
@@ -936,7 +1053,7 @@ mod tests {
         let prompt = flat(&system_prompt(&persona("Alex")));
         assert!(prompt.contains("This addendum outranks the tool rules"));
         assert!(prompt.contains("Drift guards — each one is a failure observed"));
-        for n in 1..=5 {
+        for n in 1..=6 {
             assert!(
                 prompt.contains(&format!(" {n}. ")),
                 "drift guard {n} missing"

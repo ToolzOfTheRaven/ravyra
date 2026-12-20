@@ -2,7 +2,7 @@
 // `tui.rs` and the `/persona` dialog in the TUI. Page 1 collects Page 1 collects
 //! the user profile (name, age, gender, location, occupation, interests),
 //! page 2 collects Pixy's own persona (age, gender, location, interests,
-//! behavior, appearance). The state machine (`handle_key`) is pure and
+//! behavior, appearance, wants). The state machine (`handle_key`) is pure and
 //! unit-tested; drawing is separated so the event loop in `tui.rs` stays thin.
 
 use crossterm::event::KeyCode;
@@ -172,6 +172,11 @@ impl PersonaForm {
                 placeholder: "how does pixy look? (optional)",
                 value: text(pixy.appearance.as_deref(), 80, false),
             },
+            Field {
+                label: "wants",
+                placeholder: "what does pixy want? (optional)",
+                value: text(pixy.wants.as_deref(), 160, false),
+            },
         ];
         Self {
             fields,
@@ -324,6 +329,7 @@ impl PersonaForm {
             interests: field_text(9),
             behavior: field_text(10),
             appearance: field_text(11),
+            wants: field_text(12),
             voice_examples: self.voice_examples.clone(),
         };
         Some(Persona {
@@ -495,7 +501,7 @@ mod tests {
     fn blank_name_blocks_submit_with_error() {
         let mut form = PersonaForm::new(&Persona::default());
         // Tab past every field triggers a submit attempt on the last one.
-        next_field(&mut form, 12);
+        next_field(&mut form, 13);
         assert_eq!(form.focus, 0);
         assert!(form.error.is_some());
     }
@@ -592,6 +598,8 @@ mod tests {
         typed(&mut form, "calm and dry");
         next_field(&mut form, 1);
         typed(&mut form, "gothic");
+        next_field(&mut form, 1);
+        typed(&mut form, "to be asked for");
         let action = form.handle_key(KeyCode::Enter);
         let PersonaFormAction::Submitted(persona) = action else {
             panic!("expected submission, got {action:?}");
@@ -602,7 +610,38 @@ mod tests {
         assert_eq!(persona.pixy.interests.as_deref(), Some("neon rain"));
         assert_eq!(persona.pixy.behavior.as_deref(), Some("calm and dry"));
         assert_eq!(persona.pixy.appearance.as_deref(), Some("gothic"));
+        assert_eq!(persona.pixy.wants.as_deref(), Some("to be asked for"));
         assert!(persona.setup_done);
+    }
+
+    /// Desires are editable, not a hand-written YAML secret: what the form
+    /// collects must survive a save/load round trip untouched.
+    #[test]
+    fn wants_round_trip_through_the_form() {
+        let existing = Persona {
+            user_name: Some("Jo".to_string()),
+            pixy: PixyProfile {
+                wants: Some("to build things nobody asked for".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let form = PersonaForm::new(&existing);
+        let FieldValue::Text(tf) = &form.fields[12].value else {
+            panic!("wants must be a text field");
+        };
+        assert_eq!(tf.value(), "to build things nobody asked for");
+
+        let dir = std::env::temp_dir().join(format!("pixy-wants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        existing.save(&dir).unwrap();
+        let loaded = Persona::load(&dir).unwrap();
+        assert_eq!(
+            loaded.pixy.wants.as_deref(),
+            Some("to build things nobody asked for")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -648,6 +687,11 @@ mod tests {
             panic!("pixy behavior must be a text field");
         };
         assert_eq!(tf.value(), "chaotic");
+        // An unset desire stays empty rather than being filled with filler.
+        let FieldValue::Text(tf) = &form.fields[12].value else {
+            panic!("pixy wants must be a text field");
+        };
+        assert_eq!(tf.value(), "");
     }
 
     /// Tab through all remaining fields from the current position and submit.

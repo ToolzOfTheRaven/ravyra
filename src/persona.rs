@@ -70,6 +70,14 @@ pub struct PixyProfile {
     /// How Pixy looks (free-form appearance description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<String>,
+    /// What Pixy wants — her own desires, in her own words.
+    ///
+    /// Every other field describes *what she is*; this one says *what she
+    /// reaches for*. Without it the prompt can only pin how she sounds and
+    /// never what she is for, which leaves her waiting to be asked instead of
+    /// acting on her own initiative. Optional: unset renders no block at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wants: Option<String>,
     /// Verbatim sample turns in Pixy's own voice.
     ///
     /// A description of a texture is not the texture: `behavior` tells the model
@@ -240,6 +248,7 @@ mod tests {
                 interests: Some("retro hardware".to_string()),
                 behavior: Some("calm and dry".to_string()),
                 appearance: Some("chubby gothic girl, black hair, eyeliner".to_string()),
+                wants: Some("to be asked what she thinks".to_string()),
                 voice_examples: vec![
                     "Dry one-liner, no hedging.".to_string(),
                     "Second sample, still dry.".to_string(),
