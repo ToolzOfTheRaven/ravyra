@@ -1809,12 +1809,34 @@ fn build_user_message(text: &str, image_paths: &[PathBuf]) -> Result<Value> {
         );
         let bytes =
             std::fs::read(path).with_context(|| format!("reading image {}", path.display()))?;
-        let mime = image_mime_type(path, &bytes);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let (payload, mime) = vision_payload(path, &bytes);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
         let url = format!("data:{mime};base64,{b64}");
         parts.push(json!({"type":"image_url","image_url":{"url": url}}));
     }
     Ok(json!({"role":"user","content": parts}))
+}
+
+/// Prepare one attached image for the model: downscale it to the shared vision
+/// bound, and report the MIME its bytes actually have.
+///
+/// The resize is what closes review m5. Attachments used to be base64-encoded
+/// at full size while `view_image` capped the long edge at 1568px, so the same
+/// file reached the model at two different resolutions — an oversized paste
+/// burned vision tokens on detail no encoder keeps, and some servers rejected
+/// it outright on their own tile limits.
+///
+/// Failures fall back to the original bytes. An undecodable format (animated
+/// GIF, a file the decoder refuses) still goes out with its sniffed MIME:
+/// sending a slightly large image is better than dropping the attachment, and
+/// the server is the one that decides whether it can read it.
+fn vision_payload(path: &Path, bytes: &[u8]) -> (Vec<u8>, &'static str) {
+    match crate::tools::view_image::downscale_for_vision(bytes) {
+        // The helper reports the MIME the returned bytes actually carry, so a
+        // kept-small JPEG stays `image/jpeg` and a resampled one becomes PNG.
+        Ok((payload, mime, _, _)) => (payload, mime),
+        Err(_) => (bytes.to_vec(), image_mime_type(path, bytes)),
+    }
 }
 
 /// MIME type for an attached image: sniff the content first (like pi's read

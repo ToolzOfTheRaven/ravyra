@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too, as are m1–m4; m5–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too, as are m1–m5; m6–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -494,6 +494,14 @@ The two transports stay separate on purpose, and that is now documented rather t
   **Test:** `stored_signature_labels_as_its_call_not_a_question_mark` — a stored signature labels as `bash cargo test`, matches what the live call produces, survives an argument containing the separator character, and still degrades to `"?"` on unparsable input.
 
 - **m5 — User-attached images are not downscaled.** `src/agent.rs:1517-1548`: the 8 MB cap is enforced, but original bytes are sent. `view_image` already downsizes to 1568 px; reuse that path before base64 encoding to avoid server vision-limit rejections.
+
+  **Status: FIXED.** `view_image::downscale_for_vision()` is now the single vision-boundary resize, exported from the tool module and called by `agent::vision_payload()` before base64 encoding. Both paths share one number (`view_image::MAX_EDGE`, 1568) and one decode policy: `load_image()` was split into a bytes-level `load_image_from_bytes_named()` so attachments get the same byte cap, dimension cap and format whitelist instead of a second copy that can drift.
+
+  The helper returns the MIME the *returned* bytes carry, because the two outcomes differ: an image already inside the bound is passed through byte-identical (re-encoding through RGBA would blur detail the model may need, for no saving) and keeps its own MIME, while a resampled image is re-encoded as PNG. An earlier version stamped `image/png` on both, which would have mislabeled every small JPEG. Undecodable input falls back to the original bytes plus the sniffed MIME rather than failing the turn — an oversized GIF still reaches the model.
+
+  Writing the test surfaced a real bug in `fit_inside()`, which is why the review item was worth more than a one-line fix. The long edge was scaled in `f64`: `3000 * (1568/3000)` is 1567.9999…, and flooring it returned **1567**, silently losing a pixel of the bound on every image whose ratio landed that way. It is now integer math — `dim * bound / long` — so the long edge divides out to exactly `max_edge` and only the short edge rounds.
+
+  **Tests:** `oversized_attachments_are_resized_to_the_shared_bound` (3000x500 -> 1568x261, re-decoded to confirm the payload is the smaller image), `small_attachments_pass_through_byte_identical`, `undecodable_attachments_report_an_error_instead_of_panicking`.
 
 - **m6 — HTTP client builder failure silently drops connect timeout.** `src/llm.rs:44-47`: `unwrap_or_else(|_| reqwest::Client::new())` replaces the configured client with one that has default connect behavior. Propagate the error or log the degraded state.
 
