@@ -302,25 +302,76 @@ fn lexically_normalize(path: &Path) -> PathBuf {
 /// Refuse a path that resolves outside `workdir`.
 ///
 /// Both sides are canonicalized when they exist (so symlinks cannot smuggle a
-/// path out of the workdir) and normalized component-wise otherwise, which is
-/// all a not-yet-created target has. A symlink *inside* the workdir pointing
-/// out is caught by the canonicalized comparison; a directory symlink that
-/// does not exist yet cannot be resolved, and creating through it is the
-/// caller's `bash` problem.
+/// path out of the workdir). A not-yet-created target is resolved through its
+/// longest existing ancestor (M6), so a symlinked parent inside the workdir
+/// pointing out is caught even when the leaf does not exist yet; only when no
+/// ancestor exists at all does the lexical normalization decide, and lexical
+/// `..` handling stays as defense in depth.
 pub(crate) fn confine_to_workdir(path: &Path, workdir: &Path, arg: &str) -> Result<()> {
-    let root = canonical_or_self(workdir);
+    let root = lexically_normalize(&canonical_or_self(workdir));
     // Canonicalize both sides; a path that does not exist yet cannot be
     // canonicalized, so fall back to a lexical normalization. Comparing the
     // raw string is not enough: `<workdir>/../etc/passwd` string-prefixes the
     // workdir while resolving to `/etc/passwd`.
     let candidate = match path.canonicalize() {
         Ok(canonical) => canonical,
-        Err(_) => lexically_normalize(path),
+        // M6: a not-yet-created target still has a *parent* that exists, and
+        // that parent may be a symlink out of the workdir. Canonicalizing the
+        // longest existing ancestor and re-joining the tail is what catches
+        // `workdir/link/new.txt` when `link -> /outside`: full canonicalization
+        // fails, but the ancestor resolves to `/outside/new.txt`.
+        Err(_) => match resolve_through_ancestors(path, &root) {
+            Some(candidate) => candidate,
+            None => return confinement_error(path, workdir, arg),
+        },
     };
-    let root = lexically_normalize(&root);
     if candidate.starts_with(&root) {
         return Ok(());
     }
+    confinement_error(path, workdir, arg)
+}
+
+/// Canonicalize the deepest existing ancestor of a not-yet-created `path`,
+/// verify it is inside `root`, then re-join the missing tail onto it.
+///
+/// `None` when no ancestor exists or the ancestor itself escapes the workdir,
+/// so the caller fails closed instead of guessing.
+fn resolve_through_ancestors(path: &Path, root: &Path) -> Option<PathBuf> {
+    let (ancestor, tail) = longest_existing_ancestor(path)?;
+    let canonical_ancestor = ancestor.canonicalize().ok()?;
+    if !lexically_normalize(&canonical_ancestor).starts_with(root) {
+        return None;
+    }
+    let mut joined = canonical_ancestor;
+    for component in tail {
+        joined.push(component);
+    }
+    Some(lexically_normalize(&joined))
+}
+
+/// Split `path` into the deepest prefix that exists on disk and the not-yet
+/// created components below it. `None` when nothing along the chain exists.
+fn longest_existing_ancestor(path: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    let mut candidate = path.to_path_buf();
+    loop {
+        if candidate.exists() || candidate.symlink_metadata().is_ok() {
+            let tail: Vec<std::ffi::OsString> = path
+                .strip_prefix(&candidate)
+                .ok()?
+                .components()
+                .map(|c| c.as_os_str().to_os_string())
+                .collect();
+            return Some((candidate, tail));
+        }
+        if !candidate.pop() {
+            return None;
+        }
+    }
+}
+
+/// The single refusal message for an escaping path, so every fail-closed branch
+/// tells the model the same thing with the same remedy.
+fn confinement_error(path: &Path, workdir: &Path, arg: &str) -> Result<()> {
     anyhow::bail!(
         "'{arg}' resolves to {} which is outside the working directory {}. \
          The file tools are confined to the workdir — pass a relative path or a path inside it. \
@@ -951,6 +1002,43 @@ mod tests {
             .to_string();
         assert!(err.contains("outside the working directory"), "{err}");
         std::fs::remove_file("/tmp/pixy-outside-target.txt").ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// M6: a symlinked parent inside the workdir that points outside must not
+    /// let a not-yet-created leaf be written through it. Full canonicalization
+    /// fails on the missing leaf, so the ancestor walk is what has to catch it.
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_parent_with_missing_leaf_is_rejected() {
+        let (ctx, dir) = test_tool_context();
+        let outside = std::env::temp_dir().join(format!(
+            "pixy-m6-outside-{}-{:x}",
+            std::process::id(),
+            nanos()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+
+        let err = ctx
+            .resolve_file_path("link/new.txt")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("outside the working directory"),
+            "a missing leaf under a symlinked parent must fail closed: {err}"
+        );
+        assert!(err.contains("bash"), "{err}");
+        assert!(
+            !outside.join("new.txt").exists(),
+            "nothing may be created through the escaping symlink"
+        );
+
+        // A genuinely new file under a real directory still resolves.
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        assert!(ctx.resolve_file_path("real/new.txt").is_ok());
+
+        std::fs::remove_dir_all(&outside).ok();
         std::fs::remove_dir_all(dir).ok();
     }
 

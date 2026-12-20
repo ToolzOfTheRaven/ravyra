@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M4 are fixed too; M5–M12 and m1–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M7 are fixed too; M8–M12 and m1–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -26,7 +26,7 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 
 | Check | Result after remediation |
 |---|---|
-| `cargo test --bin pixy` | `489 passed; 0 failed; 4 ignored` (493 tests total) |
+| `cargo test --bin pixy` | `491 passed; 0 failed; 4 ignored` (495 tests total) |
 | `cargo clippy --bin pixy --all-targets` | clean |
 | `cargo fmt --check` | clean |
 
@@ -42,6 +42,8 @@ The three P0 blockers are fixed in place. Everything else in this document is st
 | M2 — streamed UTF-8 decoded per arbitrary chunk | **Fixed** | 3 added |
 | M3 — user message lost when image validation fails | **Fixed** | 1 added |
 | M4 — vision probe borrows capability from an unrelated model | **Fixed** | 2 added |
+| M5 — full-output pruning deletes fresh truncation-recovery files | **Fixed** | 1 added |
+| M6 — workdir confinement bypassed via an existing symlinked parent | **Fixed** | 1 added |
 
 Verified end to end on the built binary: `pixy --no-internet "hi"` starts in Offline Mode with no probe and no Tor bootstrap, and still answers. `--no-internet=true` and `PIXY_OFFLINE=true` behave identically.
 
@@ -316,6 +318,10 @@ If images are attached but the model is not image-capable, or if `build_user_mes
 
 ### M5 — Full-output pruning deletes fresh truncation-recovery files
 
+**Status: FIXED.** Age is now `SystemTime::now() - mtime` (`full_output_age()`), compared against `TTL + FULL_OUTPUT_GRACE_SECS` (60 s). An unreadable or future mtime returns `None` and the file is kept, never deleted. The sweep is split into `prune_full_output_files_in(dir)` so the retention rule is testable without touching the real temp dir.
+
+**Test:** `fresh_full_output_file_survives_pruning` — a fresh file and a file inside the grace window both survive, a file past TTL + grace is swept, and unrelated names are out of scope.
+
 **Evidence:** `src/tools/bash.rs:264-292`, `src/tools/bash.rs:190-201`.
 
 `prune_full_output_files()` computes “age” as `mtime.duration_since(UNIX_EPOCH)`, which for any real file is decades, then deletes when `age > cutoff`. Every matching `pixy-full-*.out` is deleted on the next bash invocation, including one just written for the previous truncated command.
@@ -327,6 +333,10 @@ That file is the advertised remedy for bounded output. The model is told to read
 ---
 
 ### M6 — Workdir confinement can be bypassed through an existing symlinked parent
+
+**Status: FIXED.** When full canonicalization fails, `resolve_through_ancestors()` canonicalizes the longest existing ancestor (`longest_existing_ancestor()`), verifies *that* is inside the workdir, then re-joins the not-yet-created tail and re-checks. `workdir/link/new.txt` with `link -> /outside` now resolves to `/outside/new.txt` and fails closed. Lexical normalization stays as defense in depth; every refusal branch shares `confinement_error()` so the remedy cannot drift.
+
+**Test:** `symlinked_parent_with_missing_leaf_is_rejected` — the escape is refused, nothing is created through the symlink, and a genuinely new file under a real directory still resolves.
 
 **Evidence:** `src/tools/mod.rs:187-200`, `src/tools/mod.rs:283-307`.
 
@@ -458,8 +468,8 @@ For any non-`Off` thinking mode, `apply_thinking_mode()` sets `reasoning_effort`
 1. ~~**M2:** incremental UTF-8 SSE decoding.~~ — done, 3 tests.
 2. ~~**M3:** never drop a user turn on attachment errors.~~ — done, 1 test.
 3. ~~**M4:** stop borrowing vision capability from unrelated models.~~ — done, 2 tests.
-4. **M5:** invert the temp-file age check correctly.
-5. **M6:** canonicalize the longest existing ancestor before accepting non-existent targets.
+4. ~~**M5:** invert the temp-file age check correctly.~~ — done, 1 test.
+5. ~~**M6:** canonicalize the longest existing ancestor before accepting non-existent targets.~~ — done, 1 test.
 6. **M7:** bound background-job output reads.
 7. ~~**M1:** explicit teardown on session restore.~~ — done, 1 test.
 8. **M9:** sync `AGENTS.md` and `README.md` with current behavior.
@@ -494,8 +504,8 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 - `sse_chunk_split_multibyte_character_is_not_corrupted` ✅
 - `image_validation_failure_still_persists_user_text` ✅
 - `vision_probe_does_not_borrow_first_model_capability` ✅
-- `fresh_full_output_file_survives_pruning`
-- `symlinked_parent_with_missing_leaf_is_rejected`
+- `fresh_full_output_file_survives_pruning` ✅
+- `symlinked_parent_with_missing_leaf_is_rejected` ✅
 - `jobs_poll_uses_bounded_output`
 - `restore_uses_compaction_checkpoint_without_re-summarizing`
 - `explicit_default_cli_value_overrides_models_yaml`
