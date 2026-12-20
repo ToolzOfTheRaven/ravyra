@@ -104,7 +104,11 @@ impl LlmClient {
     }
 
     /// Fetch available model ids from the server (`GET /models`).
-    pub async fn fetch_models(&self) -> Result<Vec<String>> {
+    ///
+    /// Takes the cancel flag so an error body cannot outlive Esc (m1): the
+    /// request-level `METADATA_TIMEOUT` stops covering the body once the headers
+    /// arrive, which is exactly where a wedged server hides.
+    pub async fn fetch_models(&self, cancel: &AtomicBool) -> Result<Vec<String>> {
         let response = self
             .http
             .get(format!("{}/models", self.config.base_url))
@@ -114,7 +118,7 @@ impl LlmClient {
             .context("requesting /models")?;
         if !response.status().is_success() {
             let status = response.status();
-            let text = bounded_error_text(response).await;
+            let text = bounded_error_text(response, cancel, METADATA_TIMEOUT).await;
             anyhow::bail!("server error {status}: {text}");
         }
         let body: Value = response.json().await.context("parsing /models response")?;
@@ -191,7 +195,7 @@ impl LlmClient {
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = bounded_error_text(response).await;
+            let text = bounded_error_text(response, cancel, STREAM_IDLE_TIMEOUT).await;
             // M12: the verdict comes from the shared rule, so the message says
             // whether *our* request was refused or the endpoint is simply
             // broken — the two need different reactions from the user.
@@ -277,21 +281,69 @@ impl LlmClient {
 /// Some servers answer a 4xx/5xx with a full HTML page or a stack trace. The
 /// message is for a human, so it is truncated at the shared cap; the status
 /// code carries the diagnosis either way.
-async fn bounded_error_text(response: reqwest::Response) -> String {
-    let mut body = response.text().await.unwrap_or_default();
-    if body.len() > MAX_ERROR_BODY_BYTES {
-        // Cut on a character boundary: `String::truncate` panics mid-character,
-        // which a long German or CJK error page would do.
-        let cut = body
-            .char_indices()
-            .take_while(|(offset, _)| *offset <= MAX_ERROR_BODY_BYTES)
-            .last()
-            .map(|(offset, ch)| offset + ch.len_utf8())
-            .unwrap_or(0);
-        body.truncate(cut);
-        body.push_str(" … [truncated]");
+///
+/// m1: the cap used to be applied *after* `response.text().await`, so the whole
+/// body was already in memory — and the read itself was unbounded. A server that
+/// answers 500 and then stalls mid-body hung the turn forever: the header
+/// timeout covers only `.send()`, and this path had no cancel watcher, so Esc
+/// could not break out either. Now the body is read chunk by chunk, stops the
+/// moment the cap is reached, races Esc, and gives up after `STREAM_IDLE_TIMEOUT`
+/// of silence.
+async fn bounded_error_text(
+    response: reqwest::Response,
+    cancel: &AtomicBool,
+    idle: Duration,
+) -> String {
+    let mut stream = response.bytes_stream();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut capped = false;
+
+    loop {
+        // Esc and the silence bound race the read: a stalled error body must
+        // never be the thing that keeps a turn alive.
+        let next = tokio::select! {
+            _ = wait_for_cancel(cancel) => break,
+            chunk = tokio::time::timeout(idle, stream.next()) => chunk,
+        };
+        match next {
+            // Silence: keep what arrived and name the timeout as the reason.
+            Err(_elapsed) => {
+                capped = true;
+                break;
+            }
+            Ok(None) => break, // EOF
+            Ok(Some(chunk)) => match chunk {
+                Ok(chunk) => {
+                    let room = MAX_ERROR_BODY_BYTES.saturating_sub(buffer.len());
+                    if chunk.len() >= room {
+                        buffer.extend_from_slice(&chunk[..room]);
+                        capped = true;
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk);
+                }
+                // A broken body is still a diagnosis: keep what arrived rather
+                // than losing the server's text entirely.
+                Err(_) => {
+                    capped = true;
+                    break;
+                }
+            },
+        }
     }
-    body
+    // Cut on a character boundary before marking: a raw slice can end mid-
+    // character, which a long German or CJK error page would do.
+    let text = String::from_utf8_lossy(&buffer).into_owned();
+    if !capped {
+        return text;
+    }
+    let cut = text
+        .char_indices()
+        .take_while(|(offset, _)| *offset <= MAX_ERROR_BODY_BYTES)
+        .last()
+        .map(|(offset, ch)| offset + ch.len_utf8())
+        .unwrap_or(0);
+    format!("{} … [truncated]", &text[..cut])
 }
 
 /// Decode and consume every complete line in `buffer`, leaving any trailing
@@ -1101,8 +1153,8 @@ fn json_object_in(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        absorb_sse_delta, apply_thinking_mode, extract_tool_call, human_size, json_object_in,
-        parse_context_window, parse_model_supports_images, salvage_live_tool_call,
+        absorb_sse_delta, apply_thinking_mode, bounded_error_text, extract_tool_call, human_size,
+        json_object_in, parse_context_window, parse_model_supports_images, salvage_live_tool_call,
         split_tool_block, take_complete_lines, text_without_tool_call, tool_args_summary_of,
         Config, LlmClient, SseDelta, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
@@ -1759,5 +1811,166 @@ mod tests {
             .await
             .expect("flag set after 20ms — watcher must wake well within 5s");
         setter.await.unwrap();
+    }
+
+    /// A config pointed at a stub server. Only `base_url` and `model` matter on
+    /// the error path these tests exercise.
+    fn stub_config(base_url: String) -> Config {
+        Config {
+            base_url,
+            model: "stub-model".to_string(),
+            thinking: crate::models::ThinkingMode::Off,
+            thinking_style: Default::default(),
+            vision: crate::models::VisionMode::Auto,
+            model_supports_images: false,
+            vision_probe: None,
+            token_profile: Default::default(),
+            workdir: std::env::temp_dir(),
+            home: std::env::temp_dir(),
+            initial_message: None,
+            settings: Default::default(),
+            persona: crate::persona::Persona::default(),
+            offline: false,
+        }
+    }
+
+    /// A server that answers 500, sends `body_len` bytes, then stalls forever.
+    ///
+    /// This is the shape that used to hang a turn: the request-level timeout
+    /// covers only `.send()`, so once the headers arrive nothing bounds the
+    /// body read. Returns a base URL to point a client at.
+    async fn stalling_error_server(body_len: usize) -> String {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let Ok((mut socket, _peer)) = listener.accept().await else {
+                return;
+            };
+            let head = format!(
+                "HTTP/1.1 500 Internal Server Error\r\n\
+                 Content-Type: text/plain\r\n\
+                 Content-Length: {body_len}\r\n\r\n"
+            );
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            // Fill the declared body, then stop talking. A write error here is
+            // the *pass* condition: it means the client stopped reading.
+            let chunk = vec![b'x'; 4096];
+            let mut sent = 0;
+            while sent < body_len {
+                let n = chunk.len().min(body_len - sent);
+                if socket.write_all(&chunk[..n]).await.is_err() {
+                    return;
+                }
+                sent += n;
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// m1: the cap is applied *while* reading, not after. A server that answers
+    /// 500 and then stalls mid-body must not hold the turn, and its body must
+    /// not enter memory past the cap.
+    #[tokio::test]
+    async fn stalled_error_body_stops_at_the_cap_instead_of_hanging() {
+        // 512 KB of body: far past the 64 KB cap, so a correct read stops early.
+        let base = stalling_error_server(512 * 1024).await;
+        let client = LlmClient::new(stub_config(base.clone()));
+        let cancel = AtomicBool::new(false);
+
+        let response = client
+            .http
+            .post(format!("{base}/chat/completions"))
+            .timeout(crate::net::METADATA_TIMEOUT)
+            .send()
+            .await
+            .expect("the headers arrive before the stall");
+
+        // The stall is 60s and the idle bound 300s, so returning within 15s
+        // proves the cap stopped the read — not a timeout firing behind it.
+        let text = tokio::time::timeout(
+            Duration::from_secs(15),
+            bounded_error_text(response, &cancel, crate::net::STREAM_IDLE_TIMEOUT),
+        )
+        .await
+        .expect("the cap must end the read, not the idle timeout");
+
+        assert!(
+            text.ends_with("[truncated]"),
+            "a capped body is marked: {} chars",
+            text.chars().count()
+        );
+        assert!(
+            text.chars().count() <= crate::net::MAX_ERROR_BODY_BYTES + 16,
+            "the message stays near the cap, got {} chars",
+            text.chars().count()
+        );
+    }
+
+    /// m1: Esc breaks out of a stalled error body. This path had no cancel
+    /// watcher at all before, so a wedged 500 body swallowed the whole turn.
+    #[tokio::test]
+    async fn cancel_breaks_out_of_a_stalled_error_body() {
+        let base = stalling_error_server(4096).await;
+        let client = LlmClient::new(stub_config(base.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let response = client
+            .http
+            .post(format!("{base}/chat/completions"))
+            .timeout(crate::net::METADATA_TIMEOUT)
+            .send()
+            .await
+            .expect("the headers arrive before the stall");
+
+        let setter = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+
+        let text = tokio::time::timeout(
+            Duration::from_secs(5),
+            bounded_error_text(response, &cancel, crate::net::STREAM_IDLE_TIMEOUT),
+        )
+        .await
+        .expect("Esc must end the read, not the 300s idle bound");
+
+        setter.await.unwrap();
+        // The 4 KB that arrived before Esc is kept — a broken body is still a
+        // diagnosis — and it was not cut, so it carries no truncation marker.
+        assert!(
+            !text.ends_with("[truncated]"),
+            "what arrived before Esc is kept whole"
+        );
+        assert_eq!(text.len(), 4096);
+    }
+
+    /// m1 end to end: `fetch_models` takes the cancel flag and surfaces the
+    /// stalled body as an error instead of hanging the startup probe.
+    #[tokio::test]
+    async fn fetch_models_reports_a_stalled_error_body() {
+        let base = stalling_error_server(2048).await;
+        let client = LlmClient::new(stub_config(base));
+        let cancel = AtomicBool::new(false);
+
+        // METADATA_TIMEOUT (5s) bounds the stalled body on this path.
+        let result = tokio::time::timeout(Duration::from_secs(20), client.fetch_models(&cancel))
+            .await
+            .expect("the probe must not hang past its bound");
+
+        let error = result.expect_err("a 500 is an error, not a model list");
+        assert!(
+            error.to_string().contains("server error"),
+            "the status is named: {error}"
+        );
     }
 }

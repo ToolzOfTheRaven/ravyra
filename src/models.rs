@@ -76,8 +76,10 @@ pub fn resolve_image_support(vision: VisionMode, probe: Option<bool>) -> bool {
 /// Set `vision: on` in models.yaml to force image input.
 pub fn warn_if_vision_unknown(vision: VisionMode, probe: Option<bool>) {
     if vision == VisionMode::Auto && probe.is_none() && warn_unknown_vision() {
-        eprintln!(
-            "pixy: vision auto-detect found no capability metadata for this model — image input is off. Set `vision: on` in models.yaml to force it."
+        // m2: reported through the sink. In the TUI this fires while the first
+        // frame is being drawn, so stderr would smudge the transcript.
+        crate::notify::note(
+            "pixy: vision auto-detect found no capability metadata for this model — image input is off. Set `vision: on` in models.yaml to force it.",
         );
     }
 }

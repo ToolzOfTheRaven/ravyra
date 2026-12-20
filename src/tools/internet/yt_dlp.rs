@@ -102,11 +102,13 @@ pub async fn run(
             let files = new_files(&ctx.cwd, &before, max_bytes);
             return Ok(report(&outcome, &files, max_bytes));
         }
-        eprintln!(
+        // m2: through the sink. A retry happens inside the running `video` tool
+        // call, so stderr would land in the middle of the frame being drawn.
+        crate::notify::note(format!(
             "pixy: yt-dlp hit a network failure — retrying on a fresh Tor circuit ({}/{})",
             attempt + 1,
             MAX_CIRCUIT_RETRIES
-        );
+        ));
         rotate_relay(ctx);
     }
     unreachable!("the loop returns on the last attempt")
@@ -308,7 +310,11 @@ async fn ensure_relay(ctx: &mut ToolContext) -> Result<SocketAddr> {
     }
     let client = ctx.tor_client()?;
     let handle = socks::Relay::start(client).await?;
-    eprintln!("pixy: SOCKS5 Tor relay listening on {}", handle.addr);
+    // m2: the relay starts on first use, inside a tool call.
+    crate::notify::note(format!(
+        "pixy: SOCKS5 Tor relay listening on {}",
+        handle.addr
+    ));
     let addr = handle.addr;
     ctx.tor_proxy = Some(handle);
     Ok(addr)

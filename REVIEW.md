@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too; m1–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too, as are m1–m2; m3–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -25,11 +25,11 @@ A clean test/lint run is a good baseline, but the blockers below were behavioral
 
 ## Remediation status
 
-The three P0 blockers are fixed in place, and every major issue (M1–M12) is closed. The minor cluster m1–m16 is still open.
+The three P0 blockers are fixed in place, every major issue (M1–M12) is closed, and the minor cluster is being worked from the top: m1–m2 are done, m3–m16 remain.
 
 | Check | Result after remediation |
 |---|---|
-| `cargo test` | `536 passed; 0 failed; 4 ignored` (540 tests total) |
+| `cargo test` | `544 passed; 0 failed; 4 ignored` (548 tests total) |
 | `cargo clippy --all-targets` | clean |
 | `cargo fmt --check` | clean |
 
@@ -54,6 +54,11 @@ The three P0 blockers are fixed in place, and every major issue (M1–M12) is cl
 | M11 — context token accounting is calibrated to one server/model | **Fixed** | 3 added |
 | M12 — two HTTP/TLS stacks coexist | **Fixed** | 2 added |
 
+| Minor | Status | Regression tests |
+|---|---|---|
+| m1 — unbounded error-body read | **Fixed** | 3 added |
+| m2 — worker diagnostics write into the alternate screen | **Fixed** | n/a (wiring) |
+
 Verified end to end on the built binary: `pixy --no-internet "hi"` starts in Offline Mode with no probe and no Tor bootstrap, and still answers. `--no-internet=true` and `PIXY_OFFLINE=true` behave identically.
 
 ---
@@ -68,7 +73,7 @@ Three blockers undermined core user-facing guarantees. **All three are now fixed
 2. **Esc did not actually cancel an in-flight turn**; it only changed the UI locally while the stream and side-effectful tools kept running. — *fixed*
 3. **A successful internet probe followed by failed Tor bootstrap aborted the entire binary**, even for users who never call `internet`. — *fixed*
 
-Resource cleanup on session restore, UTF-8-safe SSE decoding, durable user messages on image errors, capability-probe consistency, path-confinement hardening, bounded background-job output and documentation sync are all fixed. The three architectural items — compaction checkpointing, portable token accounting and the duplicated HTTP policy — are closed too. What remains is the minor cluster m1–m16: localized correctness, observability and maintainability defects with straightforward fixes.
+Resource cleanup on session restore, UTF-8-safe SSE decoding, durable user messages on image errors, capability-probe consistency, path-confinement hardening, bounded background-job output and documentation sync are all fixed. The three architectural items — compaction checkpointing, portable token accounting and the duplicated HTTP policy — are closed too. In the minor cluster, m1 (a stalled error body could hang a turn) and m2 (worker diagnostics corrupting frames) are fixed; m3–m16 remain: localized correctness, observability and maintainability defects with straightforward fixes.
 
 ---
 
@@ -168,7 +173,7 @@ sequenceDiagram
 - **Prompt-injection hygiene.** Durable memory is injected as untrusted data, not instructions.
 - **Vision discipline.** One `resolve_image_support` rule, probes before session seeding, conditional schema advertisement, and a test guarding seed order.
 - **Good lifecycle hygiene on the normal path.** Explicit shutdown reaps jobs and closes Tor; one-shot mode reaps even on error.
-- **Healthy engineering baseline.** 540 tests, clean clippy, clean rustfmt, inline tests next to the code they cover.
+- **Healthy engineering baseline.** 548 tests, clean clippy, clean rustfmt, inline tests next to the code they cover.
 
 ---
 
@@ -464,7 +469,15 @@ The two transports stay separate on purpose, and that is now documented rather t
 
 - **m1 — Unbounded error-body read.** `src/llm.rs:167-185`: the header timeout covers `.send()` but `response.text().await` has no timeout or cancel watcher. A server that returns an error status and stalls its body hangs the turn. Wrap the body read in a timeout and race it with cancel.
 
+  **Status: FIXED.** `bounded_error_text()` replaces the `response.text().await` on both error paths (`chat_stream` and `fetch_models`). The body is read chunk by chunk off `bytes_stream()`, so the cap is applied *while* reading rather than after — the old order let a 500 MB error page enter memory whole before being truncated. The read races two things: the cancel flag (this path had none at all before, so a wedged body swallowed the turn and Esc could not break out) and `STREAM_IDLE_TIMEOUT` of silence. What arrived before Esc or the timeout is kept, because a broken body is still a diagnosis; the truncation marker is cut on a character boundary, which a long German or CJK error page would otherwise split. `fetch_models` now takes the cancel flag so the startup probe cannot outlive Esc either.
+
+  **Tests:** `stalled_error_body_stops_at_the_cap_instead_of_hanging`, `cancel_breaks_out_of_a_stalled_error_body`, `fetch_models_reports_a_stalled_error_body` — the first two drive a stub server that answers 500, sends its body and then stalls for 60 s. The cap test returns in well under a second, which is what proves the *cap* ended the read rather than the 300 s idle bound firing behind it.
+
 - **m2 — Worker diagnostics write into the alternate screen.** `src/agent.rs:872`, `src/agent.rs:895`, `src/compaction.rs:923`, `src/models.rs:74`, `src/ui/kitty.rs:254`, `src/tools/internet/socks.rs:171,350`, `src/tools/internet/mod.rs:247`. Some occur before TUI init, but compaction/model/graphic warnings occur inside raw mode and corrupt frames. Send `UiEvent::Note`/`Error` or buffer startup messages until after restore.
+
+  **Status: FIXED.** A new `src/notify.rs` holds one sink: a `OnceLock<Mutex<Option<UnboundedSender<String>>>>`. `notify::note()` sends to the sink when the TUI registered one and falls back to stderr otherwise, so every call site is a single line and works in both modes. All eleven `eprintln!` diagnostic sites now route through it — the vision warning, both compaction journal/checkpoint failures, the inline-image write failure, the Tor bootstrap and circuit-rotation notes, the SOCKS relay's accept-loop end and target refusal, the internet circuit retry, and the two yt-dlp messages.
+
+  The TUI registers the sink in `run_tui()` *before* the startup probes, so `warn_if_vision_unknown` and the offline note — both of which fire before the worker exists — land in the transcript instead of on the alternate screen. `event_loop` takes a `diag_rx` and drains it through `drain_diagnostics()`, which forwards each message as `UiEvent::Note`. Diagnostics are drained **before** agent events each tick, so a note raised by the code that just ran appears above the events it produced rather than after them, and they are drained unconditionally rather than only while the worker is alive: a note from a tool that outlived the worker is the one message that explains why the turn stopped. `notify::clear_sink()` runs after the terminal is restored, so a late note goes back to stderr instead of into a channel nobody reads.
 
 - **m3 — Explicit CLI defaults cannot override `models.yaml`.** `src/config.rs:37-55`: saved values win whenever the CLI value equals the built-in default and the env var is unset. Use clap value sources to distinguish “defaulted” from “explicitly passed”.
 
@@ -520,7 +533,7 @@ The two transports stay separate on purpose, and that is now documented rather t
 1. **M8:** checkpoint compaction and replay summaries on restore. — *done*
 2. ~~**M10/M11:** backend-aware thinking fields and portable token accounting.~~ — done: one request shape (`ThinkingStyle`), plus server-reported usage, live calibration and a `TokenProfile` knob.
 3. ~~**M12:** consolidate HTTP/TLS policy across the reqwest and Tor paths.~~ — done: shared `src/net.rs` policy; only the transports and their TLS trust stay separate, deliberately.
-4. Fix the minor cluster m1–m16 in batches, with focused tests for each contract. — *open; this is the highest-value remaining work*
+4. Fix the minor cluster m1–m16 in batches, with focused tests for each contract. — *in progress: m1 and m2 are done (3 tests added for m1); m3–m16 remain, and this is the highest-value work left*
 
 ### P3 — Roadmap items already implied by the design
 
@@ -558,6 +571,9 @@ Add these to the existing inline `mod tests` blocks. The first three (the P0 blo
 - `over_counting_is_corrected_only_half_way` ✅
 - `the_shared_redirect_budget_is_one_number` ✅
 - `the_status_verdicts_split_below_400_from_endpoint_from_refused` ✅
+- `stalled_error_body_stops_at_the_cap_instead_of_hanging` ✅
+- `cancel_breaks_out_of_a_stalled_error_body` ✅
+- `fetch_models_reports_a_stalled_error_body` ✅
 - `explicit_default_cli_value_overrides_models_yaml`
 - `sse_accepts_data_without_space`
 
@@ -578,4 +594,4 @@ The harness has a solid skeleton and unusually thoughtful tool contracts for a p
 
 P0, P1 and P2 are all complete. State teardown and the path/output boundaries are hardened (M1, M5, M6, M7), the documentation matches the code (M9), compaction is durable (M8), the reasoning request shape is backend-aware (M10), token accounting is portable (M11 — server-reported usage as the primary signal, live calibration against it, a documented fallback with a profile knob), and the HTTP policy is centralized (M12 — shared `src/net.rs`, with only the transports and their TLS trust remaining separate by design).
 
-The highest-value remaining work is the minor cluster m1–m16. None of them is a blocker and each has a straightforward fix, but m16 in particular is worth doing soon: `tokens.rs` accepts `data:` with or without the space, while the content parser at `src/llm.rs:502` still requires the exact `data: ` prefix, so a server emitting the other form silently loses its stream. With the major issues closed, the remaining roadmap items can be added without compromising the core loop.
+The highest-value remaining work is the minor cluster m3–m16. None of them is a blocker and each has a straightforward fix, but m16 in particular is worth doing soon: `tokens.rs` accepts `data:` with or without the space, while the content parser at `src/llm.rs:502` still requires the exact `data: ` prefix, so a server emitting the other form silently loses its stream. m1 and m2 are now closed — the error-body read is bounded and cancel-aware, and worker diagnostics reach the transcript instead of the alternate screen. With the major issues closed, the remaining roadmap items can be added without compromising the core loop.

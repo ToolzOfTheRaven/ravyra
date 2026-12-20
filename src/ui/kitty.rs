@@ -251,7 +251,9 @@ impl Graphics {
         let mut out = stdout.lock();
         if let Err(e) = self.sync_to(anchors, &mut out) {
             // A dead stdout must never take the TUI down; degrade to text.
-            eprintln!("pixy: inline image write failed: {e}");
+            // m2: routed through the sink — this runs from the render loop, so
+            // stderr would write into the frame being drawn.
+            crate::notify::note(format!("pixy: inline image write failed: {e}"));
             self.enabled = false;
         }
     }

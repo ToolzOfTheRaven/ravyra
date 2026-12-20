@@ -270,9 +270,11 @@ fn note_rotation(kind: http::FailureKind, attempt: u64) {
             kind.label()
         );
     });
-    eprintln!(
+    // m2: through the sink. A retry happens inside a running tool call, so
+    // stderr would land in the middle of the frame being drawn.
+    crate::notify::note(format!(
         "pixy: internet {kind:?} — retrying on a fresh Tor circuit ({attempt}/{MAX_CIRCUIT_RETRIES})"
-    );
+    ));
 }
 
 /// The `video` action: hand a media URL to yt-dlp over the Tor relay.

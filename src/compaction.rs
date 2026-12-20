@@ -849,7 +849,9 @@ where
     // here used to make the caller report "compaction skipped" and skip gate
     // settlement even though the context was actually rewritten.
     if let Err(error) = journal_event(transcript, &archive_path, tokens_freed, llm_summary, &note) {
-        eprintln!("compaction journal write failed: {error:#}");
+        // m2: routed through the sink. This fires from inside the worker while
+        // the UI is drawing, so stderr would smudge the transcript.
+        crate::notify::note(format!("compaction journal write failed: {error:#}"));
     }
     // M8: checkpoint the compacted working context into the append-only log.
     // Rewriting only the in-memory list meant every restore re-loaded the
@@ -859,7 +861,7 @@ where
     if let Err(error) =
         crate::session::append_checkpoint(transcript, messages, &archive_path, tokens_freed)
     {
-        eprintln!("compaction checkpoint write failed: {error:#}");
+        crate::notify::note(format!("compaction checkpoint write failed: {error:#}"));
     }
     Ok(CompactionOutcome { tokens_freed, note })
 }
