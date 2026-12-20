@@ -253,7 +253,18 @@ bulk (~14,400), `ui/app.rs` is ~5,000, `agent.rs` ~2,700 and `compaction.rs`
   injected into the system prompt) + rule in `prompt.rs` if behavior needs
   explaining. Follow the Tool Ergonomics section below.
 
-Current tools: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (embedded Arti Tor: search/fetch/download; the only network-capable tool, with one standing exception: `git push` is always allowed directly via `bash`), `draw_picture`, `view_image`.
+Current tools: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (embedded Arti Tor: search/fetch/download; the only network-capable tool, with one standing exception: `git push` is always allowed directly via `bash`), `draw_picture`, `sound`, `view_image`.
+
+`sound` is additive synthesis: it renders 16-bit PCM WAV files by summing sine waves,
+because every sound is a sum of sine waves. Three sources feed the same renderer — a named
+`preset`, an explicit `partials` stack (with per-partial `glide_to` for pitch sweeps), or a
+classic `wave` expanded into its Fourier coefficients (square = odd 1/n, saw = all 1/n,
+triangle = odd 1/n² with alternating sign). Output is shaped by an ADSR `envelope` with a
+`linear`/`exp` curve and peak-normalized; `inspect` reads a WAV back so a render can be
+verified instead of trusted. No audio crate: the WAV encoder/decoder is ~200 lines in
+`src/tools/sound/wav.rs`, and noise comes from a fixed-seed LCG so renders are
+deterministic. Presets carry their own envelope and curve, because a bell that does not
+decay is a drone rather than a bell — an explicit `envelope`/`curve` still overrides.
 
 `view_image` is the one conditionally advertised tool: `tool_schemas(config)` only
 appends its schema when `config.model_supports_images` is set, so a text-only model

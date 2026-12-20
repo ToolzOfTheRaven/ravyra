@@ -11,6 +11,7 @@ pub mod edit;
 pub mod internet;
 pub mod jobs;
 pub mod read;
+pub mod sound;
 pub mod view_image;
 pub mod write;
 
@@ -462,6 +463,7 @@ const KNOWN_TOOLS: &[&str] = &[
     "journal",
     "internet",
     "draw_picture",
+    "sound",
     "view_image",
 ];
 
@@ -480,6 +482,7 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "journal" => journal::run(ctx, call),
         "internet" => internet::run_internet(ctx, call).await,
         "draw_picture" => draw_picture::run(ctx, call),
+        "sound" => sound::run(ctx, call),
         "view_image" => view_image::run(ctx, call),
         // P3/P8: a typo'd or hallucinated tool name must carry the full valid
         // list plus the closest match, so recovery is one step, not a guess.
@@ -580,7 +583,8 @@ pub fn tool_schemas(config: &Config) -> Value {
             }
         },
         journal::schema(),
-        draw_picture::schema()
+        draw_picture::schema(),
+        sound::schema()
     ]);
     // Only advertised to image-capable models (P6: the tool surface should show
     // the boundary). A text-only model would otherwise spend a turn on a tool
