@@ -182,11 +182,11 @@ impl ToolContext {
         self.resolve_file_path(raw)
     }
 
-    /// Join `raw` onto the working directory and refuse anything that escapes
-    /// it. Absolute paths are allowed only when they live inside the workdir,
-    /// so a hallucinated `/etc/shadow` fails here instead of silently reading
-    /// (or, worse, overwriting) a system file. `bash` remains the deliberate
-    /// escape hatch; the file tools are not.
+    /// Join `raw` onto the persistent working directory and refuse anything
+    /// that escapes the workdir. Absolute paths are allowed only when they live
+    /// inside the workdir, so a hallucinated `/etc/shadow` fails here instead of
+    /// silently reading (or, worse, overwriting) a system file. `bash` remains
+    /// the deliberate escape hatch; the file tools are not.
     pub fn resolve_file_path(&self, raw: &str) -> Result<PathBuf> {
         // An empty path would silently resolve to the workdir itself, turning
         // into a bizarre "is a directory" error three layers down (P3).
@@ -196,9 +196,29 @@ impl ToolContext {
         let joined = if Path::new(raw).is_absolute() {
             PathBuf::from(raw)
         } else {
-            self.config.workdir.join(raw)
+            // Relative paths follow the *persistent* bash cwd, not the workdir
+            // the process started in: `cd` sticks across calls and the model is
+            // told to verify it with `pwd`. Resolving elsewhere made a file the
+            // model could plainly see with `ls` report "does not exist".
+            self.cwd.join(raw)
         };
-        confine_to_workdir(&joined, &self.config.workdir, "file_path")?;
+        let confined = confine_to_workdir(&joined, &self.config.workdir, "file_path");
+        if let Err(err) = confined {
+            // A cwd that drifted outside the workdir makes the stock remedy
+            // ("pass a relative path") unactionable, so name the real cause.
+            if !self.cwd.starts_with(&self.config.workdir) {
+                anyhow::bail!(
+                    "{err}\n
+                     The persistent working directory ({}) has drifted outside the \
+                     workdir, so relative paths cannot resolve inside it. Pass an \
+                     absolute path inside {}, or `cd {}` in bash first.",
+                    self.cwd.display(),
+                    self.config.workdir.display(),
+                    self.config.workdir.display()
+                );
+            }
+            return Err(err);
+        }
         Ok(joined)
     }
 
@@ -453,7 +473,7 @@ pub(crate) fn render_guttered(text: &str, first_line: usize) -> String {
 
 /// Every tool name `dispatch` accepts — the single source of truth for the
 /// unknown-tool remedy, so the error can never drift from reality.
-const KNOWN_TOOLS: &[&str] = &[
+pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "read",
     "write",
     "edit",
@@ -492,6 +512,14 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
             near_miss_hint(other)
         ),
     }
+}
+
+/// True when `name` is a tool `dispatch` actually implements.
+///
+/// Shared with the tool-call extractor: a prose example quoting a made-up tool
+/// name must not win the turn over the real call further down.
+pub(crate) fn is_known_tool(name: &str) -> bool {
+    KNOWN_TOOLS.contains(&name)
 }
 
 /// Suggest the closest known tool when the given name is a near-miss
@@ -994,6 +1022,52 @@ mod tests {
         assert!(ctx
             .resolve_file_path(dir.join("x.txt").to_str().unwrap())
             .is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The persistent bash cwd, not the startup workdir, anchors relative
+    /// paths: after `cd sub`, `read sub/x.txt` must not look for `sub/sub/x.txt`
+    /// at the workdir root and report a file that plainly exists as missing.
+    #[test]
+    fn relative_paths_follow_the_persistent_cwd() {
+        let (mut ctx, dir) = test_tool_context();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/x.txt"), "hi").unwrap();
+
+        // Before the drift both anchors agree, so the plain path resolves.
+        assert!(ctx.resolve_file_path("sub/x.txt").is_ok());
+
+        // Adopt the cwd a bash call left behind, exactly as bash.rs does.
+        ctx.cwd = dir.join("sub");
+        assert_eq!(
+            ctx.resolve_file_path("x.txt").unwrap(),
+            dir.join("sub/x.txt")
+        );
+        // A nested path is now relative to the cwd too, not to the workdir root.
+        std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        assert_eq!(ctx.resolve_file_path("deep").unwrap(), dir.join("sub/deep"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A cwd that drifted outside the workdir makes "pass a relative path"
+    /// unactionable, so the refusal has to name the drift instead.
+    #[test]
+    fn drifted_cwd_outside_the_workdir_explains_itself() {
+        let (mut ctx, dir) = test_tool_context();
+        ctx.cwd = std::env::temp_dir();
+        let err = ctx.resolve_file_path("x.txt").unwrap_err().to_string();
+        assert!(
+            err.contains("has drifted outside the workdir"),
+            "names the real cause: {err}"
+        );
+        assert!(
+            err.contains(&ctx.cwd.display().to_string()),
+            "shows where it drifted to: {err}"
+        );
+        assert!(
+            err.contains(&dir.display().to_string()),
+            "shows the workdir to return to: {err}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

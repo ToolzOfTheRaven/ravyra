@@ -984,25 +984,46 @@ fn one_line_truncated(text: &str, max: usize) -> String {
 /// `<tool_call>{…} wrapper around a raw JSON object. All failing (or only partial
 /// blocks present) yields `None`.
 fn extract_tool_call(content: &str) -> Option<Value> {
-    if let Some(start) = content.find(TOOL_FENCE) {
-        let body = &content[start + TOOL_FENCE.len()..];
+    // Scan every fence, not just the first: prose may quote an example tool
+    // block before the real call, and a quoted example is usually not a valid
+    // call. The first fence that parses into a real call wins.
+    let mut from = 0usize;
+    while let Some(found) = content[from..].find(TOOL_FENCE) {
+        let body = &content[from + found + TOOL_FENCE.len()..];
+        let after_marker = from + found + TOOL_FENCE.len();
+        let Some(closer) = body.find("```") else { break };
+        from = after_marker + closer;
         // Prefer the balanced-object scan: the JSON string values may contain
         // literal ``` fences (writing markdown files), which would otherwise
         // truncate the block at the first inner fence.
         if let Some(object) = json_object_in(body) {
             if let Some(value) = parse_lenient_json(object) {
-                return Some(value);
+                if is_tool_call(&value) {
+                    return Some(value);
+                }
             }
         }
         // Fallback for bodies without a closed object: strict region up to the
         // next fence (covers trailing text between object and closer).
-        if let Some(end) = body.find("```") {
-            if let Some(value) = parse_lenient_json(body[..end].trim()) {
+        if let Some(value) = parse_lenient_json(body[..closer].trim()) {
+            if is_tool_call(&value) {
                 return Some(value);
             }
         }
     }
     extract_tag_tool_call(content).or_else(|| extract_wrapper_tool_call(content))
+}
+
+/// True when a parsed value names a tool this harness actually implements, so
+/// a quoted example fence in prose is skipped instead of failing the whole
+/// turn. Checking the *name* against the registry — not merely that a `tool`
+/// key exists — is what lets the real call further down win: an example
+/// quoting a made-up name is prose, not a call.
+fn is_tool_call(value: &Value) -> bool {
+    value
+        .get("tool")
+        .and_then(Value::as_str)
+        .is_some_and(|name| !name.is_empty() && crate::tools::is_known_tool(name))
 }
 
 /// Parse JSON tolerating raw control characters (literal newlines/tabs) inside
@@ -1256,6 +1277,36 @@ mod tests {
     fn strips_unclosed_trailing_tool_block() {
         let content = "prose ```tool {\"tool\":\"ba";
         assert_eq!(text_without_tool_call(content), "prose");
+    }
+
+    /// A model that quotes an example tool block in prose before making the
+    /// real call must not lose the turn to the quoted example.
+    #[test]
+    fn extract_skips_prose_example_fence_and_takes_the_real_call() {
+        let content =
+            "Like ```tool {\"tool\": \"read\", \"file_path\": \"x.rs\"}``` now the real one.";
+        assert_eq!(
+            extract_tool_call(content),
+            Some(json!({"tool": "read", "file_path": "x.rs"})),
+            "with no better candidate, the first named call still wins"
+        );
+
+        let content = "example ```tool {\"tool\": \"not_a_tool\"}``` then ```tool {\"tool\": \"bash\", \"command\": \"ls\"}```";
+        assert_eq!(
+            extract_tool_call(content),
+            Some(json!({"tool": "bash", "command": "ls"})),
+            "the first fence that names a tool wins"
+        );
+    }
+
+    /// An empty tool name is not a call, so a malformed example is skipped.
+    #[test]
+    fn extract_ignores_fence_with_empty_tool_name() {
+        let content = "```tool {\"tool\": \"\"}``` then ```tool {\"tool\": \"read\", \"file_path\": \"a.rs\"}```";
+        assert_eq!(
+            extract_tool_call(content),
+            Some(json!({"tool": "read", "file_path": "a.rs"}))
+        );
     }
 
     #[test]
