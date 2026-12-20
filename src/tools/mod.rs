@@ -146,8 +146,9 @@ impl ToolContext {
     ) -> Result<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>> {
         if internet::tor_status().offline {
             anyhow::bail!(
-                "Offline Mode — no internet connection was detected at startup, \
-                 so Tor is disabled; reconnect and restart pixy to use internet tools"
+                "Offline Mode — Tor is disabled for this run ({}). \
+                 Restart pixy to retry the connection and use internet tools",
+                internet::offline_reason()
             );
         }
         self.tor.clone().context(
@@ -665,6 +666,7 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
         initial_message: None,
         settings: Settings::default(),
         persona: crate::persona::Persona::default(),
+        offline: false,
     };
     (ToolContext::new(config), dir)
 }
@@ -696,14 +698,41 @@ mod tests {
         let _guard = internet::STATUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        internet::set_offline();
+        internet::set_offline_reason(internet::OFFLINE_NO_CONNECTION);
         let (ctx, dir) = test_tool_context();
         let error = match ctx.tor_client() {
             Ok(_) => panic!("offline mode must not have a Tor connection"),
             Err(error) => error.to_string(),
         };
         assert!(error.contains("Offline Mode"));
-        assert!(error.contains("restart pixy"));
+        // Case-insensitive: this asserts the remedy is present, not its casing.
+        assert!(
+            error.to_lowercase().contains("restart pixy"),
+            "offline remedy must say how to retry: {error}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        internet::set_bootstrap_state("not started", false);
+    }
+
+    /// B3: a failed Tor bootstrap is offline too, and the remedy must name the
+    /// actual reason instead of claiming "no internet connection".
+    #[test]
+    fn tor_client_reports_a_bootstrap_failure_with_its_reason() {
+        let _guard = internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        internet::set_offline_reason("Offline Mode — Tor unavailable: consensus blocked");
+        let (ctx, dir) = test_tool_context();
+        let error = match ctx.tor_client() {
+            Ok(_) => panic!("a failed bootstrap must not have a Tor connection"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Offline Mode"));
+        assert!(error.contains("consensus blocked"), "{error}");
+        assert!(
+            error.to_lowercase().contains("restart pixy"),
+            "offline remedy must say how to retry: {error}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
         internet::set_bootstrap_state("not started", false);
     }

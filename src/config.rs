@@ -24,6 +24,9 @@ pub struct Config {
     pub settings: Settings,
     /// Durable personas referenced in the system prompt (persona.yaml).
     pub persona: Persona,
+    /// Explicit offline override (`--no-internet` / `PIXY_OFFLINE`): skip the
+    /// reachability probe and the Tor bootstrap entirely.
+    pub offline: bool,
 }
 
 impl Config {
@@ -73,6 +76,7 @@ impl Config {
             initial_message: cli.message,
             settings,
             persona,
+            offline: cli.no_internet,
         })
     }
 
@@ -142,6 +146,7 @@ mod tests {
             initial_message: None,
             settings: Settings::default(),
             persona: Persona::default(),
+            offline: false,
         };
 
         // Explicit On wins even without a probe; the stale probe is cleared.

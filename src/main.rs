@@ -41,6 +41,25 @@ struct Cli {
     #[arg(long, env = "PIXY_HOME", default_value = "~/.pixy")]
     home: PathBuf,
 
+    /// Skip the internet probe and Tor entirely (Offline Mode)
+    #[arg(
+        long,
+        env = "PIXY_OFFLINE",
+        // A flag, not a valued option: `--no-internet` needs no argument and
+        // must not swallow the next token (the message), while
+        // `PIXY_OFFLINE=true` (and `=false`) still work for scripting.
+        // `require_equals` is what makes `--no-internet "hi"` parse: the flag
+        // takes no positional value unless written `--no-internet=true`.
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        action = clap::ArgAction::Set,
+        default_value_t = false,
+        value_name = "WHETHER",
+        help = "Skip the internet probe and Tor; every tool except `internet` works"
+    )]
+    no_internet: bool,
+
     /// Initial user message; omit for interactive REPL mode
     message: Option<String>,
 }
