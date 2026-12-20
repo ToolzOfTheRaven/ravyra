@@ -428,6 +428,17 @@ pub fn set_theme_name(name: &str) -> Option<ThemeName> {
     Some(t)
 }
 
+/// Canonical theme names, comma-separated, for error messages. m7: a typo in
+/// `settings.yaml` used to be ignored in silence, leaving the default palette
+/// with no clue why the name you typed did not appear.
+pub fn all_names() -> String {
+    ThemeName::ALL
+        .iter()
+        .map(|theme| theme.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 // --- color accessors (for the few call sites that need a bare color) ---
 
 /// Page background.
@@ -655,6 +666,21 @@ pub(crate) static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// m7: the message that replaces a silently-ignored theme name has to list
+    /// every valid theme, or the user still has no idea what to type.
+    #[test]
+    fn all_names_lists_every_theme() {
+        let names = all_names();
+        assert_eq!(names, "Cherry, Purple, Green, Blue, Orange");
+        // Every canonical name must resolve back, so the list is not a lie.
+        for name in names.split(", ") {
+            assert!(
+                ThemeName::from_name(name).is_some(),
+                "{name} is listed but does not resolve"
+            );
+        }
+    }
 
     /// Run `f` with the theme/mode/capability flags set, restoring after.
     /// The flags are process-global, so this serializes the assertions.

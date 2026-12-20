@@ -47,14 +47,30 @@ impl LlmClient {
         // of hanging the turn. Header wait and inter-chunk silence get their
         // own bounds in `chat_stream` (RESPONSE_HEADER_TIMEOUT /
         // STREAM_IDLE_TIMEOUT) so a wedged server can never freeze a turn.
-        let http = reqwest::Client::builder()
+        let built = reqwest::Client::builder()
             .connect_timeout(crate::net::CONNECT_TIMEOUT)
             // M12: one redirect budget for both stacks. reqwest's default (10)
             // differed from the Tor stack's, so the same URL was followed
             // further on one transport than the other.
             .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .build();
+        // m6: a builder failure used to fall back to `reqwest::Client::new()`
+        // in silence, which drops the connect timeout above — the one bound
+        // that makes an unreachable server fail fast instead of hanging the
+        // turn. The fallback is still the right behavior (a client without a
+        // connect bound beats no client), but it is a *degraded* state, and a
+        // degraded state nobody tells you about is indistinguishable from a
+        // working one until it hangs.
+        let http = match built {
+            Ok(client) => client,
+            Err(err) => {
+                crate::notify::note(format!(
+                    "HTTP client fell back to defaults: {err}. The {:?} connect timeout is not applied, so an unreachable server may hang the turn instead of failing fast.",
+                    crate::net::CONNECT_TIMEOUT
+                ));
+                reqwest::Client::new()
+            }
+        };
         Self { http, config }
     }
 

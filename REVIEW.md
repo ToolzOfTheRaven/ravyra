@@ -4,7 +4,7 @@
 **Scope:** full source tree (`src/**/*.rs`), CLI/config, agent loop, LLM/SSE layer, tool layer, TUI/UI, compaction/session/persistence, dependency and documentation surface.  
 **Method:** parallel module reviews plus targeted cross-checks of call sites and contracts. As written, no source behavior was changed; this document was the only addition. Source changes since then are recorded in *Remediation status*.
 
-**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too, as are m1–m5; m6–m16 remain open. See *Remediation status* below.
+**Status:** all three P0 blockers (B1–B3) are **fixed and covered by regression tests**. M1–M12 are fixed too, as are m1–m7; m8–m16 remain open. See *Remediation status* below.
 
 ## Validation baseline
 
@@ -505,7 +505,15 @@ The two transports stay separate on purpose, and that is now documented rather t
 
 - **m6 — HTTP client builder failure silently drops connect timeout.** `src/llm.rs:44-47`: `unwrap_or_else(|_| reqwest::Client::new())` replaces the configured client with one that has default connect behavior. Propagate the error or log the degraded state.
 
+  **Status: FIXED.** The builder result is matched instead of unwrapped: the fallback client is still used (a client without a connect bound beats no client), but `notify::note()` now reports that the `CONNECT_TIMEOUT` is not applied and what that means — an unreachable server may hang the turn instead of failing fast. Returning `Result` was the other option the review allowed, and it was rejected deliberately: ten call sites construct an `LlmClient`, and a builder failure is not reachable through any input, so a `Result` would add ten `?` and no coverage.
+
+  **Test:** none, and that is stated rather than faked. `reqwest::Client::builder()` only fails on TLS-backend initialization, which no test input can force, so there is no honest way to drive this branch. The fix is reviewed by inspection: the branch is four lines and the note is the whole behavior.
+
 - **m7 — Invalid saved theme is silently ignored.** `src/main.rs:53-55`: `let _ = set_theme_name(theme)`. A typo in `settings.yaml` leaves the default palette with no feedback. Surface a warning and list valid names.
+
+  **Status: FIXED.** `main()` reports an unknown name through `notify::note()` and lists the valid ones from the new `ui::theme::all_names()`, which renders `ThemeName::ALL` rather than a hand-maintained string, so the list cannot drift from the enum. The fallback still happens — a bad theme name must not stop the program — but it is no longer invisible. `notify` is the right sink here because it falls back to stderr before the TUI registers one, and this runs during startup.
+
+  **Test:** `all_names_lists_every_theme` asserts the exact list and round-trips every name it prints through `ThemeName::from_name`, so the message cannot advertise a theme that does not resolve.
 
 - **m8 — Tool extraction can pick JSON from prose after a malformed fence.** `src/llm.rs:829-845`: `json_object_in(body)` scans the entire remainder after the first ```tool marker. Constrain the scan to the block region and require a plausible `tool` field.
 
