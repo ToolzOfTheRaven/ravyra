@@ -25,7 +25,11 @@ const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Longest edge kept when downscaling for the model. Vision encoders tile the
 /// image, so a 6000px screenshot costs a fortune and adds no signal.
-const MAX_EDGE: u32 = 1568;
+///
+/// Shared: user-attached images go through [`downscale_for_vision`] with the
+/// same bound, so an image the agent looks at and an image the user pasted
+/// arrive with the same amount of detail. One number, one policy.
+pub const MAX_EDGE: u32 = 1568;
 
 /// Ceiling on decoded pixel data, checked against the dimensions the decoder
 /// reports *before* any pixels are allocated. The byte cap above only bounds
@@ -179,14 +183,21 @@ fn load_image(path: &Path) -> Result<DecodedImage> {
         );
     }
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    load_image_from_bytes_named(&bytes, &path.display().to_string())
+}
 
+/// Decode image bytes under the shared limits. `label` names the source in
+/// error messages — a path for `view_image`, a file name for attachments.
+///
+/// Split out from `load_image` so the attachment path decodes with exactly the
+/// same byte cap, dimension cap and format whitelist instead of a second copy
+/// that can drift.
+fn load_image_from_bytes_named(bytes: &[u8], label: &str) -> Result<DecodedImage> {
     // Sniff the format from the bytes, not the extension: a mislabeled `.png`
     // that is really a JPEG would otherwise fail deep inside a decoder.
-    let format = image::guess_format(&bytes).map_err(|err| {
+    let format = image::guess_format(bytes).map_err(|err| {
         anyhow::anyhow!(
-            "{} is not a decodable image ({err}). Supported: PNG, JPEG, GIF, WebP. Check what it really is with bash (`file {}`).",
-            path.display(),
-            path.display()
+            "{label} is not a decodable image ({err}). Supported: PNG, JPEG, GIF, WebP. Check what it really is with bash (`file {label}`)."
         )
     })?;
     let format_name = match format {
@@ -195,8 +206,7 @@ fn load_image(path: &Path) -> Result<DecodedImage> {
         image::ImageFormat::Gif => "gif",
         image::ImageFormat::WebP => "webp",
         other => anyhow::bail!(
-            "{} uses {other:?}, which is not enabled in this build. Supported: PNG, JPEG, GIF, WebP.",
-            path.display()
+            "{label} uses {other:?}, which is not enabled in this build. Supported: PNG, JPEG, GIF, WebP."
         ),
     };
 
@@ -212,14 +222,15 @@ fn load_image(path: &Path) -> Result<DecodedImage> {
     limits.max_alloc = Some(MAX_DECODED_BYTES);
     limits.max_image_width = Some(MAX_DECODE_DIMENSION);
     limits.max_image_height = Some(MAX_DECODE_DIMENSION);
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     reader.limits(limits);
-    let decoded = reader.decode().map_err(|err| decode_error(path, err))?;
+    let decoded = reader
+        .decode()
+        .map_err(|err| decode_error_named(label, err))?;
     let (width, height) = decoded.dimensions();
     anyhow::ensure!(
         width > 0 && height > 0,
-        "{} decoded to an empty image ({width}x{height})",
-        path.display()
+        "{label} decoded to an empty image ({width}x{height})"
     );
     // RGBA is the widest layout `to_rgba8` can produce, so this is the true
     // worst case for the buffer we are about to own.
@@ -228,9 +239,7 @@ fn load_image(path: &Path) -> Result<DecodedImage> {
         .saturating_mul(4);
     anyhow::ensure!(
         decoded_bytes <= MAX_DECODED_BYTES,
-        "{} decodes to {width}x{height}, which is {decoded_bytes} bytes of RGBA — above the {MAX_DECODED_BYTES} byte decode ceiling. Downscale it first with bash (`convert {} -resize 1568x small.png`) and view that.",
-        path.display(),
-        path.display()
+        "{label} decodes to {width}x{height}, which is {decoded_bytes} bytes of RGBA — above the {MAX_DECODED_BYTES} byte decode ceiling. Downscale it first with bash (`convert {label} -resize 1568x small.png`) and view that."
     );
     let rgba = decoded.to_rgba8();
     Ok(DecodedImage {
@@ -244,25 +253,69 @@ fn load_image(path: &Path) -> Result<DecodedImage> {
 /// Turn a decode failure into a remedy. A limits rejection is a size problem,
 /// not a corruption problem, so it gets its own wording instead of the generic
 /// "not a decodable image" that would send the model hunting for the wrong fix.
-fn decode_error(path: &Path, err: image::ImageError) -> anyhow::Error {
+fn decode_error_named(label: &str, err: image::ImageError) -> anyhow::Error {
     if matches!(err, image::ImageError::Limits(_)) {
         return anyhow::anyhow!(
-            "{} decodes to more than {} bytes of pixel data. That is a size limit, not a corrupt file — downscale it with bash (`convert {} -resize 1568x small.png`) and view the smaller copy.",
-            path.display(),
-            MAX_DECODED_BYTES,
-            path.display()
+            "{label} decodes to more than {MAX_DECODED_BYTES} bytes of pixel data. That is a size limit, not a corrupt file — downscale it with bash (`convert {label} -resize 1568x small.png`) and view the smaller copy."
         );
     }
-    anyhow::anyhow!(
-        "decoding {}: {err}. Check what it really is with bash (`file {}`).",
-        path.display(),
-        path.display()
-    )
+    anyhow::anyhow!("decoding {label}: {err}. Check what it really is with bash (`file {label}`).")
 }
 
 /// True when either edge exceeds `max_edge`.
 fn needs_resize(width: u32, height: u32, max_edge: u32) -> bool {
     width > max_edge || height > max_edge
+}
+
+/// Downscale an image so its longest edge fits [`MAX_EDGE`], returning the
+/// PNG bytes plus the dimensions they describe.
+///
+/// This is the shared vision-boundary resize: `view_image` uses it for what
+/// the agent opens, and the agent uses it for what the user attaches. Both
+/// paths used to differ — attachments were base64-encoded at full size, so a
+/// 6000px screenshot cost the server a fortune in vision tokens and could be
+/// rejected outright by its own tile limits, while the same file opened with
+/// `view_image` arrived at 1568px. Same image, two different amounts of detail.
+///
+/// Small images are returned **unchanged**: re-encoding a 200px PNG through
+/// RGBA would blur fine detail the model may need, for no saving. Callers that
+/// cannot decode the bytes (GIF, or anything the decoder refuses) keep the
+/// original payload rather than failing the turn — a slightly oversized image
+/// beats no image at all.
+pub fn downscale_for_vision(bytes: &[u8]) -> Result<(Vec<u8>, &'static str, u32, u32)> {
+    let decoded = load_image_from_bytes_named(bytes, "attached image")?;
+    // Small enough to keep: hand back the original bytes, with the MIME they
+    // actually are. Re-encoding through RGBA would blur detail for no saving,
+    // and stamping "image/png" on untouched JPEG bytes would mislabel them.
+    if !needs_resize(decoded.width, decoded.height, MAX_EDGE) {
+        let mime = mime_of(decoded.format);
+        return Ok((bytes.to_vec(), mime, decoded.width, decoded.height));
+    }
+    let (width, height) = fit_inside(decoded.width, decoded.height, MAX_EDGE);
+    let rgba = image::imageops::resize(
+        &decoded.rgba,
+        width,
+        height,
+        image::imageops::FilterType::Lanczos3,
+    );
+    // Re-encoded output is always PNG, so the MIME follows the bytes we are
+    // returning — not the file the bytes came from.
+    Ok((
+        encode_rgba(width, height, &rgba)?,
+        "image/png",
+        width,
+        height,
+    ))
+}
+
+/// Data-URI MIME for a decoded format name.
+pub fn mime_of(format: &str) -> &'static str {
+    match format {
+        "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "image/png",
+    }
 }
 
 /// Scale `width`x`height` down so the longest edge fits `max_edge`, preserving
@@ -273,18 +326,26 @@ fn fit_inside(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     if long <= max_edge as f64 {
         return (width.max(1), height.max(1));
     }
-    let scale = max_edge as f64 / long;
-    // The long edge is floored so rounding can never push it past the limit;
-    // the short edge rounds, which keeps the aspect ratio closer.
-    let scaled = |dim: u32, round: bool| {
-        let value = dim as f64 * scale;
-        let value = if round { value.round() } else { value.floor() };
+    // Integer arithmetic, not floats. `dim * (max_edge / long)` in f64 can
+    // land a hair *below* the intended value — 3000 * (1568/3000) is
+    // 1567.9999…, so flooring the long edge yielded 1567 instead of 1568 and
+    // silently lost a pixel of the bound. u64 math is exact here: the long
+    // edge divides out to exactly `max_edge`, and only the short edge rounds.
+    let long = long as u64;
+    let bound = max_edge as u64;
+    let scale = |dim: u32, round: bool| -> u32 {
+        let dim = dim as u64;
+        let value = if round {
+            (dim * bound + long / 2) / long
+        } else {
+            (dim * bound) / long
+        };
         (value as u32).clamp(1, max_edge)
     };
     if width >= height {
-        (scaled(width, false), scaled(height, true))
+        (scale(width, false), scale(height, true))
     } else {
-        (scaled(height, true), scaled(width, false))
+        (scale(height, true), scale(width, false))
     }
 }
 
@@ -316,6 +377,57 @@ mod tests {
     fn sample_png() -> Vec<u8> {
         let rgba = vec![255, 0, 0, 255, 0, 0, 255, 255];
         crate::tools::draw_picture::raster::encode_png(2, 1, &rgba).unwrap()
+    }
+
+    /// A wide image the vision bound must shrink: 3000x500 RGBA.
+    fn oversized_png() -> Vec<u8> {
+        let (w, h) = (3000u32, 500u32);
+        let pattern = [120u8, 140u8, 200u8, 255u8];
+        let rgba: Vec<u8> = pattern
+            .iter()
+            .cycle()
+            .take((w * h) as usize * 4)
+            .copied()
+            .collect();
+        crate::tools::draw_picture::raster::encode_png(w as usize, h as usize, &rgba).unwrap()
+    }
+
+    /// Review m5: an oversized attachment must arrive at the shared vision
+    /// bound, not at full size. Before this the attachment path base64-encoded
+    /// the original bytes while `view_image` capped the long edge, so the same
+    /// file reached the model at two resolutions.
+    #[test]
+    fn oversized_attachments_are_resized_to_the_shared_bound() {
+        let (payload, mime, width, height) = downscale_for_vision(&oversized_png()).unwrap();
+        assert_eq!((width, height), (1568, 261), "long edge fits the bound");
+        assert_eq!(mime, "image/png", "re-encoded output is PNG");
+        // The payload really is the smaller image, not the original bytes.
+        let redecoded = image::load_from_memory(&payload).unwrap();
+        assert_eq!(redecoded.dimensions(), (width, height));
+    }
+
+    /// A small attachment must be passed through untouched — re-encoding it
+    /// through RGBA would blur detail the model may need, for no saving.
+    #[test]
+    fn small_attachments_pass_through_byte_identical() {
+        let original = sample_png();
+        let (payload, mime, width, height) = downscale_for_vision(&original).unwrap();
+        assert_eq!(payload, original, "bytes are untouched");
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(mime, "image/png");
+    }
+
+    /// Undecodable input must not fail the turn: the caller falls back to the
+    /// original bytes and the sniffed MIME, so a GIF still reaches the model.
+    #[test]
+    fn undecodable_attachments_report_an_error_instead_of_panicking() {
+        let err = downscale_for_vision(b"not an image at all")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not a decodable image"),
+            "says what is wrong: {err}"
+        );
     }
 
     #[test]
