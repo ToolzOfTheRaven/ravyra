@@ -1,13 +1,18 @@
 //! The `sound` tool: additive synthesis straight into a WAV file.
 //!
-//! One tool with three actions, matching `journal` and `internet`: one name to
+//! One tool with four actions, matching `journal` and `internet`: one name to
 //! remember, and a schema short enough not to compete with the identity blocks.
 //!
 //! The premise is the module's justification — every sound is a sum of sines, so
 //! the way to make one is to say which sines. A caller can name a [`Preset`],
 //! hand over a raw [`Partial`] stack, or ask for a classic waveform and get its
 //! Fourier coefficients. All three paths land in the same renderer.
+//!
+//! [`mix`] is the same idea one level up: a track is a sum of *files* rather
+//! than a sum of sines, and it is written as arithmetic on samples for the same
+//! reason — auditable in one screen.
 
+pub mod mix;
 pub mod preset;
 pub mod synth;
 pub mod wav;
@@ -22,6 +27,12 @@ use synth::{
 /// Default output peak: loud, but with headroom so a sum of partials cannot
 /// clip on the way out.
 const DEFAULT_PEAK: f64 = 0.9;
+/// Master fade-up on a mix. Short: a hard start is the caller's business, and a
+/// long one would hide a click that ought to be fixed at the source.
+const DEFAULT_FADE_IN: f64 = 0.05;
+/// Master fade-down on a mix. Longer than the fade-up, because a track that
+/// stops dead sounds like a broken file rather than a finished one.
+const DEFAULT_FADE_OUT: f64 = 0.5;
 /// Default fundamental for `wave` when the caller does not name a pitch.
 const DEFAULT_FUNDAMENTAL: f64 = 440.0;
 /// Ceiling on how many harmonics `wave` may expand to.
@@ -31,9 +42,9 @@ const MAX_HARMONICS: usize = 32;
 pub fn schema() -> Value {
     json!({
         "tool": "sound",
-        "description": "Create WAV audio files by additive synthesis — summing sine waves, because every sound is one. `render` builds a file from a `preset`, an explicit `partials` stack, or a classic `wave` (sine/square/saw/triangle) expanded into its harmonic series; shaped by an `envelope` (ADSR) and optionally mixed with `noise`. `presets` lists the named sounds. `inspect` reads a WAV back and reports its length, sample rate and peak, so a render can be verified instead of trusted. Deterministic: the same arguments produce the same bytes. Use this for tones, beeps, chimes, sweeps, noise textures, UI sounds, test signals — anything short and synthetic. It is not a music sequencer and not a sampler; for a real recording, download it with `internet`.",
+        "description": "Create WAV audio files by additive synthesis — summing sine waves, because every sound is one. `render` builds a file from a `preset`, an explicit `partials` stack, or a classic `wave` (sine/square/saw/triangle) expanded into its harmonic series; shaped by an `envelope` (ADSR) and optionally mixed with `noise`. `mix` sums several already-rendered WAV files into one track, each with its own `gain`, `offset` and optional slow `pulse` (tremolo), with master fades — that is how a bed plus a lead becomes a piece. `presets` lists the named sounds. `inspect` reads a WAV back and reports its length, sample rate and peak, so a render can be verified instead of trusted. Deterministic: the same arguments produce the same bytes. Use this for tones, beeps, chimes, sweeps, noise textures, UI sounds, test signals, and layered tracks — anything short and synthetic. It is not a music sequencer and not a sampler; for a real recording, download it with `internet`.",
         "parameters": {
-            "action": "string, default 'presets' — one of: render, presets, inspect",
+            "action": "string, default 'presets' — one of: render, mix, presets, inspect",
             "file_path": "string, required for render and inspect — the WAV path (relative to the working directory)",
             "preset": "string, for render — a named sound: beep, chime, bell, organ, pluck, laser, sweep, whoosh, rain, sub, thump, radio. Omit to use `partials` or `wave`.",
             "partials": "array, for render — explicit sine stack: [{freq, amp, glide_to?, phase?}, ...] (max 96). `glide_to` sweeps the pitch across the render; `amp` is added un-normalized (the output is peak-normalized).",
@@ -45,7 +56,10 @@ pub fn schema() -> Value {
             "curve": "string, default 'linear' — 'linear' or 'exp' for the envelope ramps; 'exp' gives the fast-attack bell/drum shape",
             "duration": "number seconds, default 1.0 — length of the render (0.005..60)",
             "sample_rate": "integer Hz, default 44100 — 4000..192000",
-            "peak": "number, default 0.9 — output peak in 0..1"
+            "peak": "number, default 0.9 — output peak in 0..1",
+            "layers": "array, for mix — [{path, gain?, offset?, pulse?}, ...] (max 16). `path` is a WAV in the working directory, `gain` 0..10 (default 1), `offset` seconds of silence before it starts (default 0), `pulse` {rate, depth?} a slow tremolo in Hz (default depth 0.5). All layers must share one sample rate.",
+            "fade_in": "number seconds, default 0.05, for mix — master fade-up at the start",
+            "fade_out": "number seconds, default 0.5, for mix — master fade-down at the end"
         }
     })
 }
@@ -58,9 +72,10 @@ pub fn run(
     match call["action"].as_str().unwrap_or("presets") {
         "presets" => Ok(presets_action()),
         "render" => render_action(ctx, call),
+        "mix" => mix_action(ctx, call),
         "inspect" => inspect_action(ctx, call),
         other => anyhow::bail!(
-            "unknown sound action: '{other}'. Available: render, presets, inspect."
+            "unknown sound action: '{other}'. Available: render, mix, presets, inspect."
         ),
     }
 }
@@ -123,6 +138,45 @@ fn render_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Resul
         "partials": voice.partial_count(),
         "preset": preset.map(|p| p.slug()),
         "envelope": envelope_summary(&envelope, curve),
+        "hint": "verify with {\"tool\": \"sound\", \"action\": \"inspect\", \"file_path\": \"...\"}",
+    }))
+}
+
+/// Sum several rendered WAVs into one track.
+fn mix_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Result<Value> {
+    let path = ctx.resolve_path(call)?;
+    let parsed = mix::parse_mix(ctx, call)?;
+    let fade_in = call["fade_in"].as_f64().unwrap_or(DEFAULT_FADE_IN);
+    let fade_out = call["fade_out"].as_f64().unwrap_or(DEFAULT_FADE_OUT);
+    mix::check_secs(fade_in, "fade_in")?;
+    mix::check_secs(fade_out, "fade_out")?;
+    let peak = call["peak"].as_f64().unwrap_or(DEFAULT_PEAK).clamp(0.0, 1.0);
+
+    let (samples, gain) = mix::combine(
+        &parsed.tracks,
+        parsed.sample_rate,
+        fade_in,
+        fade_out,
+        peak,
+    )?;
+    let bytes = wav::encode_wav(&samples, parsed.sample_rate)?;
+    crate::tools::atomic_write(&path, &bytes)
+        .with_context(|| format!("writing {}", path.display()))?;
+
+    Ok(json!({
+        "ok": true,
+        "path": path.display().to_string(),
+        "bytes": bytes.len(),
+        "duration_secs": samples.len() as f64 / parsed.sample_rate as f64,
+        "sample_rate": parsed.sample_rate,
+        "channels": 1,
+        "bits_per_sample": 16,
+        "frames": samples.len(),
+        "peak": peak,
+        "rms": synth::rms(&samples),
+        "normalization_gain": gain,
+        "layers": parsed.receipt,
+        "fades": {"in": fade_in, "out": fade_out},
         "hint": "verify with {\"tool\": \"sound\", \"action\": \"inspect\", \"file_path\": \"...\"}",
     }))
 }
@@ -951,6 +1005,25 @@ mod tests {
                 .await
                 .unwrap_or_else(|error| panic!("{}: {error}", demo["file_path"]));
         }
+        // A real mix: the demo renders are the layers. Two tones at different
+        // gains, one of them pulsing, so the output has something to hear.
+        crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "mix_demo.wav",
+                "layers": [
+                    {"path": "square_220.wav", "gain": 1.0},
+                    {"path": "bell.wav", "gain": 0.7, "pulse": {"rate": 0.5, "depth": 0.3}},
+                    {"path": "sweep.wav", "gain": 0.4, "offset": 0.5}
+                ],
+                "fade_in": 0.2,
+                "fade_out": 1.0
+            }),
+        )
+        .await
+        .unwrap();
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|ext| ext == "wav") {
@@ -1110,6 +1183,257 @@ mod tests {
         .await
         .unwrap();
         assert!(plain["preset"].is_null(), "{}", plain["preset"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Render a layer and return its path, so mix tests build real files rather
+    /// than mocking the decoder.
+    async fn render_layer(
+        ctx: &mut crate::tools::ToolContext,
+        path: &str,
+        freq: f64,
+        amp: f64,
+        duration: f64,
+    ) {
+        crate::tools::dispatch(
+            ctx,
+            &json!({
+                "tool": "sound",
+                "action": "render",
+                "file_path": path,
+                "partials": [{"freq": freq, "amp": amp}],
+                "duration": duration,
+                "sample_rate": 8000,
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Acceptance: the mix action exists, sums its layers, and writes a file.
+    #[tokio::test]
+    async fn a_mix_sums_its_layers_into_one_track() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_layer(&mut ctx, "bed.wav", 100.0, 1.0, 0.2).await;
+        render_layer(&mut ctx, "lead.wav", 400.0, 0.5, 0.2).await;
+        let result = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "track.wav",
+                "layers": [
+                    {"path": "bed.wav", "gain": 1.0},
+                    {"path": "lead.wav", "gain": 0.6}
+                ],
+                "fade_in": 0.0,
+                "fade_out": 0.0,
+                "sample_rate": 8000
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["layers"].as_array().unwrap().len(), 2);
+        // 0.2s at 8kHz, both layers the same length.
+        assert_eq!(result["frames"], 1600);
+        assert!(result["rms"].as_f64().unwrap() > 0.0, "the mix is not silent");
+        assert!(workdir(&ctx).join("track.wav").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A muted layer must contribute nothing: `gain: 0` is a fader, not a bug.
+    #[tokio::test]
+    async fn a_zero_gain_layer_is_muted() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_layer(&mut ctx, "loud.wav", 100.0, 1.0, 0.1).await;
+        render_layer(&mut ctx, "quiet.wav", 100.0, 1.0, 0.1).await;
+        let muted = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "muted.wav",
+                "layers": [{"path": "loud.wav", "gain": 1.0}, {"path": "quiet.wav", "gain": 0.0}],
+                "fade_in": 0.0,
+                "fade_out": 0.0
+            }),
+        )
+        .await
+        .unwrap();
+        let solo = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "solo.wav",
+                "layers": [{"path": "loud.wav", "gain": 1.0}],
+                "fade_in": 0.0,
+                "fade_out": 0.0
+            }),
+        )
+        .await
+        .unwrap();
+        // Both renders are the same tone normalized to the same peak, so muting
+        // the second layer must reproduce the first exactly.
+        let a = std::fs::read(workdir(&ctx).join("muted.wav")).unwrap();
+        let b = std::fs::read(workdir(&ctx).join("solo.wav")).unwrap();
+        assert_eq!(a, b, "a muted layer must add nothing");
+        assert!(muted["rms"].as_f64().unwrap() > 0.0);
+        assert_eq!(solo["rms"], muted["rms"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// An offset stretches the mix: the timeline has to grow past the lead-in.
+    #[tokio::test]
+    async fn an_offset_stretches_the_timeline() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_layer(&mut ctx, "tone.wav", 220.0, 1.0, 0.1).await;
+        let result = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "delayed.wav",
+                "layers": [{"path": "tone.wav", "offset": 0.1}],
+                "fade_in": 0.0,
+                "fade_out": 0.0
+            }),
+        )
+        .await
+        .unwrap();
+        // 0.1s of silence plus 0.1s of tone.
+        assert_eq!(result["frames"], 1600);
+        let (samples, _) = wav::decode_wav(
+            &std::fs::read(workdir(&ctx).join("delayed.wav")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            samples[..800].iter().all(|s| s.abs() < 1e-6),
+            "the lead-in must be silent"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Layers from different renders must agree on a sample rate, or the mix is
+    /// quietly detuned. Refused by name instead.
+    #[tokio::test]
+    async fn mismatched_sample_rates_are_refused() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_layer(&mut ctx, "a.wav", 220.0, 1.0, 0.1).await;
+        crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "render",
+                "file_path": "b.wav",
+                "partials": [{"freq": 440.0, "amp": 1.0}],
+                "duration": 0.1,
+                "sample_rate": 16000
+            }),
+        )
+        .await
+        .unwrap();
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "bad.wav",
+                "layers": [{"path": "a.wav"}, {"path": "b.wav"}]
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("layers[1]"), "{err}");
+        assert!(err.contains("Hz"), "{err}");
+        assert!(
+            !workdir(&ctx).join("bad.wav").exists(),
+            "nothing was written"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A mix with no layers is a mistake, and the remedy has to say what to do.
+    #[tokio::test]
+    async fn a_mix_without_layers_is_refused_with_a_remedy() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "mix", "file_path": "empty.wav"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("layers"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A layer that does not exist must name itself, not just fail.
+    #[tokio::test]
+    async fn a_missing_layer_names_its_index_and_path() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "x.wav",
+                "layers": [{"path": "nope.wav"}]
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("layers[0]"), "{err}");
+        assert!(err.contains("nope.wav"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A mix cannot escape the working directory either, even one layer deep.
+    #[tokio::test]
+    async fn a_mix_layer_cannot_escape_the_workdir() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "ok.wav",
+                "layers": [{"path": "../evil.wav"}]
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("outside the working directory"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The pulse is a fader, so it must be reported on the receipt.
+    #[tokio::test]
+    async fn the_receipt_reports_each_layers_pulse_and_gain() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_layer(&mut ctx, "bed.wav", 110.0, 1.0, 0.3).await;
+        let result = crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "mix",
+                "file_path": "pulsed.wav",
+                "layers": [{"path": "bed.wav", "gain": 0.8, "pulse": {"rate": 0.5, "depth": 0.2}}]
+            }),
+        )
+        .await
+        .unwrap();
+        let layer = &result["layers"][0];
+        assert_eq!(layer["path"], "bed.wav");
+        assert_eq!(layer["gain"], 0.8);
+        assert_eq!(layer["pulse"]["rate"], 0.5);
+        assert_eq!(layer["pulse"]["depth"], 0.2);
+        // Defaults are reported too, so the caller can see what it did not set.
+        assert_eq!(result["fades"]["out"], 0.5);
         std::fs::remove_dir_all(dir).ok();
     }
 
