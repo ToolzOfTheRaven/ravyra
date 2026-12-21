@@ -63,6 +63,11 @@ fn client_cell() -> &'static Mutex<Option<Arc<TorClient<PreferredRuntime>>>> {
 pub(crate) fn register(client: &Arc<TorClient<PreferredRuntime>>) {
     let mut guard = client_cell().lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(client.clone());
+    // The cache is a sample *of* the cell, so changing the cell invalidates it.
+    // `unregister` already did this; leaving it out here would let a second
+    // registration path serve the previous client's snapshot for one TTL.
+    let mut cache = LIVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = None;
 }
 
 /// Forget the shared client. Called when the owner lets go of it
@@ -201,4 +206,57 @@ pub(crate) fn tor_config_for_test(home: &Path) -> arti_client::config::TorClient
     TorClientConfigBuilder::from_directories(home, home)
         .build()
         .expect("a Tor configuration over a fresh directory")
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{live_info, register, tor_config_for_test, unregister, LIVE_CACHE, LIVE_TTL};
+    use arti_client::TorClient;
+    use std::sync::Arc;
+
+    /// Whether a snapshot is currently being served from the cache.
+    fn cached_sample_exists() -> bool {
+        let cache = LIVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .as_ref()
+            .is_some_and(|entry| entry.sampled_at.elapsed() < LIVE_TTL)
+    }
+
+    /// Real Arti structure, zero network traffic.
+    fn client(tag: &str) -> Arc<TorClient<tor_rtcompat::PreferredRuntime>> {
+        let home =
+            std::env::temp_dir().join(format!("pixy-tor-cache-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let client = TorClient::builder()
+            .config(tor_config_for_test(&home))
+            .create_unbootstrapped()
+            .expect("an unbootstrapped client needs no network");
+        std::fs::remove_dir_all(&home).ok();
+        client
+    }
+
+    /// The cache is a sample *of* the cell, so replacing the client has to drop
+    /// the previous client's snapshot rather than serve it for one more TTL.
+    ///
+    /// Unreachable through today's single registration path — which is exactly
+    /// why it needs a test: the symmetry is the guard, not the current caller.
+    #[tokio::test]
+    async fn registering_a_new_client_discards_the_previous_snapshot() {
+        let _guard = crate::tools::internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unregister();
+
+        register(&client("first"));
+        assert!(live_info().is_some(), "the first client must be sampleable");
+        assert!(cached_sample_exists(), "sampling must fill the cache");
+
+        register(&client("second"));
+        assert!(
+            !cached_sample_exists(),
+            "the previous client's snapshot outlived its client"
+        );
+
+        unregister();
+    }
 }
