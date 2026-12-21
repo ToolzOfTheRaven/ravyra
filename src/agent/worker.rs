@@ -499,7 +499,12 @@ impl Worker {
                     continue;
                 }
                 self.session.push("assistant", &visible)?;
-                let _ = self.events.send(UiEvent::Message { content: visible });
+                // Send the reasoning along with the answer. Only tool markup is
+                // dropped here: the TUI boxes a turn's thinking, and stripping
+                // it in the worker would throw away the box's whole contents.
+                let _ = self.events.send(UiEvent::Message {
+                    content: crate::llm::text_without_tool_call(&turn.content),
+                });
                 return Ok(());
             };
             empty_visible_replies = 0;
