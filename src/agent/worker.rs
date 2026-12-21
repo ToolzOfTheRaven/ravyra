@@ -12,10 +12,10 @@ use crate::models::{ModelConfig, VisionMode};
 use crate::session::Session;
 use crate::tools;
 use crate::tools::ToolContext;
-use crate::tui::app::UiEvent;
+use crate::tui::app::{ToolDiff, UiEvent};
 
 use super::attach::{parse_user_attachments, resolve_image_paths};
-use super::diff::{build_diff, pre_edit_content};
+use super::diff::{build_preview, pre_edit_content};
 use super::loop_guard::{looks_incomplete_reply, LoopGuard, LoopVerdict};
 use super::prompt::system_message;
 use super::summarize::{describe_tool, format_tool_result_text, summarize_result};
@@ -523,20 +523,31 @@ impl Worker {
                 summary: summary.clone(),
             });
 
-            // Capture pre-mutation content BEFORE the tool runs, so the TUI
-            // diff shows real old/new instead of post-write garbage.
-            let pre_content = pre_edit_content(&self.tools.config, &call);
             let _ = self.events.send(UiEvent::ToolRunning { id });
             // Esc that landed while the model was still streaming: stop at a
             // clean boundary instead of executing one more mutation nobody
             // asked for. The result is still recorded, so the transcript stays
             // consistent and the session resumes cleanly with a new message.
-            let result = if self.cancel.load(Ordering::Relaxed) {
-                Err(anyhow::anyhow!(
-                    "interrupted by Esc before `{tool}` ran — nothing was changed"
-                ))
+            //
+            // Pre-mutation content is captured inside the `else`, so a turn
+            // that is already cancelled costs no disk read: nothing will run,
+            // so no diff preview can be shown.
+            let (result, pre_content) = if self.cancel.load(Ordering::Relaxed) {
+                (
+                    Err(anyhow::anyhow!(
+                        "interrupted by Esc before `{tool}` ran — nothing was changed"
+                    )),
+                    None,
+                )
             } else {
-                tools::dispatch(&mut self.tools, &call).await
+                // Captured BEFORE the tool runs, so the diff shows real old/new
+                // instead of post-write garbage. Only `write` needs it: an `edit`
+                // diff is built from `old_string`/`new_string` in the call itself,
+                // so reading the file first was pure waste.
+                let pre_content = (tool == "write")
+                    .then(|| pre_edit_content(&self.tools, &call))
+                    .flatten();
+                (tools::dispatch(&mut self.tools, &call).await, pre_content)
             };
 
             let (ok, output) = match &result {
@@ -546,10 +557,18 @@ impl Worker {
                 ),
                 Err(error) => (false, error.to_string()),
             };
+            // `diff.rs` hands back a neutral `EditPreview`; the UI type is
+            // chosen here, at the event boundary, so the agent layer never
+            // depends on `tui::app`.
             let diff = result
                 .as_ref()
                 .ok()
-                .and_then(|_| build_diff(&call, pre_content));
+                .and_then(|_| build_preview(&call, pre_content))
+                .map(|preview| ToolDiff {
+                    path: preview.path,
+                    old: preview.old,
+                    new: preview.new,
+                });
             // Extract the inline-display payload BEFORE the model message
             // consumes the base64 `image` key below.
             let image = result
