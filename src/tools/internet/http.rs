@@ -608,3 +608,21 @@ mod tests {
         assert_eq!(compressed_body_limit(2_000_000, false), 2_000_000);
     }
 }
+
+#[cfg(test)]
+mod root_store_probe {
+    /// Guards the webpki-roots 0.26 -> 1.0 major: the API still compiles, but a
+    /// silently empty or shrunken root set would break every TLS fetch.
+    #[test]
+    fn mozilla_root_set_survived_the_webpki_roots_major() {
+        let anchors = webpki_roots::TLS_SERVER_ROOTS;
+        assert!(
+            anchors.len() >= 100,
+            "Mozilla root set shrank to {} anchors after the webpki-roots bump",
+            anchors.len()
+        );
+        // The built config must still wire the roots up and stay HTTP/1.1 only.
+        let config = super::tls_config();
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+}
