@@ -16,12 +16,22 @@
 //! progression that cycles per bar, sections that say what plays where, and a
 //! drum grid on the sixteenth-note pulse. `mix` places files at offsets the
 //! caller computed; `sequence` computes them from the tempo.
+//!
+//! [`cochlea`] runs the whole thing backwards. Everything above answers "which
+//! sines make this sound" because it was *told*; the cochlea asks a signal what
+//! it is, through a bank of ERB-spaced auditory filters laid out the way the
+//! basilar membrane lays them out. Synthesis and analysis are the same physics
+//! pointed in opposite directions, so they live in one tool.
 
+pub mod cochlea;
 pub mod mix;
 pub mod preset;
 pub mod sequence;
 pub mod synth;
 pub mod wav;
+
+#[allow(unused_imports)]
+pub use cochlea::Cochlea;
 
 use anyhow::Context as _;
 use preset::{Preset, PRESETS};
@@ -46,10 +56,10 @@ const MAX_HARMONICS: usize = 32;
 pub fn schema() -> Value {
     json!({
         "tool": "sound",
-        "description": "Create WAV audio files by additive synthesis — summing sine waves, because every sound is one. `render` builds a file from a `preset`, an explicit `partials` stack, or a classic `wave` (sine/square/saw/triangle) expanded into its harmonic series; shaped by an `envelope` (ADSR) and optionally mixed with `noise`. `mix` sums several already-rendered WAV files into one track, each with its own `gain`, `offset` and optional slow `pulse` (tremolo), with master fades — that is how a bed plus a lead becomes a piece. `presets` lists the named sounds. `inspect` reads a WAV back and reports its length, sample rate and peak, so a render can be verified instead of trusted. Deterministic: the same arguments produce the same bytes. Use this for tones, beeps, chimes, sweeps, noise textures, UI sounds, test signals, and layered tracks — anything short and synthetic. `sequence` arranges several stems into a song on a tempo — a chord progression cycled per bar, sections that say what plays where, and a drum grid — which is how a track becomes a piece. It is not a sampler: for a real recording, download it with `internet`.",
+        "description": "Create WAV audio files by additive synthesis — summing sine waves, because every sound is one. `render` builds a file from a `preset`, an explicit `partials` stack, or a classic `wave` (sine/square/saw/triangle) expanded into its harmonic series; shaped by an `envelope` (ADSR) and optionally mixed with `noise`. `mix` sums several already-rendered WAV files into one track, each with its own `gain`, `offset` and optional slow `pulse` (tremolo), with master fades — that is how a bed plus a lead becomes a piece. `presets` lists the named sounds. `inspect` reads a WAV back and reports its length, sample rate and peak, so a render can be verified instead of trusted. Deterministic: the same arguments produce the same bytes. Use this for tones, beeps, chimes, sweeps, noise textures, UI sounds, test signals, and layered tracks — anything short and synthetic. `sequence` arranges several stems into a song on a tempo — a chord progression cycled per bar, sections that say what plays where, and a drum grid — which is how a track becomes a piece. It is not a sampler: for a real recording, download it with `internet`. `analyze` runs the whole thing backwards — it decomposes a WAV through a bank of ERB-spaced auditory filters, the way the basilar membrane does, and reports the resulting cochleagram: energy per band per frame in dB plus a pitch track of each frame's loudest band. Use it to read what a sound actually contains instead of guessing from `inspect`'s single zero-crossing estimate.",
         "parameters": {
-            "action": "string, default 'presets' — one of: render, mix, sequence, presets, inspect",
-            "file_path": "string, required for render and inspect — the WAV path (relative to the working directory)",
+            "action": "string, default 'presets' — one of: render, mix, sequence, presets, inspect, analyze",
+            "file_path": "string, required for render, inspect and analyze — the WAV path (relative to the working directory)",
             "preset": "string, for render — a named sound: beep, chime, bell, organ, pluck, laser, sweep, whoosh, rain, sub, thump, radio. Omit to use `partials` or `wave`.",
             "partials": "array, for render — explicit sine stack: [{freq, amp, glide_to?, phase?}, ...] (max 96). `glide_to` sweeps the pitch across the render; `amp` is added un-normalized (the output is peak-normalized).",
             "wave": "string, for render — sine, square, saw or triangle, expanded into its harmonic series. Square keeps odd 1/n harmonics, saw all 1/n, triangle odd 1/n² with alternating sign.",
@@ -69,7 +79,9 @@ pub fn schema() -> Value {
             "lead": "object, for sequence — {path, reference_hz?}: the WAV the arp is built from, and the pitch it was rendered at (default 440) so arp notes are ratios against it.",
             "sections": "array, for sequence — [{bars, pad_gain?, bass?, drums?, arp_steps?, arp_gain?, lowpass?}, ...], in order. `bars` is required and the sections must add up to `bars` exactly. Omit for the reference arrangement: a filtered intro, the bass entering, the groove, an arp-only breakdown, the main arp, and a closing bar (25 bars, 60s at 100 BPM).",
             "bpm": "number, for sequence, default 100 — tempo in BPM (20..300); one 4/4 bar is 240/bpm seconds",
-            "bars": "integer, for sequence, default 25 — total length in bars (1..512)"
+            "bars": "integer, for sequence, default 25 — total length in bars (1..512)",
+            "bands": "integer, for analyze, default 48 — number of auditory filters (8..256). Bands are spaced on the ERB scale, so resolution is equal in pitch at every frequency, unlike a linear spectrogram.",
+            "frame": "integer, for analyze, default 1024 — analysis frame in samples (64..8192), zero-padded internally so no band starves. Longer = finer pitch resolution, coarser time resolution."
         }
     })
 }
@@ -82,8 +94,9 @@ pub fn run(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Result<Valu
         "mix" => mix_action(ctx, call),
         "sequence" => sequence_action(ctx, call),
         "inspect" => inspect_action(ctx, call),
+        "analyze" => analyze_action(ctx, call),
         other => anyhow::bail!(
-            "unknown sound action: '{other}'. Available: render, mix, sequence, presets, inspect."
+            "unknown sound action: '{other}'. Available: render, mix, sequence, presets, inspect, analyze."
         ),
     }
 }
@@ -259,6 +272,80 @@ fn inspect_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Resu
         "rms": synth::rms(&samples),
         "estimated_hz": if peak > 0.01 { estimated_hz } else { 0.0 },
         "silent": peak <= 0.001,
+    }))
+}
+
+/// Ceiling on how many frames the receipt reports. A minute of audio at 44.1kHz
+/// with a 512-sample frame is over 5000 frames; that is a picture for a screen, not
+/// a number for a context window.
+const MAX_REPORTED_FRAMES: usize = 120;
+
+/// Decompose a WAV into a cochleagram: which frequencies, how loud, when.
+///
+/// This is `inspect` grown up. `inspect` reports one zero-crossing estimate for the
+/// whole file, which is a guess that works on a pure tone and lies on everything
+/// else. `analyze` runs the file through an auditory filter bank and says what is
+/// really in there — per band, per frame — and where the pitch actually sits.
+fn analyze_action(ctx: &crate::tools::ToolContext, call: &Value) -> anyhow::Result<Value> {
+    let path = ctx.resolve_path(call)?;
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("reading {} — create it with a render first", path.display()))?;
+    let (samples, sample_rate) = wav::decode_wav(&bytes)?;
+
+    let bands = cochlea::check_bands(
+        call.get("bands")
+            .and_then(Value::as_u64)
+            .unwrap_or(cochlea::DEFAULT_BANDS as u64) as usize,
+    )?;
+    let frame = call
+        .get("frame")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(cochlea::DEFAULT_FRAME);
+    cochlea::check_frame(frame)?;
+
+    let cochlea = cochlea::Cochlea::new(bands, sample_rate, frame)?;
+    let gram = cochlea.analyze(&samples);
+
+    // Report every frame when the picture is small, otherwise sample evenly across
+    // it so the shape of the file survives without the whole matrix.
+    let total = gram.frame_count();
+    let stride = total.div_ceil(MAX_REPORTED_FRAMES).max(1);
+    // The tonotopic trace comes from the cochleagram itself, so the receipt and the
+    // unit tests read the same numbers.
+    let track = gram.pitch_track();
+    let pitch_track: Vec<Value> = track
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % stride == 0)
+        .map(|(index, band)| match band {
+            Some(band) => json!({
+                "frame": index,
+                "hz": (gram.centers[*band] * 10.0).round() / 10.0
+            }),
+            None => json!({"frame": index, "hz": null}),
+        })
+        .collect();
+
+    let center_frequencies: Vec<u32> = gram
+        .centers
+        .iter()
+        .map(|center| center.round() as u32)
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "path": path.display().to_string(),
+        "cochlea": cochlea.describe(),
+        "cochleagram": gram.describe(),
+        "bands": gram.band_count(),
+        "band_hz": center_frequencies,
+        "frames": total,
+        "frame_stride": stride,
+        "pitch_track": pitch_track,
+        "peak_energy_db": gram.peak_energy_db(),
+        "silent": gram.peak_energy_db() <= cochlea::FLOOR_DB,
+        "note": "peak_hz is the loudest auditory band per frame — a pitch estimate, not a frequency measurement. A complex tone peaks at its fundamental even when that fundamental is absent from the spectrum.",
     }))
 }
 
@@ -1743,6 +1830,211 @@ mod tests {
         assert_eq!(layer["pulse"]["depth"], 0.2);
         // Defaults are reported too, so the caller can see what it did not set.
         assert_eq!(result["fades"]["out"], 0.5);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Acceptance: the cochlea reads back the pitch a render actually put in.
+    /// This is the round trip that justifies the module — synthesis wrote the tone,
+    /// analysis finds it again.
+    #[tokio::test]
+    async fn analyze_recovers_the_pitch_a_render_wrote() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "render",
+                "file_path": "tone.wav",
+                "partials": [{"freq": 440.0, "amp": 1.0}],
+                "duration": 0.5,
+                "sample_rate": 8000,
+            }),
+        )
+        .await
+        .unwrap();
+        let report = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "analyze", "file_path": "tone.wav"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["silent"], false);
+        assert_eq!(report["bands"], 48);
+        let track = report["pitch_track"].as_array().unwrap();
+        assert!(!track.is_empty());
+        // Every reported frame must agree on 440Hz, within one ERB of it: the
+        // cochlear resolution, not FFT resolution.
+        for entry in track {
+            let hz = entry["hz"]
+                .as_f64()
+                .expect("a tone is audible in every frame");
+            assert!(
+                (hz - 440.0).abs() < cochlea::erb(440.0),
+                "frame {} read {hz}Hz",
+                entry["frame"]
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The receipt must name the filter bank, or the caller cannot tell what the
+    /// numbers mean: bands, band centers, and the frame stride it reported.
+    #[tokio::test]
+    async fn the_analyze_receipt_reports_the_cochlea_it_used() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_layer(&mut ctx, "tone.wav", 220.0, 1.0, 0.2).await;
+        let report = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "analyze", "file_path": "tone.wav", "bands": 24}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["bands"], 24);
+        assert_eq!(report["band_hz"].as_array().unwrap().len(), 24);
+        assert!(report["cochlea"].as_str().unwrap().contains("24 bands"));
+        // Band centers must climb, and stay under Nyquist at 8kHz.
+        let centers = report["band_hz"].as_array().unwrap();
+        for pair in centers.windows(2) {
+            assert!(pair[0].as_u64().unwrap() < pair[1].as_u64().unwrap());
+        }
+        assert!(centers.last().unwrap().as_u64().unwrap() <= 4000);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A silent file must be reported as silent, not handed back as a picture of
+    /// nothing with `ok: true` and no hint.
+    #[tokio::test]
+    async fn analyze_flags_a_silent_file() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "render",
+                "file_path": "quiet.wav",
+                "wave": "sine",
+                "peak": 0.0,
+                "duration": 0.1,
+                "sample_rate": 8000,
+            }),
+        )
+        .await
+        .unwrap();
+        let report = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "analyze", "file_path": "quiet.wav"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["silent"], true);
+        assert!(report["pitch_track"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["hz"].is_null()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A long file must not dump thousands of frames into the context: the pitch
+    /// track is sampled evenly and says how.
+    #[tokio::test]
+    async fn a_long_file_reports_a_sampled_pitch_track() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_layer(&mut ctx, "long.wav", 300.0, 1.0, 2.0).await;
+        let report = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "analyze", "file_path": "long.wav", "frame": 256}),
+        )
+        .await
+        .unwrap();
+        let frames = report["frames"].as_u64().unwrap();
+        let reported = report["pitch_track"].as_array().unwrap().len() as u64;
+        assert!(
+            frames > reported,
+            "{frames} frames must be thinned to {reported}"
+        );
+        assert!(reported <= MAX_REPORTED_FRAMES as u64);
+        // The stride has to be reported, or the frame numbers are meaningless.
+        assert!(report["frame_stride"].as_u64().unwrap() >= 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The band count is the caller's knob and must be bounded, with a remedy.
+    #[tokio::test]
+    async fn an_out_of_range_band_count_is_refused_with_its_bounds() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        render_layer(&mut ctx, "tone.wav", 220.0, 1.0, 0.1).await;
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "analyze", "file_path": "tone.wav", "bands": 2}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("8"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Analyzing something that is not there has to point at `render`, the same way
+    /// `inspect` does.
+    #[tokio::test]
+    async fn analyzing_a_missing_file_names_the_remedy() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        let err = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "analyze", "file_path": "nope.wav"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("render"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The cochlea on real rendered audio, printed rather than asserted: the only
+    /// honest way to check an analysis is to look at what it says about a file you
+    /// chose. Ignored by default so `cargo test` stays fast and side-effect free.
+    ///
+    /// Run with: `cargo test --bins renders_a_cochleagram_of_real_audio -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "prints a cochleagram of rendered audio for manual reading"]
+    async fn renders_a_cochleagram_of_real_audio() {
+        let (mut ctx, dir) = crate::tools::test_tool_context();
+        // A harmonic series with falling amplitude: bright, and with structure the
+        // filter bank has to separate rather than smear.
+        crate::tools::dispatch(
+            &mut ctx,
+            &json!({
+                "tool": "sound",
+                "action": "render",
+                "file_path": "cochlea_demo.wav",
+                "partials": [
+                    {"freq": 220.0, "amp": 1.0},
+                    {"freq": 440.0, "amp": 0.6},
+                    {"freq": 880.0, "amp": 0.3},
+                    {"freq": 1760.0, "amp": 0.15}
+                ],
+                "duration": 1.0,
+                "sample_rate": 44100
+            }),
+        )
+        .await
+        .unwrap();
+
+        let report = crate::tools::dispatch(
+            &mut ctx,
+            &json!({"tool": "sound", "action": "analyze", "file_path": "cochlea_demo.wav"}),
+        )
+        .await
+        .unwrap();
+        println!("cochlea:     {}", report["cochlea"].as_str().unwrap());
+        println!("cochleagram: {}", report["cochleagram"].as_str().unwrap());
+        println!("band centers: {:?}", report["band_hz"].as_array().unwrap());
+        println!("pitch track:");
+        for entry in report["pitch_track"].as_array().unwrap() {
+            println!("  frame {:4} -> {:?}", entry["frame"], entry["hz"].as_f64());
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 
