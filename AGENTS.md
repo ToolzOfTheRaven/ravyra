@@ -184,7 +184,7 @@ src/
     chrome/        theme.rs (5 themes + their symbols), glyphs.rs (ASCII
                    fallback), widgets.rs
     dialogs/       settings.rs (/model /persona /themes /sessions), preview.rs
-                   (Ctrl+O full-file), persona.rs (two-page form)
+                   (Ctrl+D full-file), persona.rs (two-page form)
     render/        markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
 
@@ -549,7 +549,7 @@ aspirational items.
   one-line result summary.
 - MUST truncate large outputs with an expand hint; file edits render as diffs
   (`ToolDiff` old/new, −red/+green; the diff carries the mutated `path`).
-- Ctrl+O on a diff-carrying card opens the full-file preview overlay
+- Ctrl+D on a diff-carrying card opens the full-file preview overlay
   (`tui/dialogs/preview.rs`): complete text with a line-number gutter and
   syntect highlighting, scrollable, dismissed with Esc or Ctrl+O. The overlay
   owns all keys while open.
@@ -571,6 +571,9 @@ aspirational items.
 - Spinner with elapsed time while running; MUST support interrupt (Esc) that
   kills the stream but keeps partial output, visibly marked.
 - Reasoning/"thinking" blocks are dimmed and never blend into normal replies.
+  Each turn keeps its own: folded to 12 rows, Ctrl+O opens the newest one
+  (`thinking_open` on the assistant item). The live streaming box pads to the
+  same height so it never reflows per token.
 
 ### 8. Harness integration
 - The agent loop is a state machine: idle → thinking → tool_call → running →
@@ -589,7 +592,7 @@ aspirational items.
   `@path` token under the cursor.
 - Emacs-style line motion: `Ctrl+A`/`Ctrl+E` line start/end, `Ctrl+P`/`Ctrl+N`
   move lines, `Ctrl+W` kill word, `Ctrl+U` clear, `Ctrl+T` toggle last card,
-  `Ctrl+O` preview, `Ctrl+C` quit.
+  `Ctrl+O` open the newest thinking box, `Ctrl+D` preview, `Ctrl+C` quit.
 - Layered Esc semantics: dismiss dialog > cancel stream > clear/blur input.
 - MAY (not implemented): vi/emacs *modes* (the individual bindings exist).
 
@@ -796,7 +799,7 @@ the gothic theme family + side-panel chrome, five selectable themes persisted in
 `settings.yaml` each with its own identity mark, distinct `THINKING` blocks,
 local `models.yaml` config, context window auto-discovery, cell-accurate
 wrapping, the slash-command palette + `@path` completion, tool diffs, the
-Ctrl+O full-file preview overlay, mouse-drag selection with clipboard copy,
+Ctrl+D full-file preview overlay, mouse-drag selection with clipboard copy,
 workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
 the `journal` tool, the `sound` tool (synthesis, mix, sequence), the `internet`
 video action over a SOCKS relay, the 764-test inline suite, and the layered

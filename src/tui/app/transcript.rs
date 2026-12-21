@@ -12,11 +12,11 @@ use super::model::{DisplayRole, TranscriptItem};
 use super::text::{first_line_preview, pixy_label_spans, split_thinking};
 use super::App;
 
-/// The live thinking box is a fixed 12 rows, padded with empty gutter rows
-/// while the model has not thought that much yet. A box that grows with every
-/// token shoves the answer down the pane on each frame — that is the flicker.
-/// The overflow count lives in the label so no row appears or vanishes.
-const LIVE_THINKING_ROWS: usize = 12;
+/// Rows a thinking box shows while folded. Every turn's thinking stays in the
+/// transcript as its own box at this height; Ctrl+O opens one. The live box
+/// pads to the same height, because a box that grew with every token would
+/// shove the answer down the pane on each frame.
+const THINKING_ROWS: usize = 12;
 /// One logical transcript row before wrapping: the line to draw, the styled
 /// prefix that wrapped continuation lines repeat (hanging indent — thinking
 /// gutter, quote bar, list marker), and the tool card that owns the row for
@@ -71,6 +71,47 @@ impl TranscriptRow {
     }
 }
 
+/// One thinking box: a label carrying the line count, the body (every line
+/// when open, the first `THINKING_ROWS` when folded), and a footer saying which
+/// way Ctrl+O goes. Each assistant turn keeps its own, so a long session reads
+/// as a stack of boxes instead of one that mutates in place.
+fn thinking_box_rows(think: &str, open: bool) -> Vec<TranscriptRow> {
+    let lines: Vec<&str> = think.lines().collect();
+    let hidden = lines.len().saturating_sub(THINKING_ROWS);
+    let mut rows = vec![TranscriptRow::plain(Line::from(vec![
+        Span::styled(
+            format!(" {} ", glyphs::thinking()),
+            theme::reasoning_label(),
+        ),
+        Span::styled(
+            format!("THINKING · {} lines", lines.len()),
+            theme::reasoning_label(),
+        ),
+    ]))];
+    let body: &[&str] = if open {
+        &lines
+    } else {
+        &lines[..THINKING_ROWS.min(lines.len())]
+    };
+    for line in body {
+        rows.push(TranscriptRow::thinking(line));
+    }
+    let footer = if open {
+        Some("   └ Ctrl+O folds".to_string())
+    } else if hidden > 0 {
+        Some(format!("   └ … {hidden} more lines · Ctrl+O"))
+    } else {
+        None
+    };
+    if let Some(footer) = footer {
+        rows.push(TranscriptRow::plain(Line::from(Span::styled(
+            footer,
+            theme::reasoning_gutter(),
+        ))));
+    }
+    rows
+}
+
 impl App {
     /// Transcript rows plus a parallel map of "which tool card owns this
     /// line" — used to route mouse clicks back to card toggles.
@@ -83,29 +124,14 @@ impl App {
                         self.message_line(DisplayRole::User, text.clone()),
                     ));
                 }
-                TranscriptItem::Assistant { content, cancelled } => {
+                TranscriptItem::Assistant {
+                    content,
+                    cancelled,
+                    thinking_open,
+                } => {
                     let (visible, thinking) = split_thinking(content);
                     if let Some(think) = thinking.filter(|t| !t.trim().is_empty()) {
-                        rows.push(TranscriptRow::plain(Line::from(vec![
-                            Span::styled(
-                                format!(" {} ", glyphs::thinking()),
-                                theme::reasoning_label(),
-                            ),
-                            Span::styled(
-                                "THINKING (hidden from answer)".to_string(),
-                                theme::reasoning_label(),
-                            ),
-                        ])));
-                        for line in think.lines().take(24) {
-                            rows.push(TranscriptRow::thinking(line));
-                        }
-                        let total = think.lines().count();
-                        if total > 24 {
-                            rows.push(TranscriptRow::plain(Line::from(Span::styled(
-                                format!("   └ … {} more thinking lines", total - 24),
-                                theme::reasoning_gutter(),
-                            ))));
-                        }
+                        rows.extend(thinking_box_rows(&think, *thinking_open));
                     }
                     if !visible.trim().is_empty() {
                         let mut rendered = markdown::render(&visible);
@@ -177,7 +203,7 @@ impl App {
             let (visible, thinking) = split_thinking(&streaming.text);
             if let Some(think) = thinking.filter(|t| !t.trim().is_empty()) {
                 let think_lines: Vec<&str> = think.lines().collect();
-                let tail = &think_lines[think_lines.len().saturating_sub(LIVE_THINKING_ROWS)..];
+                let tail = &think_lines[think_lines.len().saturating_sub(THINKING_ROWS)..];
                 let hidden = think_lines.len() - tail.len();
                 let label = if hidden > 0 {
                     format!("THINKING (live) · {} earlier lines", hidden)
@@ -194,7 +220,7 @@ impl App {
                 for line in tail {
                     rows.push(TranscriptRow::thinking(line));
                 }
-                for _ in tail.len()..LIVE_THINKING_ROWS {
+                for _ in tail.len()..THINKING_ROWS {
                     rows.push(TranscriptRow::thinking(""));
                 }
             }
@@ -296,7 +322,7 @@ mod tests {
 
     use crate::tui::chrome::glyphs;
 
-    use super::LIVE_THINKING_ROWS;
+    use super::THINKING_ROWS;
     use crate::tui::app::model::{StreamingBuf, TranscriptItem};
     /// Thinking paragraphs keep their gutter on every wrapped row: wrapped
     /// continuation lines align under the block text (hanging indent) instead
@@ -309,6 +335,7 @@ mod tests {
         app.transcript.push(TranscriptItem::Assistant {
             content: format!("<thinking>{think}</thinking>"),
             cancelled: false,
+            thinking_open: false,
         });
         let (lines, owners) = app.chat_lines(60);
         assert_eq!(lines.len(), owners.len());
@@ -399,7 +426,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        for count in [1usize, 5, LIVE_THINKING_ROWS, LIVE_THINKING_ROWS + 8] {
+        for count in [1usize, 5, THINKING_ROWS, THINKING_ROWS + 8] {
             let texts = row_texts(count);
             let label = texts
                 .iter()
@@ -408,14 +435,69 @@ mod tests {
             let body: Vec<&String> = texts
                 .iter()
                 .skip(label + 1)
-                .take(LIVE_THINKING_ROWS)
+                .take(THINKING_ROWS)
                 .filter(|row| row.starts_with("   │ "))
                 .collect();
             assert_eq!(
                 body.len(),
-                LIVE_THINKING_ROWS,
-                "{count} thinking lines: box is not a fixed {LIVE_THINKING_ROWS} rows"
+                THINKING_ROWS,
+                "{count} thinking lines: box is not a fixed {THINKING_ROWS} rows"
             );
         }
+    }
+
+    /// Every turn keeps its own thinking box, folded to `THINKING_ROWS` until
+    /// it is opened — and opening one must not open its neighbours.
+    #[test]
+    fn each_turn_keeps_its_own_expandable_thinking_box() {
+        let mut app = seeded_app();
+        for turn in 1..=2 {
+            app.transcript.push(TranscriptItem::Assistant {
+                content: format!(
+                    "<thinking>{}</thinking>answer {turn}",
+                    "step.\n".repeat(THINKING_ROWS + 8)
+                ),
+                cancelled: false,
+                thinking_open: false,
+            });
+        }
+        let transcript_text = |app: &crate::tui::app::App| {
+            let (lines, _) = app.chat_lines(60);
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let folded = transcript_text(&app);
+        assert_eq!(
+            folded.matches("THINKING ·").count(),
+            2,
+            "one box per thinking turn, not one shared box"
+        );
+        assert!(
+            folded.contains("more lines · Ctrl+O"),
+            "a folded box must offer the key that opens it: {folded}"
+        );
+
+        app.toggle_last_thinking();
+        let opened = transcript_text(&app);
+        assert_eq!(
+            opened.matches("Ctrl+O folds").count(),
+            1,
+            "Ctrl+O opened every box instead of the newest one"
+        );
+        assert_eq!(
+            opened.matches("more lines · Ctrl+O").count(),
+            1,
+            "the older box must stay folded while the newest one opens"
+        );
+        assert!(opened.contains("answer 2"), "the answer text was lost");
     }
 }

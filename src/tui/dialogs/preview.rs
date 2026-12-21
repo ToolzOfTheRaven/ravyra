@@ -1,4 +1,4 @@
-//! Full-file preview overlay for write/edit tool calls (Ctrl+O, design §4).
+//! Full-file preview overlay for write/edit tool calls (Ctrl+D, design §4).
 //!
 //! Tool cards only show a bounded −/+ preview of a mutation; this modal shows
 //! the complete edited/newly-written text with a line-number gutter and

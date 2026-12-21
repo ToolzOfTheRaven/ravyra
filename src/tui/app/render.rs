@@ -263,6 +263,7 @@ mod tests {
             content: "Of course. Let me **read** my own reflection and\n\n- check the layout\n- find the bugs\n\n`cargo test` is green, so let's dig deeper."
                 .to_string(),
             cancelled: false,
+            thinking_open: false,
         });
         let card = ToolCard {
             id: 1,
@@ -376,6 +377,7 @@ mod content_integrity {
         app.transcript.push(TranscriptItem::Assistant {
             content,
             cancelled: false,
+            thinking_open: false,
         });
         app
     }
@@ -472,6 +474,7 @@ mod probe_cjk {
         app.transcript.push(TranscriptItem::Assistant {
             content: "日本語のテキストです".to_string(),
             cancelled: false,
+            thinking_open: false,
         });
         for (w, h) in [(120u16, 60), (80, 60), (40, 60)] {
             let pane = chat_pane_text(&mut app, w, h);
@@ -666,6 +669,7 @@ mod render_budget {
                     "Answer {turn}: here is a reasonably long paragraph that wraps\nacross several screen rows and carries some detail."
                 ),
                 cancelled: false,
+                thinking_open: false,
             });
             app.transcript.push(TranscriptItem::Tool(ToolCard {
                 id: turn as u64,

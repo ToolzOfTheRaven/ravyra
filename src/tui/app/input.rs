@@ -114,7 +114,7 @@ impl App {
     }
 
     /// Open the full preview of the most recent tool card that carries a
-    /// write/edit diff (Ctrl+O). No-op when there is nothing to preview.
+    /// write/edit diff (Ctrl+D). No-op when there is nothing to preview.
     fn open_preview(&mut self) {
         let target = self.transcript.iter().rev().find_map(|item| match item {
             TranscriptItem::Tool(card) if card.diff.is_some() => Some(card),
@@ -129,8 +129,15 @@ impl App {
     fn handle_control_key(&mut self, key: KeyEvent) -> InputAction {
         match key.code {
             KeyCode::Char('c') => InputAction::Quit,
-            // Full write/edit preview overlay for the latest diff card (§4).
+            // Open or fold the newest turn's thinking box. Each turn keeps its
+            // own box, so this is per-message state, not a view toggle.
             KeyCode::Char('o') | KeyCode::Char('O') => {
+                self.toggle_last_thinking();
+                InputAction::None
+            }
+            // Full write/edit preview overlay for the latest diff card (§4).
+            // Was Ctrl+O; that key is the thinking box now.
+            KeyCode::Char('d') | KeyCode::Char('D') => {
                 self.open_preview();
                 InputAction::None
             }
@@ -404,10 +411,10 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_o_opens_full_preview_of_latest_diff_card() {
+    fn ctrl_d_opens_full_preview_of_latest_diff_card() {
         let mut app = diff_app("preview-open");
         assert!(matches!(
-            app.handle_key(ctrl(KeyCode::Char('o'))),
+            app.handle_key(ctrl(KeyCode::Char('d'))),
             InputAction::None
         ));
         let overlay = app.preview.as_ref().expect("overlay opened");
@@ -416,16 +423,24 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_o_without_any_diff_is_a_noop() {
+    fn ctrl_d_without_any_diff_is_a_noop() {
         let mut app = tool_app("preview-noop", 12);
-        app.handle_key(ctrl(KeyCode::Char('o')));
+        app.handle_key(ctrl(KeyCode::Char('d')));
         assert!(app.preview.is_none());
+    }
+
+    /// Ctrl+O is the thinking box now, so it must not open the diff preview.
+    #[test]
+    fn ctrl_o_no_longer_opens_the_diff_preview() {
+        let mut app = diff_app("preview-key-moved");
+        app.handle_key(ctrl(KeyCode::Char('o')));
+        assert!(app.preview.is_none(), "Ctrl+O still claims the preview");
     }
 
     #[test]
     fn preview_overlay_owns_keys_and_esc_closes_it() {
         let mut app = diff_app("preview-esc");
-        app.handle_key(ctrl(KeyCode::Char('o')));
+        app.handle_key(ctrl(KeyCode::Char('d')));
         // While open, plain chars scroll/no-op — they never reach the input.
         app.handle_key(key(KeyCode::Char('x')));
         assert!(app.input.is_empty());
@@ -437,11 +452,12 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_o_again_toggles_nothing_while_overlay_owns_keys() {
+    fn ctrl_o_dismisses_while_the_overlay_owns_keys() {
         let mut app = diff_app("preview-ctrl-o-close");
-        app.handle_key(ctrl(KeyCode::Char('o')));
+        app.handle_key(ctrl(KeyCode::Char('d')));
         assert!(app.preview.is_some());
-        // Ctrl+O while open dismisses (layered dismiss), like the dialogs.
+        // Ctrl+O while open dismisses (layered dismiss), like the dialogs —
+        // it does not toggle a thinking box underneath the overlay.
         app.handle_key(ctrl(KeyCode::Char('o')));
         assert!(app.preview.is_none());
     }

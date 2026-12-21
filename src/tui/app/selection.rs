@@ -293,6 +293,7 @@ mod tests {
         app.transcript.push(TranscriptItem::Assistant {
             content: "alpha ".repeat(40).trim_end().to_string(),
             cancelled: false,
+            thinking_open: false,
         });
         let (lines, owners) = app.chat_lines(20);
         assert_eq!(lines.len(), owners.len(), "owners stay parallel to lines");

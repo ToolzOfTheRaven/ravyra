@@ -139,7 +139,8 @@ Kitty graphics, a side panel and full mouse support.
 | `↑` / `↓` | input history / palette navigation |
 | `Esc` | dismiss dialog → cancel turn → clear input *(layered)* |
 | `Ctrl+T` | toggle the last tool card |
-| `Ctrl+O` | full-file preview of the latest diff |
+| `Ctrl+O` | open or fold the newest thinking box |
+| `Ctrl+D` | full-file preview of the latest diff |
 | `Ctrl+K` / `Ctrl+R` | cancel / recall the last queued message |
 | `Ctrl+A` `Ctrl+E` `Ctrl+W` `Ctrl+U` | line start, line end, kill word, clear |
 | `Ctrl+P` / `Ctrl+N` | move lines |

@@ -158,6 +158,7 @@ mod tests {
         app.transcript.push(TranscriptItem::Assistant {
             content: many.join("\n\n"),
             cancelled: false,
+            thinking_open: false,
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
         let settle = |app: &mut App, terminal: &mut Terminal<TestBackend>| loop {
@@ -226,6 +227,7 @@ mod tests {
         app.transcript.push(TranscriptItem::Assistant {
             content: many.join("\n\n"),
             cancelled: false,
+            thinking_open: false,
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
         let settle = |app: &mut App, terminal: &mut Terminal<TestBackend>| loop {
@@ -271,6 +273,7 @@ mod resize_tests {
             app.transcript.push(TranscriptItem::Assistant {
                 content: format!("paragraph {i} long enough to wrap over the pane width"),
                 cancelled: false,
+                thinking_open: false,
             });
         }
         app
@@ -384,6 +387,7 @@ mod streaming_while_scrolled_up {
             app.transcript.push(TranscriptItem::Assistant {
                 content: format!("paragraph {i} long enough to wrap over the pane width"),
                 cancelled: false,
+                thinking_open: false,
             });
         }
         app

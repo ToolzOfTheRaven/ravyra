@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn wheel_scrolls_the_overlay_not_the_transcript() {
         let mut app = diff_app("preview-wheel");
-        app.handle_key(ctrl(KeyCode::Char('o')));
+        app.handle_key(ctrl(KeyCode::Char('d')));
         let scroll_before = app.scroll;
         app.handle_wheel(5, false);
         assert_eq!(app.scroll, scroll_before, "transcript must not scroll");
