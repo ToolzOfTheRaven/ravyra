@@ -1,9 +1,9 @@
 //! Persona form: a friendly two-page modal, used by the first-launch gate in
-// `tui.rs` and the `/persona` dialog in the TUI. Page 1 collects Page 1 collects
+//! `tui/onboarding.rs` and the `/persona` dialog in the TUI. Page 1 collects
 //! the user profile (name, age, gender, location, occupation, interests),
 //! page 2 collects Pixy's own persona (age, gender, location, interests,
 //! behavior, appearance, wants). The state machine (`handle_key`) is pure and
-//! unit-tested; drawing is separated so the event loop in `tui.rs` stays thin.
+//! unit-tested; drawing is separated so the event loop stays thin.
 
 use crossterm::event::KeyCode;
 use ratatui::{

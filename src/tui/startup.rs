@@ -1,0 +1,97 @@
+//! Startup: server probes, context-window resolution, session seeding, worker
+//! spawn.
+//!
+//! The order of these steps is load-bearing, not stylistic — see
+//! [`Session`] and the note on `ToolContext` below.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use anyhow::Result;
+use tokio::sync::mpsc;
+
+use crate::agent;
+use crate::compaction;
+use crate::config::Config;
+use crate::llm::LlmClient;
+use crate::models::VisionMode;
+use crate::tools::ToolContext;
+use crate::ui::app::{App, UiEvent};
+
+use super::bridge::{Pipes, Worker};
+
+/// Everything the render loop needs that startup had to establish.
+pub struct Runtime {
+    /// Live worker bridge (commands out, death flag).
+    pub worker: Worker,
+    /// Agent events, drained every iteration.
+    pub events: mpsc::UnboundedReceiver<UiEvent>,
+    /// The UI state, seeded with the resolved model/vision settings.
+    pub app: App,
+}
+
+/// Probe the server, resolve model capabilities, seed the session and spawn
+/// the agent worker.
+///
+/// Ask the server for its real context window, then resolve the effective
+/// window once (env override → server → fallback) and share it between the
+/// agent worker and the UI usage bar.
+pub async fn boot(
+    config: Config,
+    mut tools: ToolContext,
+    graphics_enabled: bool,
+) -> Result<Runtime> {
+    let client = LlmClient::new(config.clone());
+    let server_context = client.fetch_context_window().await;
+    let context_window = compaction::resolve_context_window(server_context);
+
+    // Resolve image/vision capability through the single rule in models.rs:
+    // explicit On/Off wins without a probe; Auto probes /models once and the
+    // result is stored so a later model switch can invalidate it.
+    //
+    // This MUST complete before the session is seeded AND before the worker
+    // takes the ToolContext: the system message carries the tool schemas and
+    // `view_image` is only advertised when the model is image-capable, and
+    // `ToolContext` owns its own Config clone (dispatch checks image_support
+    // on it). Seeding first — or leaving the context on its stale clone —
+    // keeps the whole TUI run vision-blind no matter what the probe says.
+    let mut config = config;
+    let vision_probe = if matches!(config.vision, VisionMode::Auto) {
+        client.fetch_model_supports_images().await
+    } else {
+        None
+    };
+    crate::models::warn_if_vision_unknown(config.vision, vision_probe);
+    config.vision_probe = vision_probe;
+    config.model_supports_images =
+        crate::models::resolve_image_support(config.vision, vision_probe);
+    tools.config.vision_probe = vision_probe;
+    tools.config.model_supports_images = config.model_supports_images;
+
+    let session = agent::init_session(&config)?;
+
+    // The TUI owns the cancel flag so quit can interrupt a stuck stream from
+    // outside (the `chat_stream` cancel watcher wakes on it) before the
+    // bounded join below.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (worker, events) =
+        Worker::spawn(client, tools, session, context_window, Pipes::new(), cancel);
+
+    let mut app = App::new_with_vision(
+        config.model.clone(),
+        config.base_url.clone(),
+        config.thinking,
+        config.vision,
+        config.workdir.clone(),
+        config.home.clone(),
+        server_context,
+        config.model_supports_images,
+    );
+    app.set_inline_images(graphics_enabled);
+
+    Ok(Runtime {
+        worker,
+        events,
+        app,
+    })
+}
