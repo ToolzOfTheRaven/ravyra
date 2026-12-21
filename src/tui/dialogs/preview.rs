@@ -15,8 +15,9 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use super::{markdown, theme};
-use crate::ui::app::ToolDiff;
+use crate::tui::app::ToolDiff;
+use crate::tui::chrome::theme;
+use crate::tui::render::markdown;
 
 /// How many lines a PgUp/PgDn press moves.
 const DEFAULT_PAGE: usize = 20;

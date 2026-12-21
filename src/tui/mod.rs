@@ -11,6 +11,11 @@
 //! - [`bridge`]     worker commands, event/diagnostic drains, turn bookkeeping
 //! - [`event_loop`] the render loop itself
 
+pub mod app;
+pub mod chrome;
+pub mod dialogs;
+pub mod render;
+
 mod bridge;
 mod event_loop;
 mod onboarding;
@@ -25,7 +30,7 @@ use tokio::sync::mpsc;
 use crate::config::Config;
 use crate::notify;
 use crate::tools::ToolContext;
-use crate::ui::kitty::Graphics;
+use crate::tui::render::kitty::Graphics;
 
 /// How long to wait for terminal events before re-checking state. Shared by the
 /// render loop and the first-run gate: both are event-driven polls on the same

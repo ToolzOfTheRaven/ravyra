@@ -26,7 +26,7 @@ use crate::prompt::system_prompt;
 use crate::session::Session;
 use crate::tools;
 use crate::tools::ToolContext;
-use crate::ui::app::{ToolDiff, ToolImage, UiEvent};
+use crate::tui::app::{ToolDiff, ToolImage, UiEvent};
 
 /// Commands the TUI sends to the background agent worker.
 pub enum WorkerCommand {

@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::llm::LlmClient;
 use crate::models::VisionMode;
 use crate::tools::ToolContext;
-use crate::ui::app::{App, UiEvent};
+use crate::tui::app::{App, UiEvent};
 
 use super::bridge::{Pipes, Worker};
 

@@ -1,0 +1,88 @@
+//! The `App` root: construction and the trivial questions it answers.
+
+use crate::compaction;
+use crate::tui::render::kitty;
+use ratatui::layout::Rect;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use super::git::detect_git_branch;
+use super::model::AgentState;
+use super::text::env_number;
+use super::App;
+impl App {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_vision(
+        model: String,
+        base_url: String,
+        thinking: crate::models::ThinkingMode,
+        vision: crate::models::VisionMode,
+        workdir: PathBuf,
+        home: PathBuf,
+        server_context: Option<usize>,
+        model_supports_images: bool,
+    ) -> Self {
+        let price_per_m = env_number("PIXY_PRICE_PER_M");
+        let context_window = compaction::resolve_context_window(server_context);
+        Self {
+            model,
+            base_url: Some(base_url),
+            thinking: Some(thinking.label().to_string()),
+            home,
+            dialog: None,
+            preview: None,
+            opening_theme: None,
+            workdir: workdir.clone(),
+            state: AgentState::Idle,
+            transcript: Vec::new(),
+            queue: Vec::new(),
+            queue_on_hold: false,
+            cancel_pending: false,
+            input: String::new(),
+            cursor: 0,
+            attachments: Vec::new(),
+            palette_sel: 0,
+            history: Vec::new(),
+            history_pos: None,
+            scroll: 0,
+            auto_scroll: true,
+            max_scroll: 0,
+            scroll_target: 0,
+            streaming: None,
+            tokens: 0,
+            session_tokens: 0,
+            git_branch: detect_git_branch(&workdir),
+            price_per_m,
+            context_window,
+            chat_area: Rect::default(),
+            input_area: Rect::default(),
+            view_scroll: 0,
+            new_output: false,
+            selection: None,
+            pending_drag: None,
+            compacting: false,
+            compaction_started: None,
+            vision,
+            model_supports_images,
+            inline_images: false,
+            image_anchors: Vec::new(),
+            born: Instant::now(),
+        }
+    }
+
+    /// Set inline-image mode from terminal capability (called by the TUI at
+    /// startup). Off renders a labeled text placeholder instead of layers.
+    pub fn set_inline_images(&mut self, on: bool) {
+        self.inline_images = on;
+    }
+
+    /// Terminal-absolute image anchors from the most recent render; the
+    /// event loop passes them to the graphics layer after each draw.
+    pub fn image_anchors(&self) -> &[kitty::ImageAnchor] {
+        &self.image_anchors
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self.state, AgentState::Thinking | AgentState::Running)
+    }
+}
