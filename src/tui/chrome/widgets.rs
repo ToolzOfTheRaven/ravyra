@@ -64,7 +64,7 @@ pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     }
 }
 
-/// Info shown in the right side panel (model/context + Tor route).
+/// Info shown in the left side panel (model/context + Tor route).
 pub struct SidePanelInfo<'a> {
     pub model: &'a str,
     pub thinking: &'a str,

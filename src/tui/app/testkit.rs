@@ -79,7 +79,7 @@ pub(super) fn chat_pane_text(app: &mut App, width: u16, height: u16) -> String {
     }
     let buffer = terminal.current_buffer_mut();
     let area = buffer.area;
-    let input_height = app.input_pane_height(area.width);
+    let input_height = app.input_pane_height(super::layout::input_width(area));
     let chat = super::layout::pane_layout(area, input_height).chat;
     let top = chat.y + 1;
     let bottom = chat.bottom().saturating_sub(1);
