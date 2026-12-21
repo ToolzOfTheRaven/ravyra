@@ -145,11 +145,6 @@ pub fn image() -> &'static str {
     pick("🖼", "[img]")
 }
 
-/// Git-branch glyph for the status bar.
-pub fn branch() -> &'static str {
-    pick("⎇", "branch:")
-}
-
 /// Palette hint arrow (up).
 pub fn up() -> &'static str {
     pick("↑", "^")
