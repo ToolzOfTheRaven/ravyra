@@ -10,6 +10,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{glyphs, theme};
+use crate::tools::internet::tor::LiveTorInfo;
 
 /// What the header bar needs to draw itself (built by the app each frame).
 pub struct HeaderInfo<'a> {
@@ -81,6 +82,10 @@ pub struct SidePanelInfo<'a> {
     pub tor_requests: u64,
     /// Circuits thrown away and rebuilt after a network failure this process.
     pub tor_rotations: u64,
+    /// Live sample from the shared client, when one exists. Carries the things
+    /// the frozen startup string cannot: bootstrap progress, readiness, and the
+    /// blockage reason. `None` offline or before the first sample.
+    pub tor_live: Option<&'a LiveTorInfo>,
 }
 
 /// Draw the right-side info panel: model/context details and connection status
@@ -163,12 +168,20 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
         ]));
     } else {
         lines.push(Line::from(Span::styled("Tor route", theme::user_label())));
-        let (state_glyph, state_style) = if info.tor_bootstrapped {
-            (glyphs::ok(), theme::ok_text())
-        } else if info.tor_state.contains("bootstrapping") || info.tor_state.contains("progress") {
-            (glyphs::running(), theme::tagline())
-        } else {
-            (glyphs::queued(), Style::default().fg(theme::dim()))
+        // The glyph follows live readiness when we have a sample: a client can
+        // finish bootstrapping and later lose its directory, so the frozen
+        // startup flag alone would overstate the connection.
+        let (state_glyph, state_style) = match info.tor_live.map(|live| live.ready) {
+            Some(true) => (glyphs::ok(), theme::ok_text()),
+            Some(false) => (glyphs::running(), theme::tagline()),
+            None if info.tor_bootstrapped => (glyphs::ok(), theme::ok_text()),
+            None
+                if info.tor_state.contains("bootstrapping")
+                    || info.tor_state.contains("progress") =>
+            {
+                (glyphs::running(), theme::tagline())
+            }
+            None => (glyphs::queued(), Style::default().fg(theme::dim())),
         };
         lines.push(Line::from(vec![
             label("state: "),
@@ -178,6 +191,39 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
                 state_style,
             ),
         ]));
+        // Live bootstrap progress — Arti's own weighted estimate, so this is the
+        // one line that keeps moving while the connection settles or degrades.
+        if let Some(live) = info.tor_live {
+            let pct = (live.progress_frac * 100.0).round().clamp(0.0, 100.0) as usize;
+            let bar_w = inner.width.saturating_sub(11) as usize;
+            let filled = (pct * bar_w / 100).min(bar_w);
+            let empty = bar_w.saturating_sub(filled);
+            let bar_style = if live.ready {
+                theme::ok_text()
+            } else {
+                theme::tagline()
+            };
+            lines.push(Line::from(vec![
+                label("boot: "),
+                Span::styled("█".repeat(filled), bar_style),
+                Span::styled("░".repeat(empty), theme::dim()),
+                Span::styled(format!(" {pct}%"), theme::body_text()),
+            ]));
+            // The real diagnostic when Arti is stuck — its own blockage report,
+            // not a guess. Only drawn when there is something to report.
+            if !live.blocked.is_empty() {
+                lines.push(Line::from(vec![
+                    label("stuck: "),
+                    Span::styled(
+                        truncate_chars(
+                            &live.blocked,
+                            inner.width.saturating_sub(7) as usize,
+                        ),
+                        theme::error_text(),
+                    ),
+                ]));
+            }
+        }
         lines.push(Line::from(vec![
             label("net: "),
             dim("embedded Arti Tor".to_string()),
@@ -185,10 +231,6 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
         lines.push(Line::from(vec![
             label("route: "),
             dim("per-stream circuit".to_string()),
-        ]));
-        lines.push(Line::from(vec![
-            label("exit: "),
-            dim("not exposed by API".to_string()),
         ]));
         lines.push(Line::from(vec![
             label("reqs: "),
@@ -753,6 +795,7 @@ mod tests {
             tor_last_result: "",
             tor_requests: 0,
             tor_rotations: 0,
+            tor_live: None,
         }
     }
 
@@ -789,6 +832,125 @@ mod tests {
             !text.contains("Offline Mode"),
             "offline label leaked: {text}"
         );
+    }
+
+    /// The old panel admitted it had nothing to say about the exit node.
+    /// That line is gone, and nothing may reintroduce a placeholder claim.
+    #[test]
+    fn side_panel_never_admits_the_tor_api_exposes_nothing() {
+        let text = side_panel_text(&sample_info(false));
+        assert!(
+            !text.contains("not exposed by API"),
+            "the placeholder exit line is still drawn: {text}"
+        );
+        assert!(
+            !text.contains("exit:"),
+            "an exit line came back: {text}"
+        );
+    }
+
+    /// Live progress is the one line that keeps moving, so it must be drawn
+    /// with a real percentage whenever a sample exists.
+    #[test]
+    fn side_panel_shows_live_bootstrap_progress() {
+        let live = LiveTorInfo {
+            progress_frac: 0.42,
+            ready: false,
+            blocked: String::new(),
+        };
+        let mut info = sample_info(false);
+        info.tor_live = Some(&live);
+        let text = side_panel_text(&info);
+        assert!(text.contains("boot:"), "missing boot bar: {text}");
+        assert!(text.contains("42%"), "missing bootstrap percentage: {text}");
+        // A half-bootstrapped client has no blockage to report.
+        assert!(
+            !text.contains("stuck:"),
+            "blockage line invented while nothing is stuck: {text}"
+        );
+    }
+
+    /// Arti's blockage report is the real diagnostic. It must appear when
+    /// present and stay absent when the client is healthy.
+    #[test]
+    fn side_panel_shows_the_blockage_reason_only_when_arti_is_stuck() {
+        let healthy = LiveTorInfo {
+            progress_frac: 1.0,
+            ready: true,
+            blocked: String::new(),
+        };
+        let mut info = sample_info(false);
+        info.tor_live = Some(&healthy);
+        let text = side_panel_text(&info);
+        assert!(text.contains("100%"), "missing full progress: {text}");
+        assert!(!text.contains("stuck:"), "healthy client shows a blockage: {text}");
+
+        let stuck = LiveTorInfo {
+            progress_frac: 0.3,
+            ready: false,
+            blocked: "We seem to be offline — no connection".to_string(),
+        };
+        let mut info = sample_info(false);
+        info.tor_live = Some(&stuck);
+        let text = side_panel_text(&info);
+        assert!(text.contains("stuck:"), "missing blockage line: {text}");
+        assert!(
+            text.contains("offline"),
+            "blockage reason truncated away: {text}"
+        );
+    }
+
+    /// Without a sample (offline, or before the first one) the panel falls back
+    /// to the frozen startup string and must not draw an empty progress bar.
+    #[test]
+    fn side_panel_without_a_live_sample_draws_no_progress_bar() {
+        let text = side_panel_text(&sample_info(false));
+        assert!(
+            !text.contains("boot:"),
+            "progress bar drawn with no sample: {text}"
+        );
+    }
+
+    /// The progress bar is sized from the panel width, so a narrow panel must
+    /// still keep the label, the bar and the percentage inside its own columns
+    /// rather than pushing past the right border.
+    #[test]
+    fn live_progress_bar_fits_every_panel_width_without_overflowing() {
+        let live = LiveTorInfo {
+            progress_frac: 0.63,
+            ready: true,
+            blocked: "We seem to be offline — no connection".to_string(),
+        };
+        let mut broken = Vec::new();
+        for width in 20u16..=60 {
+            let mut info = sample_info(false);
+            info.tor_live = Some(&live);
+            let mut terminal = ratatui::Terminal::new(
+                ratatui::backend::TestBackend::new(width, 24),
+            )
+            .expect("test backend");
+            terminal
+                .draw(|frame| draw_side_panel(frame, frame.area(), &info))
+                .expect("draw");
+            let buffer = terminal.backend().buffer().clone();
+            for row in 0..24 {
+                let mut text = String::new();
+                for col in 0..width {
+                    text.push_str(buffer[(col, row)].symbol());
+                }
+                // Every row must end on the panel's border — a straight edge on
+                // content rows, a rounded corner on the title and base rows.
+                let last = text.chars().last();
+                if !matches!(last, Some('│') | Some('╮') | Some('╯')) {
+                    broken.push(format!("{width}x24 row {row} lost its border: |{text}|"));
+                }
+                // And no row may exceed the terminal width.
+                if text.chars().count() > width as usize {
+                    broken.push(format!("{width}x24 row {row} overflows: |{text}|"));
+                }
+            }
+        }
+        assert!(broken.is_empty(), "progress bar overflows:\n{}", broken.join("\n"));
     }
 
     #[test]
@@ -831,5 +993,79 @@ mod tests {
             !text.contains("fetch"),
             "stale request stats leaked: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod portrait_tor_panel {
+    use super::*;
+    /// Dump the live Tor panel so it can be reviewed by eye.
+    #[test]
+    fn portrait() {
+        let live = LiveTorInfo {
+            progress_frac: 0.87,
+            ready: true,
+            blocked: String::new(),
+        };
+        let info = SidePanelInfo {
+            model: "claude-opus-4.5",
+            thinking: "high",
+            vision: "auto",
+            context_pct: 42,
+            session_tokens: 84_200,
+            context_window: 200_000,
+            offline: false,
+            tor_bootstrapped: true,
+            tor_state: "bootstrapped (embedded Arti)",
+            tor_last_action: "fetch",
+            tor_last_target: "https://example.org/page",
+            tor_last_result: "ok",
+            tor_requests: 7,
+            tor_rotations: 2,
+            tor_live: Some(&live),
+        };
+        println!("\n===== ready =====");
+        let mut terminal = ratatui::Terminal::new(
+            ratatui::backend::TestBackend::new(38, 24),
+        )
+        .expect("backend");
+        terminal
+            .draw(|f| draw_side_panel(f, f.area(), &info))
+            .expect("draw");
+        let buf = terminal.backend().buffer().clone();
+        for row in 0..24 {
+            let mut line = String::new();
+            for col in 0..38 {
+                line.push_str(buf[(col, row)].symbol());
+            }
+            println!("|{line}|");
+        }
+
+        let stuck = LiveTorInfo {
+            progress_frac: 0.31,
+            ready: false,
+            blocked: "We seem to be offline — no connection".to_string(),
+        };
+        let mut info2 = SidePanelInfo {
+            ..info
+        };
+        info2.tor_live = Some(&stuck);
+        info2.tor_state = "bootstrapping (downloading consensus)…";
+        println!("\n===== stuck =====");
+        let mut terminal = ratatui::Terminal::new(
+            ratatui::backend::TestBackend::new(38, 24),
+        )
+        .expect("backend");
+        terminal
+            .draw(|f| draw_side_panel(f, f.area(), &info2))
+            .expect("draw");
+        let buf = terminal.backend().buffer().clone();
+        for row in 0..24 {
+            let mut line = String::new();
+            for col in 0..38 {
+                line.push_str(buf[(col, row)].symbol());
+            }
+            println!("|{line}|");
+        }
     }
 }

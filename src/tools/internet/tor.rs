@@ -8,7 +8,8 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use arti_client::config::TorClientConfigBuilder;
@@ -19,6 +20,94 @@ use tor_rtcompat::PreferredRuntime;
 static CIRCUIT_ROTATIONS: AtomicU64 = AtomicU64::new(0);
 /// Serialises rotations, so two concurrent retries cannot race the counter.
 static ROTATION_LOCK: Mutex<()> = Mutex::new(());
+
+/// What the live client can tell us that the startup string cannot.
+///
+/// `bootstrap_state` is a sentence frozen at the moment bootstrapping ended;
+/// everything here is sampled from the client on demand, so it keeps moving
+/// while the process runs (a consensus can expire, a connection can drop).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveTorInfo {
+    /// Arti's own readiness estimate: 0.0 just started, 1.0 ready for traffic.
+    pub progress_frac: f32,
+    /// True when Arti believes it can act on a request immediately.
+    pub ready: bool,
+    /// Why Arti is stuck, if it is stuck — the real diagnostic, not a guess.
+    pub blocked: String,
+}
+
+/// A sampled snapshot plus the moment it was taken.
+struct LiveCache {
+    sampled_at: Instant,
+    info: LiveTorInfo,
+}
+
+/// Last sampled snapshot, so the panel does not re-poll the client every frame.
+static LIVE_CACHE: Mutex<Option<LiveCache>> = Mutex::new(None);
+
+/// How long a sampled snapshot stays fresh. The panel redraws at ~30 fps;
+/// Tor's own state moves on the order of seconds, so this is plenty.
+const LIVE_TTL: Duration = Duration::from_secs(1);
+
+fn client_cell() -> &'static Mutex<Option<Arc<TorClient<PreferredRuntime>>>> {
+    static CELL: OnceLock<Mutex<Option<Arc<TorClient<PreferredRuntime>>>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+/// Remember the shared client so the side panel can sample its live state.
+pub(crate) fn register(client: &Arc<TorClient<PreferredRuntime>>) {
+    let mut guard = client_cell().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(client.clone());
+}
+
+/// Forget the shared client. Called at shutdown, so a late frame cannot sample
+/// a client the agent has already dropped.
+pub(crate) fn unregister() {
+    let mut guard = client_cell().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+    let mut cache = LIVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = None;
+}
+
+/// Sample the live client's state, reusing a snapshot younger than [`LIVE_TTL`].
+///
+/// `None` when there is no client (offline, or already shut down) — the caller
+/// then leaves its cached fields alone rather than inventing values.
+pub fn live_info() -> Option<LiveTorInfo> {
+    let client = {
+        let guard = client_cell().lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref()?.clone()
+    };
+    {
+        let mut cache = LIVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.as_mut() {
+            if entry.sampled_at.elapsed() < LIVE_TTL {
+                return Some(entry.info.clone());
+            }
+        }
+    }
+    let info = sample(&client)?;
+    let mut cache = LIVE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some(LiveCache {
+        sampled_at: Instant::now(),
+        info: info.clone(),
+    });
+    Some(info)
+}
+
+/// Read the client's bootstrap status once. Never fails: an error here means
+/// the client is unusable, and the panel has nothing better to show.
+fn sample(client: &Arc<TorClient<PreferredRuntime>>) -> Option<LiveTorInfo> {
+    let status = client.bootstrap_status();
+    Some(LiveTorInfo {
+        progress_frac: status.as_frac().clamp(0.0, 1.0),
+        ready: status.ready_for_traffic(),
+        blocked: status
+            .blocked()
+            .map(|b| format!("{} — {}", b.kind(), b.message()))
+            .unwrap_or_default(),
+    })
+}
 
 /// Bootstrap the one shared Tor client for this agent run.
 ///
@@ -49,6 +138,9 @@ pub async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> 
             return Err(error);
         }
     };
+    // Hand the client to the side panel before announcing success: the panel
+    // would otherwise sample nothing for the first frame after bootstrap.
+    register(&client);
     super::set_bootstrap_state("bootstrapped (embedded Arti)", true);
     crate::notify::note("pixy: Tor connection established");
     Ok(client)
@@ -56,6 +148,7 @@ pub async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> 
 
 /// Mark the shared connection as closed at agent shutdown.
 pub fn mark_closed() {
+    unregister();
     super::set_bootstrap_state("closed (agent shutdown)", false);
 }
 
