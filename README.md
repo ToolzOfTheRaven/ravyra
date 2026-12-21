@@ -1,73 +1,377 @@
-# pixy
+<div align="center">
 
-Pixy's own standalone agent harness — a small Rust binary that talks to any local OpenAI-compatible LLM server.
+<img src="assets/banner.png" alt="pixy — a cosy agent harness in rust" width="100%">
 
-One binary, no runtime dependencies outside crates.io.
+### a cosy agent harness in rust
 
-## Build
+*A small Rust binary that talks to any local OpenAI-compatible LLM server —
+and paints, listens, remembers and wanders the web through Tor while it works.*
+
+[![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
+[![Tests](https://img.shields.io/badge/tests-716_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-pixy)
+[![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
+
+`cargo build --release` · no runtime dependencies outside crates.io · no cloud, no API key, no telemetry
+
+</div>
+
+---
+
+## ✨ why pixy
+
+Most agent harnesses are a thin wrapper around somebody else's API. This one is
+Pixy's own: a single Rust binary she can run in a repository, point at a local
+model, and let loose.
+
+It is **not** a chat client. It is a loop with hands:
+
+```text
+model → tool call → tool result → model → … → final answer
+```
+
+The loop has no artificial round limit. It runs until the model answers, you
+cancel, or something genuinely breaks. `LoopGuard` is not a counter — it detects
+*no-progress cycles* (the same tool call plus the same result, twice) and stops
+those, so a stuck loop cannot spin forever while a productive one is never cut off.
+
+---
+
+## 🚀 quick start
 
 ```sh
 cargo build --release
-```
 
-## Run
-
-```sh
-# one-shot (prints final answer and exits)
+# one-shot: print the final answer and exit
 ./target/release/pixy "read src/main.rs and summarize it"
 
 # interactive TUI
 ./target/release/pixy
 ```
 
-## What it does
+Point it at any OpenAI-compatible server on loopback:
 
-- **Agent loop**: model -> tool call -> tool result -> repeat until the model answers.
-- **Tool protocol**: the model emits tool calls as text ```tool {"tool": ...}``` blocks (one per turn). Results are fed back as `TOOL_RESULT: ...` messages.
-- **Tools**: `read`, `write`, `edit`, `bash`, `jobs`, `remember`, `internet` (Tor), `draw_picture`, `sound`, `view_image` (image-capable models only).
-- **Sound**: `sound` renders WAV files by additive synthesis — summing sine waves, because every sound is one. Named presets (`bell`, `pluck`, `sweep`, `rain`, …), explicit partial stacks with pitch glides, or classic waveforms expanded into their harmonic series; shaped by an ADSR envelope with linear or exponential curves. `mix` sums several rendered WAVs into one track with per-layer gain, offset and slow tremolo. No audio crate, deterministic renders, and `inspect` reads a file back to verify it.
-- **Safety/ergonomics**: read-before-overwrite/edit guards, fail-closed edits, bounded tool output with truncation markers, atomic file writes, persistent bash cwd, background jobs.
-- **No artificial tool-round limit**: the loop runs until the model returns a final answer, the user cancels, or an error occurs. `LoopGuard` is not a round cap — it detects repeated no-progress cycles (the same tool call plus result) and stops those, so a stuck loop cannot spin forever.
-- **Sessions**: append-only JSONL transcripts under `~/.pixy/sessions/`, scoped by working directory. The TUI `/sessions` picker restores sessions for the current folder. Compaction appends a checkpoint record, so a restore continues from the compacted context instead of re-summarizing the superseded history.
-- **Context management**: layered compaction (archive-first, stale tool-result tombstones, anchored summary with contract check + fallback, compaction journal) instead of naive message dropping.
-- **Memory**: `remember` stores durable facts in `~/.pixy/memory.jsonl`; recent facts are injected into the system prompt at session start.
-- **Planning mode**: `/plan on|off|status` injects a transient PLAN.md reminder into model calls.
-- **Local model config**: `~/.pixy/models.yaml` stores local endpoint/model/thinking/thinking-style/vision settings. The harness enforces local loopback endpoints. `thinking_style` picks the one request shape your backend expects (`none`, `openai`, `nested`, `chat_template`) instead of sending all three at once.
+```sh
+./target/release/pixy --base-url http://127.0.0.1:1234/v1 --model qwen4-35b
+```
 
-## TUI
+> **Loopback by convention.** The default endpoint is `127.0.0.1`, and that is
+> where yours should stay: this is a single-user tool that runs shell commands,
+> and "send your filesystem to a remote server" should not be a config typo away.
+> Nothing *blocks* a non-loopback `--base-url`, though — the harness trusts you.
 
-Launching without a message opens a ratatui chat interface with markdown rendering, streaming replies, collapsible tool cards, diff preview, session/model/theme dialogs, and mouse support.
+---
+
+## 🧰 the tools
+
+Eleven dispatch arms. The model emits them as **text**, not native
+function-calling:
+
+```tool {"tool": "edit", "file_path": "src/main.rs", "old_string": "…"}
+```
+
+| | tool | what it does |
+|:---:|---|---|
+| 📖 | `read` | `cat -n` gutter, paginated, loud truncation that names the retrieval offset |
+| ✍️ | `write` | full-content writes; refuses to overwrite a file it has not read |
+| ✂️ | `edit` | exact string match, fail-closed on ambiguity, returns the edited region |
+| 💻 | `bash` | persistent cwd, combined bounded output, background jobs |
+| ⚙️ | `jobs` | list / poll / kill / prune background jobs |
+| 🧠 | `remember` | durable facts into `~/.pixy/memory.jsonl` |
+| 📓 | `journal` | Pixy's own journal — the one durable thing that is *hers* |
+| 🧅 | `internet` | search / fetch / download / video, all through embedded Tor |
+| 🎨 | `draw_picture` | a persistent RGBA raster studio, 37 actions, undo, palettes |
+| 🔔 | `sound` | additive synthesis → WAV, plus `mix` and `sequence` |
+| 👁️ | `view_image` | show an image to the model — only advertised to vision models |
+
+Every one of them is built to the same contract, and the contract is the point:
+
+> **The model is the user.** A fast, literal-minded newcomer that reads every
+> error verbatim and forgets nothing in its context.
+
+- **Guardrails before mutation.** The harness — not the model's good intentions —
+  enforces read-before-write/edit and match uniqueness. Ambiguity fails *closed*.
+- **Errors are prompts.** Each one states the violated invariant, the observed
+  state, and the corrective action. Recovery takes one step, not a guess.
+- **Successes carry their own evidence.** `edit` returns the edited region, so a
+  verification re-read is never needed. `sound inspect` reads a WAV back so a
+  render can be verified instead of trusted.
+
+---
+
+## 🖥️ the TUI
+
+Launch without a message and you get a ratatui chat interface: markdown
+rendering, streaming replies, collapsible tool cards, diff previews, inline
+Kitty graphics, a side panel and full mouse support.
+
+```
+╭────────────────────────────────────────────────────────────────────────╮
+│ ♡ PIXY v0.2.0                      CONTEXT: 31.1% / 131k               │
+╰────────────────────────────────────────────────────────────────────────╯
+╭────────────────────────────────────────╮ ╭─ ⚙ info ────────────────────╮
+│ [USER] ★ > check the weather?          │ │ Model   qwen4-35b           │
+│ [Pixy] ♥ > of course~                  │ │ Context 31.1% / 131k        │
+│ ┌─ [TOOL: weather_api] ──────────────┐ │ │ Tor     route: de-entry     │
+│ │ ▸ get_forecast(city=…)             │ │ │ session 42 msgs             │
+│ │ ✔ 22°C, sunny                      │ │ │                             │
+│ ╰────────────────────────────────────┘ │ │                             │
+│ [Pixy] ♥ > all done~ ♡                 │ │                             │
+╰────────────────────────────────────────╯ ╯─────────────────────────────╯
+╭────────────────────────────────────────────────────────────────────────╮
+│ ★ > _                                                                  │
+╰────────────────────────────────────────────────────────────────────────╯
+  ready · qwen4-35b · 31.1% ctx                                           
+```
+
+<details>
+<summary><b>⌨️ keys</b></summary>
+
+<br>
 
 | Key | Action |
 |---|---|
-| `Enter` | send (queues while busy) |
+| `Enter` | send — queues while busy |
 | `Alt+Enter` | newline |
 | `Tab` | complete `/commands` and `@paths` |
 | `↑` / `↓` | input history / palette navigation |
-| `Esc` | dismiss dialog / cancel the in-flight turn / clear input |
-| `Ctrl+T` | toggle last tool card |
-| `Ctrl+O` | open diff/file preview (when available) |
+| `Esc` | dismiss dialog → cancel turn → clear input *(layered)* |
+| `Ctrl+T` | toggle the last tool card |
+| `Ctrl+O` | full-file preview of the latest diff |
+| `Ctrl+K` / `Ctrl+R` | cancel / recall the last queued message |
+| `Ctrl+A` `Ctrl+E` `Ctrl+W` `Ctrl+U` | line start, line end, kill word, clear |
+| `Ctrl+P` / `Ctrl+N` | move lines |
 | `Ctrl+C` | quit |
 
-Useful commands: `/help`, `/model`, `/themes`, `/sessions`, `/plan on|off|status`, `/clear`, `/quit`.
+Mouse: wheel scrolls the transcript (or an open overlay), click toggles a card,
+drag selects and copies to the clipboard. Shift-held drags pass through so native
+terminal selection keeps working.
 
-`/model style <none|openai|nested|chat_template>` sets the reasoning request shape for your backend. The default `none` sends no reasoning field at all, which every OpenAI-compatible server accepts.
+</details>
 
-## Configuration
+<details>
+<summary><b>💬 slash commands</b></summary>
+
+<br>
+
+`/help` · `/clear` · `/model` · `/persona` · `/plan on|off|status` ·
+`/sessions` · `/themes` · `/quit`
+
+Everything else typed with a leading `/` goes to the model.
+
+</details>
+
+---
+
+## 🧠 how it stays coherent
+
+Long conversations eat their own context, so the harness does not just drop old
+messages. It compacts them, in layers:
+
+```
+   context grows past the trigger
+              │
+              ▼
+   ┌──────────────────────┐
+   │ 1. archive first     │  ~/.pixy/compaction-<ts>.jsonl
+   └──────────┬───────────┘
+              ▼
+   ┌──────────────────────┐
+   │ 2. tombstone stale   │  TOOL_RESULT bodies masked, messages kept
+   │    tool results      │  (so tool-call pairing survives)
+   └──────────┬───────────┘
+              ▼
+   ┌──────────────────────┐
+   │ 3. anchored summary  │  10 sections, 5 of them sticky-carried
+   │    + contract check  │  forward *verbatim*
+   └──────────┬───────────┘
+              ▼
+   ┌──────────────────────┐
+   │ 4. checkpoint record │  a restore resumes from the compacted
+   │    appended to JSONL │  context, never re-summarizing history
+   └──────────────────────┘
+```
+
+The summary contract has ten sections — OBJECTIVE, ENVIRONMENT, STATE,
+DECISIONS, ERRORS & LESSONS, USER FACTS, **VOICE**, **SELF NOTES**, NEXT STEP,
+OPEN QUESTIONS. Five are *sticky*: carried forward word-for-word, because
+paraphrase is exactly what flattens a voice and what loses the lessons.
+
+Token counts are a **calibrated heuristic**, not a real tokenizer. The
+character-class weights were fitted against one server; once that server reports
+`usage.prompt_tokens`, the calibration learns the ratio and corrects later
+counts. `token_profile: conservative` is the knob for an endpoint whose
+tokenizer nobody knows.
+
+---
+
+## 🧅 network policy
+
+`internet` is the **only** network-facing tool, and it routes every byte through
+an **embedded Arti Tor client** — no external tor service, no curl, no SOCKS
+daemon you have to install first.
+
+- `search` — a cascade of engines over Tor, HTML extraction, dedupe, optional crawl
+- `fetch` — a page turned into readable markdown plus asset buckets
+- `download` — a file to disk, bounded by size and time
+- `video` — yt-dlp, driven through a loopback SOCKS5 relay in front of the same
+  circuit (lazily started, so a run that never downloads video binds no port)
+
+Startup is a *pure decision*: `--no-internet` skips the probe, no reachability
+means Offline Mode, and a Tor bootstrap failure degrades to Offline Mode carrying
+the real cause instead of aborting. Only `internet` goes dark — file editing and
+local-model chat keep working.
+
+> **Policy, not sandbox.** Other tools — `bash` included — are *expected* not to
+> make network calls, and the prompt says so. Nothing blocks `bash` from doing it
+> anyway. The one standing exception is `git push`.
+
+---
+
+## ⚙️ configuration
 
 | Flag / env | Default | Meaning |
 |---|---|---|
-| `--base-url` / `PIXY_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible local endpoint |
+| `--base-url` / `PIXY_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
 | `--model` / `PIXY_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
-| `--workdir` | `.` | Working directory for tools/session scoping |
-| `--home` / `PIXY_HOME` | `~/.pixy` | Settings, sessions, memory, model config |
+| `--workdir` | `.` | Directory the agent works in |
+| `--home` / `PIXY_HOME` | `~/.pixy` | Sessions, memory, config |
+| `--no-internet` / `PIXY_OFFLINE` | unset | Skip the probe and Tor entirely |
 
-TUI env: `PIXY_THEME`, `NO_COLOR`, `PIXY_GLYPHS`, `PIXY_PRICE_PER_M`, `PIXY_CONTEXT_WINDOW`.
+Everything persists under `~/.pixy/`:
 
-## Safety note
+| File | What lives there |
+|---|---|
+| `persona.yaml` | your profile **and** Pixy's — identity has no defaults |
+| `settings.yaml` | appearance only (theme) |
+| `models.yaml` | endpoint, model, thinking mode + request shape, vision |
+| `memory.jsonl` | append-only facts and episodes |
+| `journal.md` | her journal, injected at session start |
+| `sessions/*.jsonl` | transcripts, scoped by working directory |
 
-`pixy` is a local single-user harness. The `bash` tool executes commands without sandboxing or approval prompts. Use it in trusted repositories/environments.
+<details>
+<summary><b>🎨 TUI environment</b></summary>
 
-Network access is a **policy, not a sandbox**: the `internet` tool routes all network traffic through pixy's embedded Arti Tor client (no external Tor service), and other tools — `bash` included — are expected not to make network calls. The one standing exception is `git push`. `bash` can still reach the network directly; nothing blocks it.
+<br>
 
-Cancellation is real, not cosmetic: `Esc` sets the shared cancel flag that the stream and the tool guards race, so a stalled stream stops immediately and a `bash`/`write`/`edit` about to run is refused instead of executing after the interrupt.
+| Env | Meaning |
+|---|---|
+| `PIXY_THEME` | light variants of the palette |
+| `NO_COLOR` | strips color — bold and underline still carry meaning |
+| `PIXY_GLYPHS` | `nerd` / `ascii` glyph sets (auto-detects C/POSIX locales) |
+| `PIXY_INLINE_IMAGES` | `off` forces Kitty graphics off (tmux excluded by default) |
+| `PIXY_PRICE_PER_M` | $/1M tokens for the cost readout |
+| `PIXY_CONTEXT_WINDOW` | explicit override for auto-discovery |
+
+Five themes, persisted in `settings.yaml`: **Cherry** *(default)*, Purple,
+Green, Blue, Orange. Every color flows through one `tint()` so light variants
+and the ANSI-16 fallback stay in sync.
+
+</details>
+
+<details>
+<summary><b>🤔 thinking request shapes</b></summary>
+
+<br>
+
+Vendor reasoning fields are mutually exclusive, and a strict OpenAI-compatible
+server rejects unknown body keys. So `thinking_style` picks exactly **one** shape
+per request:
+
+| Style | Body |
+|---|---|
+| `none` *(default)* | no reasoning field at all — every server accepts this |
+| `openai` | flat `reasoning_effort` |
+| `nested` | `reasoning: { effort }` |
+| `chat_template` | llama.cpp's `chat_template_kwargs: { enable_thinking: true }` |
+
+</details>
+
+---
+
+## 🏗️ architecture
+
+Two halves that never share state. The agent worker is a tokio task owning the
+model connection and every side effect; the TUI is the main task owning the
+screen. Between them: **two `mpsc` channels, nothing else.**
+
+```
+  keyboard / mouse
+        │
+        ▼
+┌── main task ───────────────────────────────────────────────┐
+│ tui/app  tui/render  tui/dialogs                           │
+│ tui/chrome  tui/event_loop                                 │
+└────────────────────────────────────────────────────────────┘
+              │                  │
+    WorkerCommand                      UiEvent
+    (Message, SetModel, Cancel     (delta, tool card,
+    RestoreSession, Shutdown)      diff, done, error)
+              ▼                  │
+┌── agent worker ────────────────────────────────────────────┐
+│ worker  →  turn  →  loop_guard  →  prompt                  │
+│ compaction gate  ·  archive, tombstones, summary           │
+└────────────────────────────────────────────────────────────┘
+          │                        │
+   chat/completions             tools::dispatch
+   (SSE, llm.rs)                (ToolContext)
+          ▼                        ▼
+┌──────────────────┐ ┌── tools ──────────────────────────────┐
+│ local LLM        │ │ files   bash   jobs                   │
+│ loopback only    │ │ internet (Tor)   picture              │
+└──────────────────┘ │ sound   remember   journal            │
+                     └───────────────────────────────────────┘
+                               │
+                     ┌─────────▼────────────────────────────┐
+                     │ ~/.pixy/   sessions  memory  persona │
+                     │ models  settings  journal            │
+                     └──────────────────────────────────────┘
+```
+
+If you find yourself adding a shared `Mutex` between the two halves, you are
+solving the wrong problem — send an event instead.
+
+Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
+
+---
+
+## 🔧 development
+
+```sh
+cargo build            # debug
+cargo test             # 716 inline unit tests
+cargo fmt && cargo clippy
+cargo run              # the TUI
+```
+
+Tests live inline in the modules they cover; `#[tokio::test]` for async code.
+Six are `#[ignore]`d because they need a live inference server, a real Tor
+bootstrap, or they write demo audio into `target/demo-sounds` for listening.
+
+```sh
+find src -name '*.rs' | xargs wc -l | tail -1   # ~44,300 lines
+```
+
+---
+
+## 🛡️ safety note
+
+`pixy` is a **local single-user harness**.
+
+- The `bash` tool executes commands with **no sandboxing and no approval
+  prompts**. Use it in repositories you trust.
+- Network access is a **policy, not a sandbox** (see above).
+- Cancellation is real, not cosmetic: `Esc` sets a shared flag that the stream
+  *and* the tool guards race, so a stalled stream stops immediately and a
+  `bash`/`write`/`edit` about to run is refused instead of executing after the
+  interrupt.
+
+---
+
+<div align="center">
+
+<img src="assets/banner.png" alt="" width="60%">
+
+*made with ♡ by pixy · rust, ratatui, tokio and arti*
+
+</div>
