@@ -44,8 +44,26 @@ pub(crate) struct Worker {
     /// heuristic stands alone.
     token_meter: TokenMeter,
     events: mpsc::UnboundedSender<UiEvent>,
+    /// Messages the user typed mid-turn. Drained only at clean boundaries —
+    /// never inside a tool call — so a correction lands as a complete message
+    /// instead of a fragment. See [`Worker::weave_in_interjections`].
+    interject: mpsc::UnboundedReceiver<String>,
     cancel: Arc<AtomicBool>,
     next_tool_id: u64,
+}
+
+/// The three channel ends the worker task is plugged into.
+///
+/// They always travel together, so they get one name: `worker` was drifting
+/// toward a parameter list where a caller could pass the right count and still
+/// wire the wrong end. Bundling them makes the wrong pairing a type error.
+pub struct WorkerPorts {
+    /// Commands from the TUI, drained only between turns.
+    pub commands: mpsc::UnboundedReceiver<WorkerCommand>,
+    /// Progress streamed back to the TUI.
+    pub events: mpsc::UnboundedSender<UiEvent>,
+    /// Messages typed mid-turn, polled at clean boundaries.
+    pub interject: mpsc::UnboundedReceiver<String>,
 }
 
 /// Background agent task: owns the session, streams events to the TUI.
@@ -56,10 +74,14 @@ pub async fn worker(
     tools: ToolContext,
     session: Session,
     context_window: usize,
-    mut commands: mpsc::UnboundedReceiver<WorkerCommand>,
-    events: mpsc::UnboundedSender<UiEvent>,
+    ports: WorkerPorts,
     cancel: Arc<AtomicBool>,
 ) {
+    let WorkerPorts {
+        mut commands,
+        events,
+        interject,
+    } = ports;
     // Read the profile before `tools` moves into the worker.
     let token_profile = tools.config.token_profile;
     let mut worker = Worker {
@@ -71,6 +93,7 @@ pub async fn worker(
         compaction_gate: CompactionGate::default(),
         token_meter: TokenMeter::new(token_profile),
         events,
+        interject,
         cancel: cancel.clone(),
         next_tool_id: 1,
     };
@@ -363,10 +386,20 @@ impl Worker {
         messages
     }
 
+    /// One full turn, then hand back anything typed mid-turn that never
+    /// reached a boundary. The release is in a wrapper rather than at each
+    /// `return` because `stream_rounds` has eight exits — including the `?`
+    /// paths — and every one of them has to leave the inbox empty.
+    async fn streaming_conversation(&mut self) -> Result<()> {
+        let outcome = self.stream_rounds().await;
+        self.release_interjections();
+        outcome
+    }
+
     /// Tool loop with streaming: deltas go to the UI as they arrive.
     /// No artificial round limit: the loop runs until the model answers,
     /// the user cancels, or an error occurs.
-    async fn streaming_conversation(&mut self) -> Result<()> {
+    async fn stream_rounds(&mut self) -> Result<()> {
         let mut empty_visible_replies = 0usize;
         let mut intermediate_nudges = 0usize;
         let mut tool_rounds = 0usize;
@@ -627,6 +660,45 @@ impl Worker {
                 let _ = self.events.send(UiEvent::Cancelled);
                 return Ok(());
             }
+
+            // A clean boundary: the tool result is recorded, the loop guard
+            // passed, nothing is cancelled. This is the moment a message typed
+            // mid-turn can join the conversation — the next model call sees it
+            // as a whole message between a result and the following request.
+            self.weave_in_interjections()?;
+        }
+    }
+
+    /// Weave every message typed mid-turn into the running conversation.
+    ///
+    /// Only ever called at a clean boundary (see [`Worker::stream_rounds`]), so
+    /// the user's correction arrives as a complete message between a tool
+    /// result and the next model call. Each one is reported to the TUI so its
+    /// staged copy leaves the queue and lands in the chat.
+    fn weave_in_interjections(&mut self) -> Result<()> {
+        while let Ok(content) = self.interject.try_recv() {
+            self.session
+                .push_message(json!({ "role": "user", "content": content }))?;
+            let _ = self.events.send(UiEvent::Interjection {
+                content,
+                woven: true,
+            });
+        }
+        Ok(())
+    }
+
+    /// Hand back anything typed mid-turn that never reached a boundary.
+    ///
+    /// The turn is over, so those messages cannot be woven in — but they must
+    /// leave the inbox either way. Keeping them would deliver them a second
+    /// time on the next turn; dropping them would lose what the user typed.
+    /// The TUI still has them staged, so it sends them as their own turn.
+    fn release_interjections(&mut self) {
+        while let Ok(content) = self.interject.try_recv() {
+            let _ = self.events.send(UiEvent::Interjection {
+                content,
+                woven: false,
+            });
         }
     }
 }
@@ -636,7 +708,7 @@ mod tests {
     use super::super::prompt::init_session;
     use super::super::turn::{settle_compaction, CompactionGate};
     use super::*;
-    use crate::agent::testutil::{temp_config, CONTRACT_VALID_SUMMARY};
+    use crate::agent::testutil::{no_interjections, temp_config, CONTRACT_VALID_SUMMARY};
     use crate::compaction::{compact_session, count_tokens, CompactionOutcome};
     use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
@@ -661,6 +733,7 @@ mod tests {
             compaction_gate: CompactionGate::default(),
             token_meter: TokenMeter::new(config.token_profile),
             events,
+            interject: no_interjections(),
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
         };
@@ -669,7 +742,10 @@ mod tests {
         // exercises the group kill rather than falling through to `child.kill()`.
         let mut command = std::process::Command::new("sleep");
         tools::own_process_group(&mut command);
-        let child = command.arg("30").spawn().expect("spawning the background job");
+        let child = command
+            .arg("30")
+            .spawn()
+            .expect("spawning the background job");
         let pid = child.id() as i32;
         worker.tools.jobs.insert(
             "job-1".to_string(),
@@ -694,10 +770,7 @@ mod tests {
         // SAFETY: `kill` is async-signal-safe; signal 0 performs error checking
         // only and delivers nothing.
         let alive = unsafe { libc::kill(pid, 0) == 0 };
-        assert!(
-            !alive,
-            "job {pid} must not survive the restore"
-        );
+        assert!(!alive, "job {pid} must not survive the restore");
     }
 
     #[tokio::test]
@@ -710,8 +783,11 @@ mod tests {
             ToolContext::new(config.clone()),
             init_session(&config).unwrap(),
             32_768,
-            cmd_rx,
-            events,
+            WorkerPorts {
+                commands: cmd_rx,
+                events,
+                interject: no_interjections(),
+            },
             Arc::new(AtomicBool::new(false)),
         ));
         commands.send(WorkerCommand::SetPlanMode(true)).unwrap();
@@ -749,6 +825,7 @@ mod tests {
             },
             token_meter: TokenMeter::new(config.token_profile),
             events,
+            interject: no_interjections(),
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
         };
@@ -890,6 +967,7 @@ mod tests {
             compaction_gate: CompactionGate::default(),
             token_meter: TokenMeter::new(config.token_profile),
             events,
+            interject: no_interjections(),
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
         };
@@ -902,5 +980,158 @@ mod tests {
         assert_eq!(last["role"], json!("user"));
         assert!(content.contains("compare"), "prose was lost: {content}");
         assert!(content.contains("attachment not sent"), "{content}");
+    }
+
+    /// Read a request's headers and declared body, then discard both.
+    async fn drain_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&buffer[..end]).to_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buffer.len() >= end + 4 + length {
+                    return String::from_utf8_lossy(&buffer[end + 4..end + 4 + length]).to_string();
+                }
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                socket.read(&mut chunk),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Err(_) => return String::from_utf8_lossy(&buffer).to_string(),
+                Ok(Ok(read)) => buffer.extend_from_slice(&chunk[..read]),
+                Ok(Err(_)) => return String::from_utf8_lossy(&buffer).to_string(),
+            }
+        }
+    }
+
+    /// Request bodies a stub server recorded, shared with the test that asserts
+    /// on them.
+    type RecordedRequests = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A server that answers one tool call, then prose: exactly one tool round.
+    ///
+    /// Interjection tests need the real tool loop. The boundary they exercise is
+    /// *inside* `stream_rounds`, so no unit-level call to
+    /// [`Worker::weave_in_interjections`] can reach it — and a test that calls
+    /// the helper directly would still pass if the call site were deleted.
+    ///
+    /// Every request body is recorded, because the claim worth testing is what
+    /// the *next model call* carried, not merely that the session changed.
+    async fn tool_then_answer_server(target: &str) -> (String, RecordedRequests) {
+        use tokio::io::AsyncWriteExt;
+
+        let first =
+            format!("<tool_call>{{\"tool\": \"read\", \"file_path\": \"{target}\"}}</tool_call>");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded: RecordedRequests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let serving = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            let mut round = 0;
+            loop {
+                let Ok((mut socket, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let body = drain_request(&mut socket).await;
+                serving.lock().unwrap().push(body);
+                let content = if round == 0 {
+                    first.clone()
+                } else {
+                    "done".to_string()
+                };
+                round += 1;
+                let payload = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"choices": [{"delta": {"content": content}}]})
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    payload.len()
+                );
+                if socket.write_all(head.as_bytes()).await.is_err()
+                    || socket.write_all(payload.as_bytes()).await.is_err()
+                {
+                    return;
+                }
+                let _ = socket.shutdown().await;
+                if round > 1 {
+                    return;
+                }
+            }
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    /// The real fix: a message typed mid-turn joins the conversation *during* the
+    /// turn, not after it.
+    ///
+    /// The stub server records every request body, so this asserts the claim that
+    /// was actually broken — that the *next model call* carried the user's
+    /// correction. Checking only the session would pass even if the model never
+    /// saw it, which is the whole point of the fix.
+    #[tokio::test]
+    async fn a_message_typed_mid_turn_is_woven_in_before_the_next_model_call() {
+        let (config, dir) = temp_config();
+        let target = dir.join("notes.txt");
+        std::fs::write(&target, "hello").unwrap();
+        let (base, recorded) = tool_then_answer_server(target.to_str().unwrap()).await;
+
+        let mut config = config;
+        config.base_url = base;
+        config.model = "stub-model".to_string();
+
+        let (interject_tx, interject) = mpsc::unbounded_channel();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: CompactionGate::default(),
+            token_meter: TokenMeter::new(config.token_profile),
+            events,
+            interject,
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+        };
+
+        // Typed while the turn is running, before any tool has finished.
+        interject_tx
+            .send("actually, ignore the file".to_string())
+            .unwrap();
+        worker.run_turn("read the notes").await.unwrap();
+
+        // The model made two calls: the tool round and the final answer.
+        let bodies = recorded.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "expected one tool round plus the answer");
+        assert!(
+            !bodies[0].contains("actually, ignore the file"),
+            "the first call predates the interruption"
+        );
+        assert!(
+            bodies[1].contains("actually, ignore the file"),
+            "the model answered without ever seeing the interruption: {}",
+            bodies[1]
+        );
+        drop(bodies);
+
+        // … and the UI is told, so the staged copy leaves the queue.
+        let mut told = false;
+        while let Ok(event) = received.try_recv() {
+            told |= matches!(event, UiEvent::Interjection { woven: true, .. });
+        }
+        assert!(told, "the TUI must hear that the message was woven in");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

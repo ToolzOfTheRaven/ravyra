@@ -33,6 +33,9 @@ pub const WORKER_DEAD: &str = "agent worker died unexpectedly — restart pixy t
 pub enum Dispatch {
     /// Forward the wrapped command to the worker.
     Forward(WorkerCommand),
+    /// A message typed mid-turn: hand it to the worker's interjection channel so
+    /// the running tool loop can pick it up at its next clean boundary.
+    Interject(String),
     /// Interrupt the in-flight turn: cancel flag first, then the command.
     Cancel,
     /// Leave the loop.
@@ -51,6 +54,7 @@ pub fn dispatch(action: InputAction) -> Dispatch {
         InputAction::Quit => Dispatch::Quit,
         InputAction::Cancel => Dispatch::Cancel,
         InputAction::Send(text) => Dispatch::Forward(WorkerCommand::Message(text)),
+        InputAction::Interject(text) => Dispatch::Interject(text),
         InputAction::SetModel(cfg) => Dispatch::Forward(WorkerCommand::SetModel(cfg)),
         InputAction::SetPlanMode(enabled) => Dispatch::Forward(WorkerCommand::SetPlanMode(enabled)),
         InputAction::ListModels => Dispatch::Forward(WorkerCommand::ListModels),
@@ -68,6 +72,8 @@ pub fn dispatch(action: InputAction) -> Dispatch {
 /// `bool` that can drift out of sync with the channel.
 pub struct Worker {
     cmd_tx: UnboundedSender<WorkerCommand>,
+    /// Messages typed mid-turn, sent straight to the worker's tool loop.
+    interject_tx: UnboundedSender<String>,
     cancel: Arc<AtomicBool>,
     join: tokio::task::JoinHandle<()>,
     dead: bool,
@@ -86,6 +92,11 @@ pub struct Pipes {
     ev_tx: UnboundedSender<UiEvent>,
     /// Event receiver — returned to the loop.
     ev_rx: UnboundedReceiver<UiEvent>,
+    /// Interjection sender — kept by the bridge, so the loop can hand the user's
+    /// mid-turn words to a worker that is already busy.
+    interject_tx: UnboundedSender<String>,
+    /// Interjection receiver — moved into the worker task.
+    interject_rx: UnboundedReceiver<String>,
 }
 
 impl Pipes {
@@ -93,11 +104,14 @@ impl Pipes {
     pub fn new() -> Pipes {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let (interject_tx, interject_rx) = mpsc::unbounded_channel();
         Pipes {
             cmd_tx,
             cmd_rx,
             ev_tx,
             ev_rx,
+            interject_tx,
+            interject_rx,
         }
     }
 }
@@ -119,13 +133,17 @@ impl Worker {
             tools,
             session,
             context_window,
-            pipes.cmd_rx,
-            pipes.ev_tx,
+            crate::agent::WorkerPorts {
+                commands: pipes.cmd_rx,
+                events: pipes.ev_tx,
+                interject: pipes.interject_rx,
+            },
             cancel.clone(),
         ));
         (
             Worker {
                 cmd_tx: pipes.cmd_tx,
+                interject_tx: pipes.interject_tx,
                 cancel,
                 join,
                 dead: false,
@@ -154,6 +172,17 @@ impl Worker {
         }
         self.dead = true;
         app.apply_event(UiEvent::Error(WORKER_DEAD.to_string()));
+    }
+
+    /// Hand the worker a message typed mid-turn.
+    ///
+    /// Unlike [`Worker::command`] this never touches the app state: the TUI has
+    /// already staged the text in its queue, and the worker reports back with
+    /// `UiEvent::Interjection` once it has woven it in (or released it). A send
+    /// failure means the worker is gone, and the staged copy is the fallback
+    /// that still gets delivered — so there is nothing to unstick here.
+    pub fn interject(&self, text: String) {
+        let _ = self.interject_tx.send(text);
     }
 
     /// Interrupt the in-flight turn.
@@ -287,8 +316,10 @@ mod tests {
     /// a worker, they only exercise the channel plumbing.
     fn test_worker() -> (Worker, UnboundedReceiver<WorkerCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (interject_tx, _interject_rx) = mpsc::unbounded_channel();
         let worker = Worker {
             cmd_tx,
+            interject_tx,
             cancel: Arc::new(AtomicBool::new(false)),
             join: tokio::spawn(async {}),
             dead: false,
@@ -301,8 +332,10 @@ mod tests {
     fn dead_worker() -> Worker {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         drop(cmd_rx);
+        let (interject_tx, _interject_rx) = mpsc::unbounded_channel();
         Worker {
             cmd_tx,
+            interject_tx,
             cancel: Arc::new(AtomicBool::new(false)),
             join: tokio::spawn(async {}),
             dead: false,

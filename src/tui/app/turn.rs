@@ -26,6 +26,17 @@ impl App {
         std::mem::take(&mut self.queue)
     }
 
+    /// Remove one staged copy of `text` the worker has just woven in.
+    ///
+    /// Exactly one, not every match: typing the same words twice stages two real
+    /// messages and the worker reports them one at a time, so removing both
+    /// would silently eat the second one.
+    pub(super) fn drop_queued(&mut self, text: &str) {
+        if let Some(index) = self.queue.iter().position(|queued| queued == text) {
+            self.queue.remove(index);
+        }
+    }
+
     /// Hold the queued messages until the user sends a new one.
     ///
     /// After an Esc the session is *paused*, not rescheduled: flushing the
@@ -54,7 +65,7 @@ mod tests {
 
     use crate::models::ThinkingMode;
 
-    use crate::tui::app::model::{InputAction, UiEvent};
+    use crate::tui::app::model::{InputAction, TranscriptItem, UiEvent};
     /// A new turn must never inherit the previous turn's compaction flag.
     #[test]
     fn begin_turn_clears_a_stale_compaction_indicator() {
@@ -93,13 +104,19 @@ mod tests {
             InputAction::Send(text) if text == "first"
         ));
         app.begin_turn();
-        // Typed while busy: queued, not sent.
+        // Typed while busy: handed to the worker for the next clean boundary,
+        // and still staged so it stays visible and survives as the fallback.
         app.input = "second".to_string();
         app.cursor = app.input.len();
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)),
-            InputAction::None
+            InputAction::Interject(text) if text == "second"
         ));
+        assert_eq!(
+            app.queue,
+            vec!["second".to_string()],
+            "a mid-turn message stays staged until the worker weaves it in"
+        );
 
         // Esc: the turn is cancelled and the queue is held back.
         assert!(matches!(
@@ -122,5 +139,117 @@ mod tests {
         );
         assert_eq!(app.queue, vec!["third".to_string()]);
         assert!(!app.queue_is_on_hold());
+    }
+
+    /// Every message typed mid-turn reaches the worker, and none is dropped.
+    ///
+    /// The busy branch used to `mem::take` the queue into a local, push only the
+    /// new message into `self.queue` and return — dropping the messages already
+    /// staged. Typing twice mid-turn silently lost the first.
+    #[test]
+    fn every_message_typed_mid_turn_is_offered_to_the_worker() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("mid-turn-no-loss"),
+            None,
+        );
+        app.input = "first".to_string();
+        app.cursor = app.input.len();
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::Send(text) if text == "first"
+        ));
+        app.begin_turn();
+
+        app.input = "wait".to_string();
+        app.cursor = app.input.len();
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::Interject(text) if text == "wait"
+        ));
+        app.input = "actually, use the other branch".to_string();
+        app.cursor = app.input.len();
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)),
+            InputAction::Interject(text) if text == "actually, use the other branch"
+        ));
+
+        // Oldest first: the queue is the order the worker sees them in.
+        assert_eq!(
+            app.queue,
+            vec![
+                "wait".to_string(),
+                "actually, use the other branch".to_string()
+            ],
+            "the earlier interruption must not be dropped"
+        );
+    }
+
+    /// A woven interjection leaves the queue and lands in the chat, so the user
+    /// sees their words take effect mid-turn instead of arriving twice.
+    #[test]
+    fn a_woven_interjection_leaves_the_queue_and_reaches_the_chat() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("woven-interjection"),
+            None,
+        );
+        app.begin_turn();
+        app.input = "use the other branch".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(key(KeyCode::Enter));
+
+        app.apply_event(UiEvent::Interjection {
+            content: "use the other branch".to_string(),
+            woven: true,
+        });
+
+        assert!(
+            app.queue.is_empty(),
+            "the staged copy must not be sent a second time"
+        );
+        assert!(
+            app.transcript.iter().any(
+                |item| matches!(item, TranscriptItem::User(text) if text == "use the other branch")
+            ),
+            "the woven message is visible in the chat now"
+        );
+    }
+
+    /// An interjection the turn never reached stays queued: the normal idle
+    /// flush still delivers it, so nothing typed is ever lost.
+    #[test]
+    fn an_unwoven_interjection_stays_queued_for_the_normal_flush() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("unwoven-interjection"),
+            None,
+        );
+        app.begin_turn();
+        app.input = "still there?".to_string();
+        app.cursor = app.input.len();
+        app.handle_key(key(KeyCode::Enter));
+
+        app.apply_event(UiEvent::Interjection {
+            content: "still there?".to_string(),
+            woven: false,
+        });
+
+        assert_eq!(app.queue, vec!["still there?".to_string()]);
+        assert!(
+            !app.transcript
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::User(_))),
+            "nothing lands in the chat before the flush delivers it"
+        );
     }
 }

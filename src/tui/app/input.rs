@@ -260,9 +260,14 @@ impl App {
         let mut held = std::mem::take(&mut self.queue);
         self.queue_on_hold = false;
         if self.is_busy() {
-            // Queue while the agent runs; Ctrl+K cancels the last entry.
-            self.queue.push(sent);
-            return InputAction::None;
+            // Typed while the agent runs: hand it to the worker on the
+            // interjection channel *and* keep the staged copy for display and
+            // as the fallback if the turn ends before a boundary. `held` goes
+            // back in front of the new message — the queue is oldest-first.
+            // Dropping it here used to lose every message typed before this one.
+            held.push(sent.clone());
+            self.queue = held;
+            return InputAction::Interject(sent);
         }
         held.push(sent);
         // The oldest held message starts the turn; the rest stay queued and
