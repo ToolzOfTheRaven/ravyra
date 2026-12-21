@@ -81,7 +81,14 @@ impl App {
                     card.status = if ok { ToolStatus::Ok } else { ToolStatus::Err };
                     card.finished = Some(Instant::now());
                 }
-                self.state = AgentState::Thinking;
+                // A tool that was still running when the user pressed Esc
+                // reports in anyway. Recording its output is right; reviving the
+                // turn is not — `stop_now` deliberately cleared the spinner and
+                // put the session in `Cancelled`, and flipping back to `Thinking`
+                // would light the spinner on a session Mike just stopped.
+                if !self.cancel_pending {
+                    self.state = AgentState::Thinking;
+                }
             }
             UiEvent::Message { content } => {
                 // The worker streamed this same text as deltas; drop the
@@ -224,7 +231,9 @@ mod tests {
 
     use crate::models::ThinkingMode;
 
-    use crate::tui::app::model::{TranscriptItem, UiEvent};
+    use crate::tui::app::model::{ToolCard, ToolStatus, TranscriptItem, UiEvent};
+    use crossterm::event::KeyCode;
+    use std::time::Instant;
     #[test]
     fn streamed_message_lands_once_in_transcript() {
         let mut app = App::new(
@@ -379,5 +388,119 @@ mod tests {
         // shrinks the context is reflected instead of being masked.
         app.apply_event(UiEvent::ContextUsage { tokens: 4_096 });
         assert_eq!(app.context_percent(), 12);
+    }
+
+    /// After Esc the turn is over. A tool that was still running when the user
+    /// cancelled finishes anyway, and its result must not put the session back
+    /// into a live state — that would light the spinner on a stopped turn.
+    #[test]
+    fn a_late_tool_result_does_not_revive_a_cancelled_turn() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Tool(ToolCard {
+            id: 7,
+            tool: "bash".to_string(),
+            summary: "sleep 10".to_string(),
+            status: ToolStatus::Running,
+            output: String::new(),
+            diff: None,
+            image: None,
+            expanded: false,
+            started: Instant::now(),
+            finished: None,
+        }));
+        app.begin_turn();
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.is_busy(), "Esc must stop the turn");
+
+        // The dying tool reports in.
+        app.apply_event(UiEvent::ToolOutput {
+            id: 7,
+            output: "killed".to_string(),
+            ok: false,
+            diff: None,
+            image: None,
+        });
+        assert!(
+            !app.is_busy(),
+            "a late tool result must not make a cancelled turn busy again"
+        );
+    }
+
+    /// A late delta after Esc must not stream text into the transcript or flip
+    /// the state back to thinking.
+    #[test]
+    fn late_deltas_after_cancel_do_not_stream_or_revive() {
+        let mut app = seeded_app();
+        app.begin_turn();
+        app.handle_key(key(KeyCode::Esc));
+        app.apply_event(UiEvent::Delta("text that arrives too late".to_string()));
+        assert!(
+            !app.is_busy(),
+            "a late delta must not revive a cancelled turn"
+        );
+        assert!(
+            !app.transcript.iter().any(|item| matches!(
+                item,
+                TranscriptItem::Assistant { content, .. } if content.contains("too late")
+            )),
+            "late streamed text must not enter the transcript"
+        );
+    }
+}
+
+/// The fix must reach the screen, not just the state: after a cancel, a late
+/// tool result must leave the status bar saying "cancelled", not spinning.
+#[cfg(test)]
+mod late_tool_screen {
+    use crate::tui::app::model::{ToolCard, ToolStatus, TranscriptItem, UiEvent};
+    use crate::tui::app::testkit::*;
+    use crossterm::event::KeyCode;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn status_bar_stays_cancelled_after_a_late_tool_result() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Tool(ToolCard {
+            id: 7,
+            tool: "bash".to_string(),
+            summary: "sleep 10".to_string(),
+            status: ToolStatus::Running,
+            output: String::new(),
+            diff: None,
+            image: None,
+            expanded: false,
+            started: std::time::Instant::now(),
+            finished: None,
+        }));
+        app.begin_turn();
+        app.handle_key(key(KeyCode::Esc));
+        app.apply_event(UiEvent::ToolOutput {
+            id: 7,
+            output: "killed".to_string(),
+            ok: false,
+            diff: None,
+            image: None,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let buf = terminal.backend().buffer().clone();
+        let painted: String = buf
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(
+            painted.contains("session stopped"),
+            "the stop notice must survive a late tool result"
+        );
+        assert!(
+            !painted.contains("thinking"),
+            "the status bar must not claim a stopped session is thinking"
+        );
     }
 }

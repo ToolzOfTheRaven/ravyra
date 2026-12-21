@@ -251,3 +251,118 @@ mod tests {
         assert_eq!(app.view_scroll, bottom);
     }
 }
+
+/// A live terminal resizes without asking: shrinking while scrolled up must
+/// leave the offset valid, and every frame must still render.
+#[cfg(test)]
+mod resize_tests {
+    use crate::tui::app::model::TranscriptItem;
+    use crate::tui::app::testkit::*;
+    use crate::tui::app::App;
+    use crossterm::event::KeyCode;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// A transcript long enough to scroll, settled at the bottom.
+    fn scrollable_app() -> App {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        for i in 0..80 {
+            app.transcript.push(TranscriptItem::Assistant {
+                content: format!("paragraph {i} long enough to wrap over the pane width"),
+                cancelled: false,
+            });
+        }
+        app
+    }
+
+    /// Draw a few frames at `w`x`h`, letting any easing settle.
+    fn settle_at(app: &mut App, w: u16, h: u16) {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        for _ in 0..50 {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                return;
+            }
+        }
+    }
+
+    /// Shrinking the terminal while scrolled up must keep the offset inside the
+    /// scrollback, and must not strand the view above content that now fits.
+    #[test]
+    fn shrinking_while_scrolled_up_keeps_the_offset_valid() {
+        let mut app = scrollable_app();
+        settle_at(&mut app, 80, 40);
+        app.handle_key(key(KeyCode::PageUp));
+        settle_at(&mut app, 80, 40);
+        assert!(app.max_scroll > 0, "test needs scrollable content");
+        let scrolled_up = app.scroll;
+
+        for (w, h) in [(80u16, 20), (80, 12), (60, 10), (40, 8), (20, 5)] {
+            settle_at(&mut app, w, h);
+            assert!(
+                app.scroll <= app.max_scroll,
+                "{w}x{h}: scroll {} is past the end ({})",
+                app.scroll,
+                app.max_scroll
+            );
+            assert!(
+                app.view_scroll <= app.max_scroll,
+                "{w}x{h}: view_scroll {} is past the end ({})",
+                app.view_scroll,
+                app.max_scroll
+            );
+        }
+        assert!(scrolled_up > 0, "the app should have scrolled up first");
+    }
+
+    /// Growing back must not leave the view stranded: the offset stays valid
+    /// and the session can still be paged to the tail.
+    #[test]
+    fn growing_back_leaves_the_view_able_to_reach_the_tail() {
+        let mut app = scrollable_app();
+        settle_at(&mut app, 40, 12);
+        app.handle_key(key(KeyCode::PageUp));
+        settle_at(&mut app, 40, 12);
+
+        settle_at(&mut app, 160, 50);
+        assert!(
+            app.scroll <= app.max_scroll,
+            "after growing: scroll {} past end {}",
+            app.scroll,
+            app.max_scroll
+        );
+        // End must still reach the tail after a resize.
+        app.handle_key(key(KeyCode::End));
+        settle_at(&mut app, 160, 50);
+        assert_eq!(app.view_scroll, app.max_scroll, "End must reach the tail");
+        assert!(app.auto_scroll, "reaching the tail re-enables auto-follow");
+    }
+
+    /// A resize to a degenerate size must not corrupt the scroll state: every
+    /// frame renders, and recovering to a normal size leaves a valid offset.
+    #[test]
+    fn a_degenerate_resize_does_not_corrupt_the_scroll_state() {
+        let mut app = scrollable_app();
+        settle_at(&mut app, 80, 24);
+        app.handle_key(key(KeyCode::PageUp));
+        settle_at(&mut app, 80, 24);
+
+        for (w, h) in [(1u16, 1), (1, 60), (200, 1), (5, 3), (80, 24)] {
+            let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+                let mut frame = terminal.get_frame();
+                app.render(&mut frame);
+            }));
+            assert!(rows.is_ok(), "render panicked while resizing to {w}x{h}");
+        }
+        settle_at(&mut app, 80, 24);
+        assert!(
+            app.scroll <= app.max_scroll,
+            "after recovering: scroll {} past end {}",
+            app.scroll,
+            app.max_scroll
+        );
+    }
+}
