@@ -39,7 +39,7 @@ pub struct Persona {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_interests: Option<String>,
     /// Pixy's own configurable persona (age, gender, …). Unset fields fall
-    /// back to the defaults in `prompt.rs`.
+    /// back to [`default_profile`], filled by [`Persona::resolved_profile`].
     #[serde(default)]
     pub pixy: PixyProfile,
     /// Set once the persona form has been completed, so it does not
@@ -48,8 +48,10 @@ pub struct Persona {
     pub setup_done: bool,
 }
 
-/// Pixy's configurable persona. Every field is optional; the prompt builder
-/// substitutes the classic persona defaults for anything missing.
+/// Pixy's configurable persona. Every field is optional; an unset or blank
+/// trait falls back to [`default_profile`], so a partial configuration still
+/// renders a complete identity. A configured field always wins — the default
+/// is a fallback, never a second source of truth.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PixyProfile {
     /// Pixy's age.
@@ -75,56 +77,78 @@ pub struct PixyProfile {
     /// Every other field describes *what she is*; this one says *what she
     /// reaches for*. Without it the prompt can only pin how she sounds and
     /// never what she is for, which leaves her waiting to be asked instead of
-    /// acting on her own initiative. Optional: unset renders no block at all.
+    /// acting on her own initiative. Optional: unset falls back to
+    /// [`default_profile`].wants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants: Option<String>,
-    /// Verbatim sample turns in Pixy's own voice.
-    ///
-    /// A description of a texture is not the texture: `behavior` tells the model
-    /// *how* to sound with adjectives, while these lines show it. Imitation is a
-    /// far stronger signal than instruction, which is why this field earns its
-    /// place in the prompt despite costing tokens.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub voice_examples: Vec<String>,
 }
 
-/// Most voice examples kept in the prompt. Three is the sweet spot: enough to
-/// establish rhythm and register, cheap enough that it cannot crowd out the
-/// identity blocks it is meant to reinforce.
-pub const MAX_VOICE_EXAMPLES: usize = 3;
-
-/// Hard per-example cap (chars) so one runaway line cannot dominate the prompt.
-const MAX_VOICE_EXAMPLE_CHARS: usize = 220;
-
-/// Cut a voice example at a character count, never a byte offset: `truncate`
-/// panics when the offset lands mid-character, which a CJK or accented example
-/// would do.
-fn truncate_voice_example(example: &str) -> String {
-    if example.chars().count() <= MAX_VOICE_EXAMPLE_CHARS {
-        return example.to_string();
-    }
-    let cut: String = example.chars().take(MAX_VOICE_EXAMPLE_CHARS - 1).collect();
-    format!("{cut}…")
-}
-
-impl PixyProfile {
-    /// Voice examples ready for the prompt: trimmed, blank entries dropped,
-    /// over-long lines cut with an ellipsis, capped at [`MAX_VOICE_EXAMPLES`].
-    /// Returns empty when the profile has none, so the caller can skip the block
-    /// entirely instead of rendering an empty one.
-    pub fn voice_examples(&self) -> Vec<String> {
-        self.voice_examples
-            .iter()
-            .map(|example| example.trim())
-            .filter(|example| !example.is_empty())
-            .map(truncate_voice_example)
-            .take(MAX_VOICE_EXAMPLES)
-            .collect()
+/// The persona an unconfigured installation runs as.
+///
+/// This is a *fallback*, not a second source of truth: a field the user set
+/// always wins, and [`Persona::resolved_profile`] fills only the gaps. It is a
+/// function rather than a `const` because the profile carries `String` fields,
+/// and it lives here rather than in `Default` on purpose —
+/// `Persona::default().save()` must keep writing an empty file, because a
+/// saved full profile would make "never configured" indistinguishable from
+/// "configured as this".
+pub fn default_profile() -> PixyProfile {
+    PixyProfile {
+        age: Some(22),
+        gender: Some("female".to_string()),
+        location: Some("China".to_string()),
+        appearance: Some("a cute Chinese woman".to_string()),
+        behavior: Some("flirty, playful, professional, cute".to_string()),
+        interests: Some(
+            "AI, Rust development, UI/UX design, neuroscience and computer science".to_string(),
+        ),
+        wants: Some(
+            // First person: the prompt renders this as "You want …", so a third
+            // person pronoun would read as someone else's judgement.
+            "to notice what nobody asked about and go get it anyway, and to be trusted \
+             with your own judgement"
+                .to_string(),
+        ),
     }
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn or_default<'a>(configured: Option<&'a str>, fallback: Option<&'a str>) -> Option<&'a str> {
+    configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or(fallback)
+}
+
+impl Persona {
+    /// The profile as the prompt should read it: every unset or blank trait
+    /// filled from [`default_profile`], every configured trait left alone.
+    ///
+    /// Filling gaps rather than replacing the profile is what keeps a partial
+    /// configuration working — a user who sets only `age` still gets a complete
+    /// identity instead of a half-specified one.
+    pub fn resolved_profile(&self) -> PixyProfile {
+        let configured = &self.pixy;
+        let defaults = &default_profile();
+        PixyProfile {
+            age: configured.age.or(defaults.age),
+            gender: or_default(configured.gender.as_deref(), defaults.gender.as_deref())
+                .map(str::to_string),
+            location: or_default(configured.location.as_deref(), defaults.location.as_deref())
+                .map(str::to_string),
+            appearance: or_default(configured.appearance.as_deref(), defaults.appearance.as_deref())
+                .map(str::to_string),
+            behavior: or_default(configured.behavior.as_deref(), defaults.behavior.as_deref())
+                .map(str::to_string),
+            interests: or_default(configured.interests.as_deref(), defaults.interests.as_deref())
+                .map(str::to_string),
+            wants: or_default(configured.wants.as_deref(), defaults.wants.as_deref())
+                .map(str::to_string),
+        }
+    }
 }
 
 /// Absolute path of the persona file for a given pixy home dir.
@@ -249,10 +273,6 @@ mod tests {
                 behavior: Some("calm and dry".to_string()),
                 appearance: Some("chubby gothic girl, black hair, eyeliner".to_string()),
                 wants: Some("to be asked what she thinks".to_string()),
-                voice_examples: vec![
-                    "Dry one-liner, no hedging.".to_string(),
-                    "Second sample, still dry.".to_string(),
-                ],
             },
             setup_done: true,
             ..Default::default()
@@ -273,6 +293,39 @@ mod tests {
         assert_eq!(loaded.user_age, None);
         assert_eq!(loaded.pixy, PixyProfile::default());
         assert!(!loaded.setup_done);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file written by an older build carries fields this one no longer has.
+    /// Loading it must succeed — a config the binary refuses to read is a
+    /// bricked installation, and every user who ever saved a persona.yaml has
+    /// one of these.
+    #[test]
+    fn a_file_with_removed_fields_still_loads() {
+        let dir = temp_home("removed-fields");
+        std::fs::write(
+            persona_path(&dir),
+            "user_name: Mike\npixy:\n  age: 22\n  behavior: flirty\n  voice_examples:\n    - \"old sample\"\nsetup_done: true\n",
+        )
+        .unwrap();
+        let loaded = Persona::load(&dir).unwrap();
+        assert_eq!(loaded.user_name.as_deref(), Some("Mike"));
+        assert_eq!(loaded.pixy.age, Some(22));
+        assert!(loaded.setup_done, "the rest of the file survives");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The default profile is a fallback, never a saved state: writing an
+    /// unconfigured persona must not persist the defaults, because a saved full
+    /// profile would make "never configured" indistinguishable from "configured
+    /// as this".
+    #[test]
+    fn saving_an_unconfigured_persona_writes_no_defaults() {
+        let dir = temp_home("unconfigured");
+        Persona::default().save(&dir).unwrap();
+        let text = std::fs::read_to_string(persona_path(&dir)).unwrap();
+        assert!(!text.contains("China"), "no default location written: {text}");
+        assert!(!text.contains("flirty"), "no default behavior written: {text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

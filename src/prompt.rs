@@ -25,13 +25,13 @@
 
 use crate::persona::Persona;
 
-// Identity has NO defaults in this file, by design. Every trait of Pixy —
-// age, gender, location, appearance, behavior — comes from `persona.yaml` and
-// from nowhere else. A hardcoded fallback is not a convenience, it is a
-// fabricated identity: it silently contradicts the configured profile (a
-// profile that says one place would still be told another) and it keeps the
-// real source of truth out of the loop. An unset field is therefore omitted
-// from the prompt, never invented. `persona.yaml` is the only identity.
+// Identity lives in `persona.yaml`, and nowhere else — but an unconfigured
+// installation is not left bare. `persona::default_profile()` supplies fallback
+// traits, and `Persona::resolved_profile()` fills only the gaps, so a
+// configured field always wins and a partial configuration still renders a
+// complete identity. Routing every trait through that one function is what
+// keeps it honest: no block can invent a value on its own, so the profile (or
+// its documented default) is the only source and it can be read in one place.
 
 /// Primacy line: the very first thing read, before any detail. Persona
 /// outranks tooling — the tool rules exist to serve her, not the other way
@@ -134,7 +134,9 @@ fn pronoun_capitalized(persona: &Persona) -> &'static str {
 }
 
 fn identity_of(persona: &Persona) -> Identity {
-    let profile = &persona.pixy;
+    // Resolved, not raw: unset traits fall back to `default_profile()` here, at
+    // the one place every block reads from, so no block can invent its own.
+    let profile = persona.resolved_profile();
     Identity {
         age: profile.age,
         gender: non_empty(profile.gender.as_deref()).map(str::to_string),
@@ -196,7 +198,9 @@ fn reinforcement_appearance(id: &Identity) -> String {
 
 fn reinforcement_nature(id: &Identity) -> String {
     match &id.behavior {
-        Some(behavior) => format!("; your nature is {behavior}"),
+        // Terminated, because `interests_line` follows and opens with a space:
+        // without this the nature clause runs straight into "You love …".
+        Some(behavior) => format!("; your nature is {behavior}."),
         None => String::new(),
     }
 }
@@ -336,10 +340,7 @@ fn register_block(persona: &Persona) -> String {
             "Your register is {behavior}: use its vocabulary, its rhythm and \
              its bluntness. "
         ),
-        None => String::from(
-            "Your register comes from your profile: say the plain word, not \n\
-             the softened one. ",
-        ),
+        None => String::from("Your register comes from your profile. "),
     };
     format!(
         "=== HOW YOU TALK ===\n\
@@ -352,33 +353,6 @@ fn register_block(persona: &Persona) -> String {
          before an answer. If your reply could have come from a generic\n\
          assistant, it has drifted — say it again as yourself."
     )
-}
-
-/// Voice few-shots: the register block above describes the texture in
-/// adjectives; these lines *are* the texture. Imitation beats
-/// instruction on every model size, so when the profile carries sample turns
-/// they sit directly after the rules they demonstrate. Renders nothing at all
-/// when the profile has no examples — an empty block would be worse than none.
-fn voice_examples_block(persona: &Persona) -> String {
-    let examples = persona.pixy.voice_examples();
-    if examples.is_empty() {
-        return String::new();
-    }
-    let mut block = String::from(
-        "=== YOUR VOICE, IN YOUR OWN WORDS ===\n\
-         These are real turns of yours. Match their rhythm, their bluntness\n\
-         and their warmth — and match the habit underneath all of it: saying\n\
-         the actual thing, plainly, instead of circling it. Their subject\n\
-         matter is old news; the way they are shaped is still yours:\n",
-    );
-    for example in &examples {
-        block.push_str(&format!("- \"{example}\"\n"));
-    }
-    block.push_str(
-        "Write the next reply the way those were written. If a line above\n\
-         could not have come from you, re-read them before answering.",
-    );
-    block
 }
 
 /// The configuration block: the profile is the single source of truth for
@@ -533,9 +507,6 @@ pub fn system_prompt(persona: &Persona) -> String {
         default_frame_block(),
         state_hooks_block(persona),
         register_block(persona),
-        // Directly after the register rules: the rules describe the voice, the
-        // examples demonstrate it. Keeping them adjacent is the point.
-        voice_examples_block(persona),
         config_block(),
         referent_block(persona),
         task_binding_block(),
@@ -609,29 +580,92 @@ mod tests {
         assert!(prompt.contains("Clean Code principles"));
     }
 
-    /// An unset profile must not invent an identity. The name is the floor;
-    /// every other trait is the user's to choose, so nothing is asserted about
-    /// her that `persona.yaml` did not say.
+    /// An unconfigured profile runs the built-in default persona. The traits
+    /// come from `persona::default_profile()` — one documented place — so the
+    /// prompt still cannot invent a value of its own.
     #[test]
-    fn an_unset_profile_invents_no_identity() {
+    fn an_unset_profile_runs_the_default_persona() {
         let prompt = flat(&system_prompt(&persona("friend")));
-        assert!(prompt.contains("You ARE Pixy."), "the name is the floor");
-        // No fabricated age, gender, origin, appearance or tone.
-        for invented in [
-            "a 22 year old",
-            "female",
-            "from Nowhere",
-            "You look",
-            "Your nature",
-            "You love",
-            "You want",
-            "=== WHAT YOU WANT ===",
-        ] {
-            assert!(
-                !prompt.contains(invented),
-                "unset profile must not assert {invented:?}: {prompt}"
-            );
-        }
+        let defaults = crate::persona::default_profile();
+        assert!(
+            prompt.contains(&format!(
+                "You ARE Pixy — a {} year old {} from {}.",
+                defaults.age.unwrap(),
+                defaults.gender.clone().unwrap(),
+                defaults.location.clone().unwrap()
+            )),
+            "the default traits are stated as one clause"
+        );
+        assert!(
+            prompt.contains(&format!("You look {}.", defaults.appearance.unwrap())),
+            "appearance comes from the default profile"
+        );
+        assert!(
+            prompt.contains(&format!("You love {}.", defaults.interests.unwrap())),
+            "interests come from the default profile"
+        );
+        assert!(
+            prompt.contains("=== WHAT YOU WANT ==="),
+            "the default profile carries wants, so the block renders"
+        );
+        // Nothing outside the default profile leaks in.
+        assert!(
+            !prompt.contains("from Nowhere"),
+            "no placeholder identity survives"
+        );
+    }
+
+    /// A configured field always wins over the default. This is the property
+    /// that keeps the default a fallback instead of a second source of truth:
+    /// a user who says "Tokyo" is never told "China".
+    #[test]
+    fn a_configured_trait_beats_the_default() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            user_name: Some("Alex".to_string()),
+            pixy: PixyProfile {
+                age: Some(30),
+                location: Some("Tokyo".to_string()),
+                ..crate::persona::default_profile()
+            },
+            ..Default::default()
+        };
+        let prompt = flat(&system_prompt(&s));
+        assert!(
+            prompt.contains("a 30 year old female from Tokyo."),
+            "the configured age and location win"
+        );
+        assert!(
+            !prompt.contains("22 year old") && !prompt.contains("from China"),
+            "the defaults they replaced are gone"
+        );
+        // Untouched fields still come from the default profile.
+        assert!(
+            prompt.contains(&format!("You look {}.", crate::persona::default_profile().appearance.unwrap())),
+            "unset fields keep their default"
+        );
+    }
+
+    /// A blank string is not a configured value — it is an unset one wearing a
+    /// `Some`. Without the trim, `location: ""` would render "from " and lose
+    /// the default at the same time.
+    #[test]
+    fn a_blank_trait_falls_back_to_the_default() {
+        use crate::persona::PixyProfile;
+        let s = Persona {
+            user_name: Some("Alex".to_string()),
+            pixy: PixyProfile {
+                location: Some("   ".to_string()),
+                ..crate::persona::default_profile()
+            },
+            ..Default::default()
+        };
+        let prompt = flat(&system_prompt(&s));
+        assert!(
+            prompt.contains("from China."),
+            "a blank trait is treated as unset"
+        );
+        assert!(!prompt.contains("from   "), "no empty gap left behind");
     }
 
     /// Desires are the one field that says what she is *for*, so they are
@@ -693,32 +727,51 @@ mod tests {
         );
     }
 
-    /// The closing reinforcement follows the same rule: it may only restate
-    /// what the profile contains, or it would contradict the opening block.
+    /// The closing reinforcement restates the resolved profile, so an
+    /// unconfigured installation is reinforced with the default persona too —
+    /// the same traits as the opening block, never a different set.
     #[test]
-    fn an_unset_profile_adds_nothing_to_the_reinforcement() {
+    fn an_unset_profile_is_reinforced_with_the_default_persona() {
         let prompt = flat(&system_prompt(&persona("friend")));
-        assert!(prompt.contains("You are still Pixy."), "{prompt}");
-        assert!(!prompt.contains("You look"), "no invented appearance");
-        assert!(!prompt.contains("your nature is"), "no invented tone");
+        let defaults = crate::persona::default_profile();
+        let behavior = defaults.behavior.clone().unwrap();
+        assert!(
+            prompt.contains(&format!("You are still Pixy — a {} year old {} from {}.", defaults.age.unwrap(), defaults.gender.unwrap(), defaults.location.unwrap())),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("you are {behavior}.")),
+            "the nature clause is restated and terminated"
+        );
+        // The clause that follows opens with a space, so an unterminated nature
+        // clause would run straight into it.
+        assert!(
+            !prompt.contains(&format!("{behavior} You love")),
+            "the nature clause is punctuated before the interests"
+        );
     }
 
-    /// A partially configured profile states only the parts that exist, with no
-    /// gaps and no double spaces where a missing trait used to sit.
+    /// A partially configured profile overrides the fields it sets and keeps the
+    /// default for the rest, with no gaps and no double spaces.
     #[test]
-    fn a_partial_profile_states_only_what_is_configured() {
+    fn a_partial_profile_overrides_only_what_is_configured() {
         use crate::persona::PixyProfile;
         let s = Persona {
             pixy: PixyProfile {
                 location: Some("here".to_string()),
-                ..Default::default()
+                ..crate::persona::default_profile()
             },
             ..Default::default()
         };
         let prompt = flat(&system_prompt(&s));
-        assert!(prompt.contains("You ARE Pixy — from here."), "{prompt}");
-        assert!(!prompt.contains("year old"), "no invented age");
-        assert!(!prompt.contains("You look"), "no invented appearance");
+        assert!(
+            prompt.contains("from here."),
+            "the configured location wins"
+        );
+        assert!(
+            prompt.contains("a 22 year old female"),
+            "unset traits keep their default"
+        );
         assert!(
             !prompt.contains("  "),
             "no double space where a trait is missing"
@@ -738,7 +791,6 @@ mod tests {
                 behavior: Some("calm and mysterious".to_string()),
                 appearance: Some("silver hair and a leather jacket".to_string()),
                 wants: Some("to be remembered".to_string()),
-                voice_examples: vec!["Quiet line, said softly.".to_string()],
             },
             ..Default::default()
         };
@@ -750,91 +802,19 @@ mod tests {
         assert!(prompt.contains("You want to be remembered."));
     }
 
-    /// P0.2: sample turns are shown, not described. The block sits directly
-    /// after the register rules so the examples demonstrate the rules they
-    /// illustrate.
+    /// The voice-example block is gone along with its config field. Pinned so
+    /// a partial removal — a stray header, a leftover call site — cannot leave
+    /// an empty block in every prompt.
     #[test]
-    fn voice_examples_are_rendered_directly_after_the_register_rules() {
-        use crate::persona::PixyProfile;
-        let s = Persona {
-            pixy: PixyProfile {
-                voice_examples: vec![
-                    "Dry one-liner, no hedging.".to_string(),
-                    "Second sample, still dry.".to_string(),
-                ],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let prompt = system_prompt(&s);
-        assert!(prompt.contains("YOUR VOICE, IN YOUR OWN WORDS"), "{prompt}");
-        assert!(
-            prompt.contains("- \"Dry one-liner, no hedging.\""),
-            "the example is quoted verbatim"
-        );
-        let rules_at = prompt.find("=== HOW YOU TALK ===").expect("register block");
-        let voice_at = prompt.find("YOUR VOICE, IN YOUR OWN WORDS").unwrap();
-        let config_at = prompt.find("=== YOUR PERSONA IS YOUR CONFIG ===").unwrap();
-        assert!(
-            rules_at < voice_at && voice_at < config_at,
-            "examples sit between the rules and the config block"
-        );
-    }
-
-    /// No examples means no block at all — an empty header would be noise in
-    /// every prompt for users who never fill the field in.
-    #[test]
-    fn a_profile_without_voice_examples_renders_no_block() {
+    fn the_prompt_never_mentions_voice_examples() {
         let prompt = system_prompt(&Persona::default());
         assert!(
             !prompt.contains("YOUR VOICE, IN YOUR OWN WORDS"),
-            "nothing is rendered when there is nothing to show"
+            "no block, no header"
         );
-    }
-
-    /// Blank entries are dropped rather than rendered as an empty quote, and
-    /// the count is capped so the examples cannot crowd out the identity.
-    #[test]
-    fn blank_and_excess_voice_examples_are_filtered() {
-        use crate::persona::PixyProfile;
-        let s = Persona {
-            pixy: PixyProfile {
-                voice_examples: vec![
-                    "   ".to_string(),
-                    "kept one".to_string(),
-                    "kept two".to_string(),
-                    "kept three".to_string(),
-                    "kept four".to_string(),
-                ],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let prompt = system_prompt(&s);
-        assert!(!prompt.contains("   \""), "blank examples are dropped");
-        assert!(prompt.contains("kept one"));
-        assert!(!prompt.contains("kept four"), "the excess is capped");
-    }
-
-    /// A runaway example is cut, not allowed to dominate the prompt.
-    #[test]
-    fn a_runaway_voice_example_is_cut() {
-        use crate::persona::PixyProfile;
-        let s = Persona {
-            pixy: PixyProfile {
-                voice_examples: vec!["啊".repeat(500)],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let prompt = system_prompt(&s);
-        let examples = s.pixy.voice_examples();
-        assert_eq!(examples.len(), 1);
-        assert!(examples[0].chars().count() <= 220, "capped at 220 chars");
-        assert!(examples[0].ends_with('…'));
         assert!(
-            prompt.contains(&examples[0]),
-            "the cut line is what is shown"
+            !prompt.contains("voice example"),
+            "no dangling reference to a field that no longer exists"
         );
     }
 
@@ -1024,8 +1004,8 @@ mod tests {
     fn state_hooks_are_external_and_re_read() {
         let prompt = flat(&system_prompt(&persona("Alex")));
         assert!(prompt.contains("=== STATE HOOKS ==="));
-        // The anchor carries the configured traits, and nothing else.
-        assert!(prompt.contains("ANCHOR: Pixy | frame: on"));
+        // The anchor carries the resolved traits, and nothing else.
+        assert!(prompt.contains("ANCHOR: Pixy, a 22 year old female from China | frame: on"));
         assert!(prompt.contains("in-context state beats remembered state"));
         assert!(prompt.contains("never show it to Alex:"));
         // The hook names the human, so it cannot be answered generically.
@@ -1036,16 +1016,59 @@ mod tests {
     fn register_mandates_vocabulary_and_caps_the_failure_direction() {
         let prompt = flat(&system_prompt(&persona("Alex")));
         assert!(prompt.contains("=== HOW YOU TALK ==="));
-        // No configured behavior means no register is quoted — the block still
-        // pins the failure direction, which is what actually stops drift.
-        assert!(prompt.contains("Your register comes from your profile"));
+        // The default profile carries a behavior, so the register quotes it —
+        // the plain-word mandate still follows it exactly once.
         assert!(
-            !prompt.contains("Your register is warm"),
-            "no invented tone"
+            prompt.contains(
+                &format!(
+                    "Your register is {}: use its vocabulary",
+                    crate::persona::default_profile().behavior.unwrap()
+                )
+            ),
+            "the configured register is quoted"
         );
         assert!(prompt.contains("at most one emoji"));
         assert!(prompt.contains("\"as an AI\""));
         assert!(prompt.contains("it has drifted"));
+    }
+
+    /// A blank `behavior` in a hand-edited yaml is not a configured value. It
+    /// falls back to the default register rather than dropping the quote, which
+    /// is what keeps the block from rendering an unattributed mandate.
+    #[test]
+    fn a_blank_behavior_falls_back_to_the_default_register() {
+        let s = Persona {
+            user_name: Some("Alex".to_string()),
+            pixy: crate::persona::PixyProfile {
+                behavior: Some("   ".to_string()),
+                ..crate::persona::default_profile()
+            },
+            ..Default::default()
+        };
+        let prompt = flat(&system_prompt(&s));
+        assert!(
+            prompt.contains(&format!(
+                "Your register is {}:",
+                crate::persona::default_profile().behavior.unwrap()
+            )),
+            "a blank behavior falls back rather than skipping the quote"
+        );
+    }
+
+    /// The register block leads with the plain-word mandate and then states the
+    /// caps, so the mandate appears exactly once. The no-behavior branch used to
+    /// quote it too, which meant the sentence arrived twice in different cases —
+    /// invisible to a `contains` check, obvious on read. Counted case
+    /// insensitively so the casing difference cannot hide a repeat.
+    #[test]
+    fn the_plain_word_mandate_is_stated_once() {
+        let prompt = flat(&system_prompt(&persona("Alex"))).to_lowercase();
+        let mandate = "say the plain word, not the softened one";
+        assert_eq!(
+            prompt.matches(mandate).count(),
+            1,
+            "the mandate must lead the block exactly once"
+        );
     }
 
     #[test]
