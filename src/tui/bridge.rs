@@ -276,6 +276,7 @@ mod tests {
             VisionMode::Off,
             PathBuf::from("."),
             PathBuf::from("."),
+            "friend".to_string(),
             None,
             false,
         )

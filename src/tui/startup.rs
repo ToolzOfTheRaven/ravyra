@@ -84,6 +84,7 @@ pub async fn boot(
         config.vision,
         config.workdir.clone(),
         config.home.clone(),
+        config.persona.display_name().to_string(),
         server_context,
         config.model_supports_images,
     );

@@ -73,10 +73,9 @@ impl App {
         for item in &self.transcript {
             match item {
                 TranscriptItem::User(text) => {
-                    rows.push(TranscriptRow::plain(Self::message_line(
-                        DisplayRole::User,
-                        text.clone(),
-                    )));
+                    rows.push(TranscriptRow::plain(
+                        self.message_line(DisplayRole::User, text.clone()),
+                    ));
                 }
                 TranscriptItem::Assistant { content, cancelled } => {
                     let (visible, thinking) = split_thinking(content);
@@ -150,16 +149,14 @@ impl App {
                     }
                 }
                 TranscriptItem::Error(text) => {
-                    rows.push(TranscriptRow::plain(Self::message_line(
-                        DisplayRole::Error,
-                        text.clone(),
-                    )));
+                    rows.push(TranscriptRow::plain(
+                        self.message_line(DisplayRole::Error, text.clone()),
+                    ));
                 }
                 TranscriptItem::System(text) => {
-                    rows.push(TranscriptRow::plain(Self::message_line(
-                        DisplayRole::System,
-                        text.clone(),
-                    )));
+                    rows.push(TranscriptRow::plain(
+                        self.message_line(DisplayRole::System, text.clone()),
+                    ));
                 }
                 TranscriptItem::Note(text) => {
                     rows.push(TranscriptRow::plain(Line::from(Span::styled(
@@ -248,10 +245,19 @@ impl App {
         (wrapped_lines, wrapped_owners)
     }
 
-    fn message_line(role: DisplayRole, content: String) -> Line<'static> {
+    /// Label prefix on a user row: `[name] ★ > `. One source of truth, so the
+    /// tests that address cells by column can derive the offset instead of
+    /// hardcoding a width that silently drifts with the name.
+    pub(super) fn user_label_prefix(&self) -> String {
+        format!("[{}] {} > ", self.user_name, glyphs::star())
+    }
+
+    fn message_line(&self, role: DisplayRole, content: String) -> Line<'static> {
         let (label, label_style, text_style) = match role {
+            // The user's own name, not an anonymous `[USER]` slot: the
+            // transcript is a conversation with a person.
             DisplayRole::User => (
-                format!("[USER] {} > ", glyphs::star()),
+                self.user_label_prefix(),
                 theme::user_label(),
                 theme::user_text(),
             ),
