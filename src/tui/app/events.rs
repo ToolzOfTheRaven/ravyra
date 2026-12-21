@@ -18,9 +18,15 @@ impl App {
         );
         match event {
             UiEvent::Delta(delta) => {
-                if !self.cancel_pending {
-                    self.state = AgentState::Thinking;
+                // After Esc the turn is over. A dying worker still flushes the
+                // tail of its stream, and buffering that text would let it
+                // re-enter the transcript as a fresh reply the moment the turn
+                // ends — the model appearing to answer a question you just
+                // stopped. Drop late deltas instead of banking them.
+                if self.cancel_pending {
+                    return;
                 }
+                self.state = AgentState::Thinking;
                 let est = delta.chars().count() / 4;
                 // Per-turn output estimate for the spinner only. The context
                 // meter is driven by ContextUsage, not by this accumulator —
@@ -106,6 +112,16 @@ impl App {
                 self.session_tokens = tokens;
             }
             UiEvent::TurnDone => {
+                // A cancelled turn reports in twice: `run_turn` sends
+                // `Cancelled` and returns Ok, so this always follows it. The
+                // Cancelled event owns that outcome — flushing here would mark
+                // the kept partial output as a clean reply and flip the session
+                // back to Idle, undoing the stop.
+                if self.cancel_pending {
+                    self.compacting = false;
+                    self.compaction_started = None;
+                    return;
+                }
                 self.flush_streaming(false);
                 // A turn that ends always ends its compaction too, even when
                 // the worker never reported an outcome (panic, cancel mid-pass).
@@ -501,6 +517,191 @@ mod late_tool_screen {
         assert!(
             !painted.contains("thinking"),
             "the status bar must not claim a stopped session is thinking"
+        );
+    }
+}
+
+/// The worker reports a cancelled turn twice: `run_turn` sends `Cancelled` and
+/// returns Ok, so `TurnDone` always follows it. Together they must not undo the
+/// stop — no fresh reply from stopped text, no flip back to a live state.
+#[cfg(test)]
+mod cancel_then_done {
+    use crate::tui::app::model::UiEvent;
+    use crate::tui::app::testkit::*;
+    use crossterm::event::KeyCode;
+
+    /// The exact event pair a dying worker sends after an Esc.
+    #[test]
+    fn the_workers_cancel_done_pair_does_not_undo_the_stop() {
+        let mut app = seeded_app();
+        app.begin_turn();
+        // Text streamed before the cancel, then the user stops.
+        app.apply_event(UiEvent::Delta("I was explaining ".to_string()));
+        app.handle_key(key(KeyCode::Esc));
+        app.apply_event(UiEvent::Delta("the tail that arrives too late".to_string()));
+        app.apply_event(UiEvent::Cancelled);
+        app.apply_event(UiEvent::TurnDone);
+
+        assert!(
+            !app.is_busy(),
+            "the session must not be busy after a cancelled turn"
+        );
+        let rows = render_rows_at(&mut app, 80, 24).join("\n");
+        assert!(
+            rows.contains("session stopped"),
+            "the stop notice must survive the worker's event pair"
+        );
+        assert!(
+            !rows.contains("too late"),
+            "late stream text must not enter the transcript as a fresh reply"
+        );
+        assert!(
+            !app.status_activity_text().contains("thinking"),
+            "the status bar must not claim the stopped session is thinking"
+        );
+    }
+
+    /// The kept partial output stays marked as cancelled, not as a clean
+    /// reply: `Cancelled` flushes it as cancelled and `TurnDone` must not
+    /// re-add it.
+    #[test]
+    fn the_partial_output_is_kept_once_and_marked_cancelled() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("partial answer ".to_string()));
+        app.handle_key(key(KeyCode::Esc));
+        app.apply_event(UiEvent::Cancelled);
+        app.apply_event(UiEvent::TurnDone);
+
+        let kept: Vec<_> = app
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                crate::tui::app::model::TranscriptItem::Assistant { content, cancelled } => {
+                    Some((content.clone(), *cancelled))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kept.len(),
+            1,
+            "the partial output must land exactly once, got {kept:?}"
+        );
+        assert!(
+            kept[0].1,
+            "the kept partial output must be marked cancelled, got {:?}",
+            kept[0]
+        );
+    }
+
+    /// A normal turn must be unaffected: `TurnDone` still flushes and idles.
+    #[test]
+    fn a_normal_turn_still_flushes_and_idles() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("a complete answer".to_string()));
+        app.apply_event(UiEvent::TurnDone);
+        assert!(!app.is_busy(), "a finished turn is not busy");
+        let rows = render_rows_at(&mut app, 80, 24).join("\n");
+        assert!(
+            rows.contains("a complete answer"),
+            "a normal turn's output must still land"
+        );
+        assert!(
+            !rows.contains("session stopped"),
+            "a normal turn must not show the stop notice"
+        );
+    }
+}
+
+/// The other half of the late-event fix: dropping late deltas must not break
+/// the *next* turn. After an Esc, sending a new message lifts the stop and the
+/// session streams normally again.
+#[cfg(test)]
+mod resume_after_cancel {
+    use crate::tui::app::model::{InputAction, UiEvent};
+    use crate::tui::app::testkit::*;
+    use crossterm::event::KeyCode;
+
+    /// Esc, then a new message: the new turn must stream and land, not be
+    /// silently swallowed by the late-event guard.
+    #[test]
+    fn a_new_turn_streams_normally_after_an_esc() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("first answer ".to_string()));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(
+            !app.is_busy(),
+            "Esc must stop the turn before the next one starts"
+        );
+
+        // The user types a new message; this lifts the stop.
+        for ch in "second question".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(action, InputAction::Send(_)),
+            "a new message must start a turn after an Esc"
+        );
+
+        // The new turn streams.
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("a fresh answer ".to_string()));
+        app.apply_event(UiEvent::TurnDone);
+
+        let rows = render_rows_at(&mut app, 80, 24).join("\n");
+        assert!(
+            rows.contains("a fresh answer"),
+            "the turn after an Esc must stream normally"
+        );
+        // The stopped turn's partial output is kept, marked cancelled — that is
+        // the design. What must NOT appear is text that arrived after the stop.
+        assert!(
+            !rows.contains("too late"),
+            "text arriving after the stop must never enter the transcript"
+        );
+        let kept: Vec<bool> = app
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                crate::tui::app::model::TranscriptItem::Assistant { content, cancelled } => {
+                    Some((*cancelled, content.clone()))
+                }
+                _ => None,
+            })
+            .filter(|(_, content)| content.contains("first answer"))
+            .map(|(cancelled, _)| cancelled)
+            .collect();
+        assert_eq!(
+            kept,
+            vec![true],
+            "the kept partial output must be marked cancelled, not a clean reply"
+        );
+        assert!(!app.is_busy(), "a finished turn is not busy");
+    }
+
+    /// Queuing a message while busy must not be affected by the guard either:
+    /// the queued text goes out on the next flush.
+    #[test]
+    fn a_queued_message_still_reaches_the_worker_after_an_esc() {
+        let mut app = seeded_app();
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("working ".to_string()));
+        app.handle_key(key(KeyCode::Esc));
+        // A message typed while stopped resumes the session.
+        for ch in "keep going".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let action = app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(action, InputAction::Send(ref text) if text == "keep going"),
+            "the resumed message must reach the worker"
         );
     }
 }
