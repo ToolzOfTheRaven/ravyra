@@ -439,6 +439,12 @@ mod tests {
             dispatch(InputAction::Send("hi".to_string())),
             Dispatch::Forward(WorkerCommand::Message(text)) if text == "hi"
         ));
+        // Mid-turn words must NOT become a WorkerCommand: that channel is only
+        // drained between turns, which is the deafness this fix removes.
+        assert!(matches!(
+            dispatch(InputAction::Interject("wait".to_string())),
+            Dispatch::Interject(text) if text == "wait"
+        ));
     }
 
     /// `start_turn` must show the message in the transcript *and* hand it to the
@@ -452,5 +458,29 @@ mod tests {
 
         assert!(app.is_busy(), "a started turn puts the app in a busy state");
         assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Message(text)) if text == "hello"));
+    }
+
+    /// `Worker::interject` reaches the interjection channel and leaves the
+    /// command channel untouched — the worker's outer loop stays asleep, so the
+    /// message is picked up inside the running turn instead of after it.
+    #[tokio::test]
+    async fn interject_reaches_the_interjection_channel_not_the_command_one() {
+        let (mut worker, mut commands) = test_worker();
+        let (interject_tx, mut interject_rx) = mpsc::unbounded_channel();
+        worker.interject_tx = interject_tx;
+
+        worker.interject("actually, use the other branch".to_string());
+
+        assert!(
+            matches!(
+                interject_rx.try_recv(),
+                Ok(text) if text == "actually, use the other branch"
+            ),
+            "the mid-turn message never reached the worker's interjection inbox"
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "a mid-turn message must not go down the between-turns command channel"
+        );
     }
 }
