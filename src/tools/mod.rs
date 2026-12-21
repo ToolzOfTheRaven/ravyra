@@ -155,10 +155,15 @@ impl ToolContext {
     }
 
     /// Install the Tor client established at agent startup.
+    ///
+    /// This is where the client is handed to the side panel as well: the panel
+    /// samples whoever *owns* the connection, so ownership and visibility are
+    /// decided in the same place and cannot drift apart.
     pub(crate) fn set_tor(
         &mut self,
         client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
     ) {
+        internet::tor::register(&client);
         self.tor = Some(client);
     }
 
@@ -179,11 +184,17 @@ impl ToolContext {
         )
     }
 
-    /// Remove the Tor client so it is dropped at agent shutdown.
+    /// Remove the Tor client so it is dropped at agent shutdown, and take it
+    /// out of the side panel's view: a frame drawn after this must not sample a
+    /// client this context has already let go of.
     pub(crate) fn take_tor(
         &mut self,
     ) -> Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>> {
-        self.tor.take()
+        let taken = self.tor.take();
+        if taken.is_some() {
+            internet::tor::unregister();
+        }
+        taken
     }
 
     /// Allocate the next background-job id ("job-1", "job-2", …).
@@ -862,6 +873,59 @@ mod tests {
         );
         std::fs::remove_dir_all(dir).unwrap();
         internet::set_bootstrap_state("not started", false);
+    }
+
+    /// An unbootstrapped client: real Arti structure, zero network traffic.
+    /// Enough to prove who the side panel samples, which never needs a circuit.
+    #[cfg(test)]
+    fn offline_tor_client(
+        tag: &str,
+    ) -> Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>> {
+        let dir = std::env::temp_dir().join(format!("pixy-tor-slot-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::tools::internet::tor::tor_config_for_test(&dir);
+        let client = arti_client::TorClient::builder()
+            .config(config)
+            .create_unbootstrapped()
+            .expect("an unbootstrapped client needs no network");
+        std::fs::remove_dir_all(&dir).ok();
+        client
+    }
+
+    /// The client the side panel samples is the one its *owner* installed, and
+    /// it stops being sampled the moment that owner lets go.
+    ///
+    /// This is the invariant `bootstrap` used to break by registering itself:
+    /// building a client is not owning one, and a client that only existed in a
+    /// test hijacked the panel for the whole process.
+    #[tokio::test]
+    async fn the_panel_samples_the_owned_client_and_stops_when_it_is_taken() {
+        let _guard = internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (mut ctx, dir) = test_tool_context();
+        assert!(
+            internet::tor::live_info().is_none(),
+            "a context that owns nothing must leave the panel empty"
+        );
+
+        let client = offline_tor_client("installed");
+        ctx.set_tor(client.clone());
+        assert!(
+            internet::tor::live_info().is_some(),
+            "installing a client must make the panel sample it"
+        );
+
+        assert!(
+            ctx.take_tor().is_some(),
+            "take_tor must hand the client back"
+        );
+        assert!(
+            internet::tor::live_info().is_none(),
+            "a taken client must leave the panel, or a late frame samples a dropped client"
+        );
+        internet::tor::unregister();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Review 1.2: rewriting an existing executable must not strip its
