@@ -4,7 +4,7 @@
 //! the complete edited/newly-written text with a line-number gutter and
 //! syntect highlighting (language derived from the file extension), the way
 //! pi-agent expands a tool call. Pure state machine + `draw`, mirroring
-//! `settings_dialog.rs` so the event loop stays thin.
+//! `settings.rs` so the event loop stays thin.
 
 use crossterm::event::KeyCode;
 use ratatui::{
