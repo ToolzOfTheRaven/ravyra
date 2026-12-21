@@ -62,6 +62,7 @@ impl App {
                     TranscriptItem::Assistant {
                         content: visible,
                         cancelled: false,
+                        thinking_open: false,
                     }
                 }
                 _ => continue,

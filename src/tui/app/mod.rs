@@ -82,7 +82,7 @@ pub struct App {
     user_name: String,
     /// Interactive /model or /themes dialog, when one is open.
     dialog: Option<settings::SettingsDialog>,
-    /// Full write/edit preview overlay (Ctrl+O), when one is open.
+    /// Full write/edit preview overlay (Ctrl+D), when one is open.
     preview: Option<preview::PreviewOverlay>,
     /// Theme active when the dialog opened, restored when it is cancelled.
     opening_theme: Option<theme::ThemeName>,

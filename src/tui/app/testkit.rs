@@ -29,6 +29,7 @@ pub(super) fn seeded_app() -> App {
     app.transcript.push(TranscriptItem::Assistant {
         content: "hey there, what's up?".to_string(),
         cancelled: false,
+        thinking_open: false,
     });
     app.transcript.push(TranscriptItem::Tool(ToolCard {
         id: 1,

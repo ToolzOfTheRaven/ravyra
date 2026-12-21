@@ -95,6 +95,8 @@ pub enum TranscriptItem {
     Assistant {
         content: String,
         cancelled: bool,
+        /// Whether this message's thinking box is expanded (Ctrl+O).
+        thinking_open: bool,
     },
     Tool(ToolCard),
     Error(String),

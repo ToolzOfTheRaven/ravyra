@@ -44,8 +44,9 @@ editing: Alt+Enter newline · Tab completes /commands and @paths\n\
          Ctrl+W kill word · Ctrl+A/E line start/end · Ctrl+P/N move lines\n\
          Ctrl+U clear · Ctrl+K cancel last queued · Ctrl+R edit last queued\n\
          cards:   click a card to expand/collapse · Ctrl+T toggles the last one\n\
-preview: Ctrl+O opens the full write/edit preview (line numbers + syntax\n\
-         highlighting) of the latest file change; arrows scroll, Esc closes\n\
+         thinking: each turn keeps its own box · Ctrl+O opens the newest\n\
+         preview: Ctrl+D opens the full write/edit preview (line numbers\n\
+         + syntax highlighting) of the latest file change; Esc closes\n\
 sessions: transcripts live in ~/.pixy/sessions/, each tagged with its working_dir";
 
 /// Case-insensitive subsequence match for the palette (§7 fuzzy match).

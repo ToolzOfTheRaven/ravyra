@@ -4,6 +4,8 @@ use crate::llm::text_without_tool_call;
 use crate::tui::chrome::glyphs;
 use std::time::Instant;
 
+use super::text::split_thinking;
+
 use super::model::{AgentState, StreamingBuf, ToolCard, ToolStatus, TranscriptItem, UiEvent};
 use super::App;
 impl App {
@@ -49,6 +51,7 @@ impl App {
                         self.transcript.push(TranscriptItem::Assistant {
                             content: visible,
                             cancelled: false,
+                            thinking_open: false,
                         });
                     }
                 }
@@ -105,6 +108,7 @@ impl App {
                     self.transcript.push(TranscriptItem::Assistant {
                         content,
                         cancelled: false,
+                        thinking_open: false,
                     });
                 }
             }
@@ -204,6 +208,7 @@ impl App {
             self.transcript.push(TranscriptItem::Assistant {
                 content: visible,
                 cancelled,
+                thinking_open: false,
             });
         }
     }
@@ -233,6 +238,27 @@ impl App {
     pub(super) fn toggle_card(&mut self, id: u64) {
         if let Some(card) = self.tool_card_mut(id) {
             card.expanded = !card.expanded;
+        }
+    }
+
+    /// Toggle the thinking box of the newest turn that carries one (Ctrl+O).
+    /// Only that box moves: a session's boxes are independent, so opening the
+    /// last one must not unfold the ones above it.
+    pub(super) fn toggle_last_thinking(&mut self) {
+        for item in self.transcript.iter_mut().rev() {
+            let TranscriptItem::Assistant {
+                content,
+                thinking_open,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            if split_thinking(content).1.is_none() {
+                continue;
+            }
+            *thinking_open = !*thinking_open;
+            return;
         }
     }
 }
@@ -578,9 +604,9 @@ mod cancel_then_done {
             .transcript
             .iter()
             .filter_map(|item| match item {
-                crate::tui::app::model::TranscriptItem::Assistant { content, cancelled } => {
-                    Some((content.clone(), *cancelled))
-                }
+                crate::tui::app::model::TranscriptItem::Assistant {
+                    content, cancelled, ..
+                } => Some((content.clone(), *cancelled)),
                 _ => None,
             })
             .collect();
@@ -670,9 +696,9 @@ mod resume_after_cancel {
             .transcript
             .iter()
             .filter_map(|item| match item {
-                crate::tui::app::model::TranscriptItem::Assistant { content, cancelled } => {
-                    Some((*cancelled, content.clone()))
-                }
+                crate::tui::app::model::TranscriptItem::Assistant {
+                    content, cancelled, ..
+                } => Some((*cancelled, content.clone())),
                 _ => None,
             })
             .filter(|(_, content)| content.contains("first answer"))

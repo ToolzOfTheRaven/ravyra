@@ -274,11 +274,13 @@ mod tests {
             TranscriptItem::Assistant {
                 content: filler.clone(),
                 cancelled: false,
+                thinking_open: false,
             },
         );
         app.transcript.push(TranscriptItem::Assistant {
             content: filler,
             cancelled: false,
+            thinking_open: false,
         });
         app.auto_scroll = false;
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
