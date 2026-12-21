@@ -12,10 +12,11 @@ use super::model::{DisplayRole, TranscriptItem};
 use super::text::{first_line_preview, pixy_label_spans, split_thinking};
 use super::App;
 
-/// Rows a thinking box shows while folded. Every turn's thinking stays in the
-/// transcript as its own box at this height; Ctrl+O opens one. The live box
-/// pads to the same height, because a box that grew with every token would
-/// shove the answer down the pane on each frame.
+/// A folded thinking box is never shorter than `MIN_THINKING_ROWS` and never
+/// taller than `THINKING_ROWS`; Ctrl+O opens one all the way. The floor keeps a
+/// one-line thought readable as a box, the ceiling stops a long stream from
+/// shoving the answer down the pane on every frame.
+const MIN_THINKING_ROWS: usize = 3;
 const THINKING_ROWS: usize = 12;
 /// One logical transcript row before wrapping: the line to draw, the styled
 /// prefix that wrapped continuation lines repeat (hanging indent — thinking
@@ -91,10 +92,15 @@ fn thinking_box_rows(think: &str, open: bool) -> Vec<TranscriptRow> {
     let body: &[&str] = if open {
         &lines
     } else {
-        &lines[..THINKING_ROWS.min(lines.len())]
+        &lines[..lines.len().min(THINKING_ROWS)]
     };
     for line in body {
         rows.push(TranscriptRow::thinking(line));
+    }
+    // Below the floor the box still stands: pad the gutter so a one-line
+    // thought reads as a box instead of a stray row.
+    for _ in body.len()..MIN_THINKING_ROWS {
+        rows.push(TranscriptRow::thinking(""));
     }
     let footer = if open {
         Some("   └ Ctrl+O folds".to_string())
@@ -203,7 +209,8 @@ impl App {
             let (visible, thinking) = split_thinking(&streaming.text);
             if let Some(think) = thinking.filter(|t| !t.trim().is_empty()) {
                 let think_lines: Vec<&str> = think.lines().collect();
-                let tail = &think_lines[think_lines.len().saturating_sub(THINKING_ROWS)..];
+                let height = think_lines.len().clamp(MIN_THINKING_ROWS, THINKING_ROWS);
+                let tail = &think_lines[think_lines.len().saturating_sub(height)..];
                 let hidden = think_lines.len() - tail.len();
                 let label = if hidden > 0 {
                     format!("THINKING (live) · {} earlier lines", hidden)
@@ -220,7 +227,7 @@ impl App {
                 for line in tail {
                     rows.push(TranscriptRow::thinking(line));
                 }
-                for _ in tail.len()..THINKING_ROWS {
+                for _ in tail.len()..height {
                     rows.push(TranscriptRow::thinking(""));
                 }
             }
@@ -322,7 +329,7 @@ mod tests {
 
     use crate::tui::chrome::glyphs;
 
-    use super::THINKING_ROWS;
+    use super::{MIN_THINKING_ROWS, THINKING_ROWS};
     use crate::tui::app::model::{StreamingBuf, TranscriptItem};
     /// Thinking paragraphs keep their gutter on every wrapped row: wrapped
     /// continuation lines align under the block text (hanging indent) instead
@@ -403,11 +410,11 @@ mod tests {
         );
     }
 
-    /// The live thinking box is a constant 13 rows — label plus 12 body rows —
-    /// whether the model has thought one line or forty. A box that grows per
-    /// token shoves the answer down the pane every frame; that is the flicker.
+    /// The live box stays between its floor and its ceiling: three rows for a
+    /// short thought, twelve for a long one, never more. Growing without bound
+    /// would shove the answer down the pane every frame.
     #[test]
-    fn the_live_thinking_box_never_changes_height() {
+    fn the_live_thinking_box_stays_between_floor_and_ceiling() {
         let row_texts = |think_lines: usize| {
             let mut app = seeded_app();
             app.streaming = Some(StreamingBuf {
@@ -426,7 +433,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        for count in [1usize, 5, THINKING_ROWS, THINKING_ROWS + 8] {
+        for count in [1usize, 2, 5, THINKING_ROWS, THINKING_ROWS + 8] {
             let texts = row_texts(count);
             let label = texts
                 .iter()
@@ -440,8 +447,8 @@ mod tests {
                 .collect();
             assert_eq!(
                 body.len(),
-                THINKING_ROWS,
-                "{count} thinking lines: box is not a fixed {THINKING_ROWS} rows"
+                count.clamp(MIN_THINKING_ROWS, THINKING_ROWS),
+                "{count} thinking lines: box is outside {MIN_THINKING_ROWS}..={THINKING_ROWS}"
             );
         }
     }

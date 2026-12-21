@@ -44,9 +44,11 @@ impl App {
                     .push_str(&delta);
             }
             UiEvent::ToolStart { id, tool, summary } => {
-                // Drop raw streamed tool markup; keep only visible preamble text.
+                // Drop raw streamed tool markup only. Thinking stays: it belongs
+                // to this turn and the transcript boxes it, so stripping it here
+                // would silently delete the reasoning the model just streamed.
                 if let Some(buf) = self.streaming.take() {
-                    let visible = crate::llm::visible_reply(&buf.text);
+                    let visible = crate::llm::text_without_tool_call(&buf.text);
                     if !visible.trim().is_empty() {
                         self.transcript.push(TranscriptItem::Assistant {
                             content: visible,
@@ -301,6 +303,42 @@ mod tests {
         assert_eq!(
             assistants, 1,
             "assistant message landed in the transcript twice"
+        );
+    }
+
+    /// Reasoning must reach the transcript: everything streamed except tool
+    /// markup is the turn's content, and the transcript boxes it. Stripping
+    /// thinking on the way in would leave the box empty for every turn.
+    #[test]
+    fn reasoning_survives_the_way_into_the_transcript() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        let think = "weigh the two options";
+        app.apply_event(UiEvent::Delta(format!(
+            "<thinking>{think}</thinking>the answer"
+        )));
+        // A tool call interrupts the stream: the preamble becomes its own turn.
+        app.apply_event(UiEvent::ToolStart {
+            id: 41,
+            tool: "bash".to_string(),
+            summary: "ls".to_string(),
+        });
+        let boxed = app
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Assistant { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            boxed.contains(think),
+            "a tool call threw away the reasoning streamed before it: {boxed}"
+        );
+        assert!(
+            !boxed.contains("```tool"),
+            "raw tool markup leaked into the transcript"
         );
     }
 
