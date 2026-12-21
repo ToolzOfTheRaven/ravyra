@@ -586,3 +586,99 @@ mod render_budget {
         );
     }
 }
+
+/// Background coverage: the frame must paint `theme::bg()` across every row and
+/// column, the bottom row included.
+///
+/// Written after a bug report of an unpainted strip at the very bottom of the
+/// terminal. The buffer was complete at every size, so the strip lived *below*
+/// the frame — but nothing in this file used to prove that, and a future change
+/// to the layout or the status bar could easily drop the last row. This pins it.
+#[cfg(test)]
+mod background_coverage {
+    use crate::tui::app::testkit::*;
+    use crate::tui::chrome::theme;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+
+    /// Sizes a resize can realistically produce, plus the cramped extremes.
+    const SIZES: &[(u16, u16)] = &[
+        (200, 50),
+        (120, 40),
+        (84, 24),
+        (80, 24),
+        (68, 20),
+        (60, 20),
+        (40, 12),
+        (20, 4),
+    ];
+
+    /// Every cell of the frame carries the theme background, never `Reset`.
+    ///
+    /// `Reset` is the cell ratatui leaves when nothing painted it — the one a
+    /// terminal renders in its own default colour, which is exactly how the
+    /// reported bottom strip looked. Panes may paint their own surface over
+    /// it, so the assertion is "not unpainted", not "equals bg".
+    #[test]
+    fn every_row_including_the_last_is_painted() {
+        let mut unpainted = Vec::new();
+        for &(w, h) in SIZES {
+            let mut app = seeded_app();
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+            {
+                let mut frame = terminal.get_frame();
+                app.render(&mut frame);
+            }
+            let buffer = terminal.current_buffer_mut();
+            let area = buffer.area;
+            for y in 0..area.height {
+                for x in 0..area.width {
+                    if buffer[(x, y)].bg == Color::Reset {
+                        unpainted.push(format!("{w}x{h}: cell ({x},{y}) is unpainted"));
+                    }
+                }
+            }
+        }
+        assert!(
+            unpainted.is_empty(),
+            "the frame left cells unpainted:\n{}",
+            unpainted.join("\n")
+        );
+    }
+
+    /// The bottom row is painted by whichever pane owns it, edge to edge.
+    ///
+    /// Usually the status bar, in the raised `status_bar()` surface. On a
+    /// cramped terminal the four-row split has no room left for the bar and the
+    /// last row belongs to the chat pane instead — so the contract is "painted by
+    /// one of the two", not "always the bar". An earlier version asserted the
+    /// bar unconditionally and failed at 20x4; the frame had been right again.
+    ///
+    /// What this pins is the reported symptom: no cell of the last row left at
+    /// the terminal's own default colour.
+    #[test]
+    fn the_bottom_row_is_painted_edge_to_edge() {
+        let surface = theme::status_bar().bg.expect("status bar has a background");
+        for &(w, h) in SIZES {
+            let mut app = seeded_app();
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+            {
+                let mut frame = terminal.get_frame();
+                app.render(&mut frame);
+            }
+            let buffer = terminal.current_buffer_mut();
+            let area = buffer.area;
+            let last = area.height - 1;
+            for x in 0..area.width {
+                let bg = buffer[(x, last)].bg;
+                assert!(
+                    bg != Color::Reset && (bg == surface || bg == theme::bg()),
+                    "{w}x{h}: bottom row cell ({x}) is {bg:?} — neither the status bar\n\
+                     surface nor the page background, so it fell through to the\n\
+                     terminal's own default colour"
+                );
+            }
+        }
+    }
+}
