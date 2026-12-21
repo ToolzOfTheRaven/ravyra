@@ -8,8 +8,16 @@ use ratatui::layout::Rect;
 /// a column, which reads as one pane overriding the other.
 const PANE_GUTTER: u16 = 1;
 
+/// Height of the header row and of the status bar.
+const HEADER_ROWS: u16 = 3;
+const STATUS_ROWS: u16 = 1;
+
 /// Vertical/horizontal split of the terminal into header, conversation pane,
 /// side panel, input pane and status bar.
+///
+/// The side panel owns a full-height column on the left; the conversation pane
+/// and the input pane stack inside the right column, so the input box lines up
+/// exactly with the conversation box above it.
 ///
 /// The conversation pane and the side panel are kept disjoint *and* separated
 /// by `PANE_GUTTER`: flush against each other their rounded borders share a
@@ -34,42 +42,64 @@ fn side_panel_width(width: u16) -> u16 {
     }
 }
 
+/// Whether the side panel gets its own column at this terminal size.
+///
+/// Below ten body rows the panel cannot show its content, and below 68 columns
+/// it would squeeze the conversation into nothing; either way the conversation
+/// keeps the whole width.
+fn panel_shown(area: Rect) -> bool {
+    let body_height = area.height.saturating_sub(HEADER_ROWS + STATUS_ROWS);
+    side_panel_width(area.width) > 0 && body_height >= 10
+}
+
+/// Columns available to the input pane, which shares the conversation's column.
+/// Measuring the input against the full width would under-count its wrapped
+/// rows once the panel column is taken away.
+pub(super) fn input_width(area: Rect) -> u16 {
+    if panel_shown(area) {
+        area.width.saturating_sub(side_panel_width(area.width) + PANE_GUTTER)
+    } else {
+        area.width
+    }
+}
+
 /// Split `area` into the five panes. `input_height` is the measured input pane
 /// height; the conversation pane takes whatever vertical space is left.
 pub(super) fn pane_layout(area: Rect, input_height: u16) -> PaneLayout {
     let chunks = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(HEADER_ROWS),
         Constraint::Min(3),
-        Constraint::Length(input_height),
-        Constraint::Length(1),
+        Constraint::Length(STATUS_ROWS),
     ])
     .split(area);
 
-    let side_width = side_panel_width(chunks[1].width);
-    // Below ten rows the panel cannot show its content; the conversation keeps
-    // the whole width instead of squeezing both panes into nothing.
-    if side_width == 0 || chunks[1].height < 10 {
+    let body = chunks[1];
+    if !panel_shown(area) {
+        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)])
+            .split(body);
         return PaneLayout {
             header: chunks[0],
-            chat: chunks[1],
+            chat: rows[0],
             side: None,
-            input: chunks[2],
-            status: chunks[3],
+            input: rows[1],
+            status: chunks[2],
         };
     }
 
     let cols = Layout::horizontal([
-        Constraint::Min(32),
+        Constraint::Length(side_panel_width(area.width)),
         Constraint::Length(PANE_GUTTER),
-        Constraint::Length(side_width),
+        Constraint::Min(32),
     ])
-    .split(chunks[1]);
+    .split(body);
+    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)])
+        .split(cols[2]);
     PaneLayout {
         header: chunks[0],
-        chat: cols[0],
-        side: Some(cols[2]),
-        input: chunks[2],
-        status: chunks[3],
+        chat: rows[0],
+        side: Some(cols[0]),
+        input: rows[1],
+        status: chunks[2],
     }
 }
 
@@ -79,7 +109,7 @@ mod tests {
     use crate::tui::app::testkit::*;
     use ratatui::layout::Rect;
 
-    use crate::tui::app::layout::{pane_layout, side_panel_width};
+    use crate::tui::app::layout::{input_width, pane_layout, side_panel_width};
     /// The conversation pane and the side panel must never share a cell, at
     /// any terminal size or input length: flush borders read as one pane
     /// painting over the other.
@@ -101,7 +131,7 @@ mod tests {
                 let area = Rect::new(0, 0, w, h);
                 let mut app = seeded_app();
                 app.input = "word ".repeat(input_len / 5);
-                let layout = pane_layout(area, app.input_pane_height(w));
+                let layout = pane_layout(area, app.input_pane_height(input_width(area)));
 
                 if let Some(side) = layout.side {
                     assert!(
@@ -111,8 +141,8 @@ mod tests {
                         side
                     );
                     assert!(
-                        side.x >= layout.chat.right(),
-                        "{w}x{h}: side panel {:?} is not right of chat {:?}",
+                        side.right() <= layout.chat.x,
+                        "{w}x{h}: side panel {:?} is not left of chat {:?}",
                         side,
                         layout.chat
                     );
@@ -135,6 +165,46 @@ mod tests {
                     layout.chat
                 );
             }
+        }
+    }
+
+    /// The input box lines up with the conversation box above it, and the side
+    /// panel runs the whole body height: it is the reason the input pane is
+    /// narrower than the terminal.
+    #[test]
+    fn input_aligns_with_chat_and_panel_spans_the_body() {
+        for (w, h) in [(120, 40), (100, 30), (84, 24), (70, 20)] {
+            let area = Rect::new(0, 0, w, h);
+            let app = seeded_app();
+            let layout = pane_layout(area, app.input_pane_height(input_width(area)));
+            let side = layout.side.expect("panel shown at this size");
+
+            assert_eq!(
+                layout.input.x,
+                layout.chat.x,
+                "{w}x{h}: input {:?} is not under chat {:?}",
+                layout.input,
+                layout.chat
+            );
+            assert_eq!(
+                layout.input.width,
+                layout.chat.width,
+                "{w}x{h}: input {:?} is not as wide as chat {:?}",
+                layout.input,
+                layout.chat
+            );
+            assert_eq!(
+                side.height,
+                layout.chat.height + layout.input.height,
+                "{w}x{h}: panel {:?} does not span chat + input", 
+                side
+            );
+            assert_eq!(
+                side.y,
+                layout.chat.y,
+                "{w}x{h}: panel {:?} does not start with the chat", 
+                side
+            );
         }
     }
 

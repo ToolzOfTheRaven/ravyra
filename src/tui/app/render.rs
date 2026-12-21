@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui::widgets::Block;
 use ratatui::Frame;
 
-use super::layout::pane_layout;
+use super::layout::{input_width, pane_layout};
 use super::model::{ToolStatus, TranscriptItem};
 use super::selection::{apply_selection, visual_line_count};
 use super::App;
@@ -19,7 +19,9 @@ impl App {
             area,
         );
 
-        let layout = pane_layout(area, self.input_pane_height(area.width));
+        // The input box shares the conversation's column, so its wrapped rows
+        // are measured at that narrower width, not the whole terminal.
+        let layout = pane_layout(area, self.input_pane_height(input_width(area)));
 
         let workdir_label = truncate_chars(&self.workdir.display().to_string(), 48);
         widgets::draw_header(
@@ -454,12 +456,12 @@ mod side_panel_geometry {
     /// Every width that shows a panel, not just one guess.
     const PANEL_WIDTHS: std::ops::RangeInclusive<u16> = 84..=220;
 
-    /// The panel plus its gutter, taken from the right edge of a rendered row.
+    /// The panel plus its gutter, taken from the left edge of a rendered row.
     /// Slicing first matters: a `contains` over the whole row would also match
     /// the same word sitting in the chat pane beside it.
     fn panel_columns(row: &str) -> String {
         let chars: Vec<char> = row.chars().collect();
-        chars[chars.len().saturating_sub(34)..].iter().collect()
+        chars.iter().take(34).collect()
     }
 
     #[test]
@@ -479,18 +481,19 @@ mod side_panel_geometry {
             if !panel.iter().any(|strip| strip.contains("route:") && strip.contains("│ │")) {
                 broken.push(format!("{w}x50 panel borders missing or bleeding"));
             }
-            // The panel's own right border must land inside the terminal. The
-            // status bar also ends a row, so check the panel row, not the last.
+            // The panel's own left border must land at the terminal's left edge.
+            // The status bar also starts a row, so check the panel row, not the
+            // first one.
             let label_row = rows
                 .iter()
                 .find(|row| row.contains("route: per-stream"))
                 .cloned()
                 .unwrap_or_default();
             let chars: Vec<char> = label_row.chars().collect();
-            match chars.last() {
+            match chars.first() {
                 Some('│') => {}
                 other => broken.push(format!(
-                    "{w}x50 side panel right border is {other:?}: |{label_row}|"
+                    "{w}x50 side panel left border is {other:?}: |{label_row}|"
                 )),
             }
         }
