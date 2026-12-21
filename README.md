@@ -111,7 +111,7 @@ Kitty graphics, a side panel and full mouse support.
 │ 🍒 PIXY v0.2.0                                       CONTEXT: 31.1% / 131k │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
-│ ⚙ info                   │ │  [Mike] ★ > check the weather?                │
+│ ⚙ info                   │ │  [Alex] ★ > check the weather?                │
 │  Model   qwen4-35b       │ │  [Pixy] 🍒 > of course~                       │
 │  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
 │  Tor     route: de-entry │ │  │ ▸ get_forecast(city=…)                    ││
