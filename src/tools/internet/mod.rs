@@ -419,9 +419,73 @@ fn parse_url(raw: &str) -> Result<Url> {
 /// Each ignored Tor smoke test gets its own Arti home: `--ignored` runs them
 /// in one process, and two clients bootstrapping into the same directory fight
 /// over it. Shared so sibling test modules can use it.
+///
+/// The path is unique per call and the directory is removed on drop, so a run
+/// that timed out or died mid-bootstrap cannot leave a half-written consensus
+/// behind to poison every later one.
 #[cfg(test)]
-fn tor_smoke_home(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("pixy-tor-smoke-{tag}"))
+struct SmokeHome {
+    path: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl SmokeHome {
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(test)]
+impl Drop for SmokeHome {
+    fn drop(&mut self) {
+        // A destructor has nowhere to report to: a home that cannot be removed
+        // is stale state on the next run, not a failed assertion.
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+fn tor_smoke_home(tag: &str) -> SmokeHome {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let turn = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "pixy-tor-smoke-{tag}-{}-{turn}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).expect("creating the Tor smoke home");
+    SmokeHome { path }
+}
+
+#[cfg(test)]
+mod tor_smoke_home_tests {
+    use super::tor_smoke_home;
+
+    /// Same tag, two calls: the paths must still differ. Reusing one directory
+    /// is what made the smoke tests fight over the consensus in the first place.
+    #[test]
+    fn two_homes_for_one_tag_never_share_a_path() {
+        let first = tor_smoke_home("fetch");
+        let second = tor_smoke_home("fetch");
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().is_dir(), "home was not created on disk");
+        assert!(second.path().is_dir(), "home was not created on disk");
+    }
+
+    /// Dropping the home takes its state with it, so a killed run leaves nothing
+    /// for the next one to trip over.
+    #[test]
+    fn dropping_a_home_removes_it_from_disk() {
+        let home = tor_smoke_home("cleanup");
+        let path = home.path().to_path_buf();
+        std::fs::create_dir_all(path.join("tor-state")).unwrap();
+        std::fs::write(path.join("tor-state/consensus"), "partial").unwrap();
+        drop(home);
+        assert!(
+            !path.exists(),
+            "smoke home outlived its test: {}",
+            path.display()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -482,8 +546,7 @@ mod tests {
     #[ignore]
     async fn live_tor_fetch_smoke() {
         let home = tor_smoke_home("fetch");
-        std::fs::create_dir_all(&home).unwrap();
-        let client = tor::bootstrap(&home).await.expect("bootstrap tor");
+        let client = tor::bootstrap(home.path()).await.expect("bootstrap tor");
         let url = Url::parse("https://example.com/").unwrap();
         let report = page::fetch_page(&client, url, 60, 512 * 1024)
             .await
@@ -504,8 +567,7 @@ mod circuit_rotation_tests {
     #[ignore]
     async fn a_rotated_circuit_is_a_different_client_and_still_reaches_the_network() {
         let home = tor_smoke_home("rotation");
-        std::fs::create_dir_all(&home).unwrap();
-        let client = tor::bootstrap(&home).await.expect("bootstrap tor");
+        let client = tor::bootstrap(home.path()).await.expect("bootstrap tor");
         let before = tor::rotations();
 
         let rotated = tor::isolated(&client);
