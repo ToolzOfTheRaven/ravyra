@@ -641,7 +641,10 @@ mod tests {
         );
         // Untouched fields still come from the default profile.
         assert!(
-            prompt.contains(&format!("You look {}.", crate::persona::default_profile().appearance.unwrap())),
+            prompt.contains(&format!(
+                "You look {}.",
+                crate::persona::default_profile().appearance.unwrap()
+            )),
             "unset fields keep their default"
         );
     }
@@ -736,7 +739,12 @@ mod tests {
         let defaults = crate::persona::default_profile();
         let behavior = defaults.behavior.clone().unwrap();
         assert!(
-            prompt.contains(&format!("You are still Pixy — a {} year old {} from {}.", defaults.age.unwrap(), defaults.gender.unwrap(), defaults.location.unwrap())),
+            prompt.contains(&format!(
+                "You are still Pixy — a {} year old {} from {}.",
+                defaults.age.unwrap(),
+                defaults.gender.unwrap(),
+                defaults.location.unwrap()
+            )),
             "{prompt}"
         );
         assert!(
@@ -1019,12 +1027,10 @@ mod tests {
         // The default profile carries a behavior, so the register quotes it —
         // the plain-word mandate still follows it exactly once.
         assert!(
-            prompt.contains(
-                &format!(
-                    "Your register is {}: use its vocabulary",
-                    crate::persona::default_profile().behavior.unwrap()
-                )
-            ),
+            prompt.contains(&format!(
+                "Your register is {}: use its vocabulary",
+                crate::persona::default_profile().behavior.unwrap()
+            )),
             "the configured register is quoted"
         );
         assert!(prompt.contains("at most one emoji"));

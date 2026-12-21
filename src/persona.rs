@@ -139,12 +139,18 @@ impl Persona {
                 .map(str::to_string),
             location: or_default(configured.location.as_deref(), defaults.location.as_deref())
                 .map(str::to_string),
-            appearance: or_default(configured.appearance.as_deref(), defaults.appearance.as_deref())
-                .map(str::to_string),
+            appearance: or_default(
+                configured.appearance.as_deref(),
+                defaults.appearance.as_deref(),
+            )
+            .map(str::to_string),
             behavior: or_default(configured.behavior.as_deref(), defaults.behavior.as_deref())
                 .map(str::to_string),
-            interests: or_default(configured.interests.as_deref(), defaults.interests.as_deref())
-                .map(str::to_string),
+            interests: or_default(
+                configured.interests.as_deref(),
+                defaults.interests.as_deref(),
+            )
+            .map(str::to_string),
             wants: or_default(configured.wants.as_deref(), defaults.wants.as_deref())
                 .map(str::to_string),
         }
@@ -324,8 +330,14 @@ mod tests {
         let dir = temp_home("unconfigured");
         Persona::default().save(&dir).unwrap();
         let text = std::fs::read_to_string(persona_path(&dir)).unwrap();
-        assert!(!text.contains("China"), "no default location written: {text}");
-        assert!(!text.contains("flirty"), "no default behavior written: {text}");
+        assert!(
+            !text.contains("China"),
+            "no default location written: {text}"
+        );
+        assert!(
+            !text.contains("flirty"),
+            "no default behavior written: {text}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
