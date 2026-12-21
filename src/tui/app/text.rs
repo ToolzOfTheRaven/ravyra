@@ -4,20 +4,12 @@ use crate::tui::chrome::glyphs;
 use crate::tui::chrome::theme;
 use ratatui::text::Span;
 use serde_json::Value;
-use std::path::Path;
 /// "[Pixy] ♥ > " transcript label spans — rose identity for my messages.
 pub(super) fn pixy_label_spans() -> Vec<Span<'static>> {
     vec![
         Span::styled(format!("[Pixy] {}", glyphs::heart()), theme::pixy_label()),
         Span::styled(" > ", theme::tool_text()),
     ]
-}
-
-/// Last two path segments — enough context for the status bar.
-pub(super) fn cwd_label(workdir: &Path) -> String {
-    let text = workdir.display().to_string();
-    let parts: Vec<&str> = text.split('/').collect();
-    parts[parts.len().saturating_sub(2)..].join("/")
 }
 
 /// Extract plain text from a message content value (string or multimodal parts).
