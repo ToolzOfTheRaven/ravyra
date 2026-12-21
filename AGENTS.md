@@ -125,7 +125,7 @@ Enter persists the selection as `Settings.theme` in `settings.yaml`, Esc
 restores the original. Direct shortcuts (`/model list`, `/model set <name>`,
 `/themes Blue`) still work. Dialogs live in `src/ui/settings_dialog.rs`.
 
-**Context window discovery:** at TUI startup, `tui.rs` calls
+**Context window discovery:** at TUI startup, `tui/startup.rs` calls
 `LlmClient::fetch_context_window()`, which does a best-effort
 `GET {base_url}/models` (short timeout) and parses the first hit among
 `/context_length`, `/max_model_len`, `/max_context_length`, `/meta/n_ctx`,
@@ -188,9 +188,17 @@ src/
                 hysteresis policy from the context window, L1 TOOL_RESULT
                 tombstones, 8-section anchored summary with sticky
                 carry-forward, archive-first + journal, graceful fallback
-  tui.rs        terminal lifecycle (panic hook!), event loop, worker channels,
-                queue flush (App.queue → worker once the agent goes idle),
-                ~30 fps dirty-flag tick, Esc cancel
+  tui/
+    mod.rs      run_tui orchestration: alt screen → onboarding → loop →
+                restore, plus the shared event-poll interval
+    terminal.rs terminal device: setup/restore pairing, mouse + paste capture,
+                panic hook (the backstop that restores on unwind)
+    onboarding.rs first-run persona gate (two-page form before the chat opens)
+    startup.rs  server probes (context window, vision capability), session
+                seeding, worker spawn — order is load-bearing
+    bridge.rs   Worker: command send, cancel flag, bounded shutdown, event and
+                diagnostic drains, pure `dispatch()`, `start_turn()`
+    event_loop.rs the render loop: drain → queue flush → draw → poll input
   ui/
     app.rs      App state, UiEvent enum, agent state machine, keyboard/mouse
                 routing, chat-view assembly, slash-command palette, session
@@ -471,7 +479,7 @@ aspirational.
 
 ### 1. Frame & terminal lifecycle
 - MUST run in alternate screen + raw mode; restore the terminal on exit, panic
-  and Ctrl-C (panic hook in `tui.rs`, crossterm).
+  and Ctrl-C (panic hook in `tui/terminal.rs`, crossterm).
 - Render on demand (dirty flag + events), not per event; handle resize and
   reflow cached layouts; keep frames under ~16 ms — the tick targets ~30 fps.
 
@@ -596,7 +604,7 @@ aspirational.
 - **Modules**: every `.rs` file starts with a `//!` doc comment saying what it
   is; public items get a `///` doc comment.
 - **TUI safety**: `ratatui::init()` / `ratatui::restore()` must stay paired, and
-  the panic hook in `tui.rs` restores the terminal before any panic escapes.
+  the panic hook in `tui/terminal.rs` restores the terminal before any panic escapes.
   Don't spawn threads that write to stdout inside the TUI.
 - **Threading**: the TUI event loop and the agent worker communicate exclusively
   through `mpsc` channels (`WorkerCommand` in, `UiEvent` out). Don't share state.
