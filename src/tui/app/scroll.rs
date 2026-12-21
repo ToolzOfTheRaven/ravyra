@@ -366,3 +366,112 @@ mod resize_tests {
         );
     }
 }
+
+/// The everyday case: the user scrolls up to read something while the model
+/// keeps streaming. The view must stay where they put it, and the pill must
+/// say new output is waiting.
+#[cfg(test)]
+mod streaming_while_scrolled_up {
+    use crate::tui::app::model::{TranscriptItem, UiEvent};
+    use crate::tui::app::testkit::*;
+    use crate::tui::app::App;
+    use crossterm::event::KeyCode;
+
+    fn long_transcript_app() -> App {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        for i in 0..60 {
+            app.transcript.push(TranscriptItem::Assistant {
+                content: format!("paragraph {i} long enough to wrap over the pane width"),
+                cancelled: false,
+            });
+        }
+        app
+    }
+
+    /// Streaming output while scrolled up must not yank the view to the tail.
+    /// Losing your place mid-read is the single most annoying thing a chat TUI
+    /// can do, and the pill is the promise that it will not.
+    #[test]
+    fn streaming_output_does_not_steal_the_view_from_a_reader() {
+        let mut app = long_transcript_app();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        for _ in 0..50 {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                break;
+            }
+        }
+        app.begin_turn();
+        // Scroll up to read something.
+        app.handle_key(key(KeyCode::PageUp));
+        for _ in 0..50 {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                break;
+            }
+        }
+        assert!(
+            !app.auto_scroll,
+            "a manual scroll-up must turn auto-follow off"
+        );
+        let held = app.view_scroll;
+
+        // Output keeps arriving.
+        for i in 0..20 {
+            app.apply_event(UiEvent::Delta(format!("streamed chunk {i} ")));
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+        }
+        assert_eq!(
+            app.view_scroll, held,
+            "streaming moved the view out from under the reader"
+        );
+        assert!(
+            app.new_output,
+            "the follow pill must announce output arriving above"
+        );
+
+        // Scrolling back to the tail re-enables following.
+        app.handle_key(key(KeyCode::End));
+        for _ in 0..50 {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                break;
+            }
+        }
+        assert_eq!(app.view_scroll, app.max_scroll, "End must reach the tail");
+        assert!(app.auto_scroll, "reaching the tail resumes auto-follow");
+        assert!(!app.new_output, "the pill clears once caught up");
+    }
+
+    /// Auto-follow while streaming must pin to the tail every frame: a reader
+    /// who never scrolled up must never see the view fall behind.
+    #[test]
+    fn auto_follow_never_falls_behind_the_streaming_tail() {
+        let mut app = long_transcript_app();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        for _ in 0..50 {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                break;
+            }
+        }
+        app.begin_turn();
+        for i in 0..30 {
+            app.apply_event(UiEvent::Delta(format!("chunk {i} ")));
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            assert_eq!(
+                app.view_scroll, app.max_scroll,
+                "auto-follow fell behind after chunk {i}"
+            );
+        }
+    }
+}
