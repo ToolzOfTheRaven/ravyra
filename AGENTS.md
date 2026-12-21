@@ -300,9 +300,20 @@ home dir and trims trailing `/` from `base_url`. Don't bypass it.
 system prompt. **Identity has no defaults**: an unset field is omitted, never
 replaced by a hardcoded fallback — a default there would be an identity the
 user never chose, and it silently contradicts the configured profile. The name
-is the floor; with an empty profile the prompt says only "You ARE Pixy." Never
-write a name, age, place or occupation into source or tests; fixtures use
-synthetic values.
+is the floor; with an empty profile the prompt says only "You ARE Pixy."
+
+**The user's name never appears in this repository — never, in any file.** No
+name, age, place, occupation, email, handle or any other identifying detail of
+the user, in source, tests, fixtures, comments, doc examples, sketches,
+commit messages or docs. This is absolute, not a guideline: the name is
+private data, and a repo is public by default. Test fixtures use synthetic
+placeholders (`Alex`, `test-user`, `alice`) that carry no information about
+anyone who ever ran the harness. A real name in a fixture is a leak even when
+it looks harmless, because it is the one string that identifies a person and it
+travels with every clone and fork. If a doc sketch needs a name, write a
+placeholder. If you find yourself typing a real one, stop and substitute — and
+if you find one already committed, remove it and treat it as a leak to report,
+not a typo to fix quietly.
 
 On the first TUI start with a missing name or `setup_done: false`,
 `tui/onboarding.rs` pops the two-page form in `tui/dialogs/persona.rs`
@@ -610,7 +621,7 @@ aspirational items.
 │ 🍒 PIXY v0.2.0                                                         │
 ╰────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
-│  ⚙ info                  │ │  [Mike] ★ > check the weather?                │
+│  ⚙ info                  │ │  [Alex] ★ > check the weather?                │
 │  Model   name: qwen4-35b │ │  [Pixy] 🍒 > of course~ ♡                     │
 │  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
 │  Tor     route: de-entry │ │  │ ▸ get_forecast(city="Neo-Tokyo")          ││
@@ -633,6 +644,10 @@ ANSI), **aider** (input editing, diffs).
 
 ## Conventions
 
+- **The user's name never appears in this repository.** Source, tests, fixtures,
+  comments, doc examples, layout sketches, commit messages — none of them.
+  Fixtures use synthetic placeholders (`Alex`, `test-user`, `alice`). See the
+  rule under *Files under `~/.pixy/`* for why it is absolute.
 - **Errors**: `anyhow::Result` with `.context(...)` at every fallible boundary.
   Never `unwrap()` on I/O or network paths.
 - **JSON**: dynamic data is `serde_json::Value` built with `json!{}`; typed

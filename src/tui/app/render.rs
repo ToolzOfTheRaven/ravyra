@@ -172,15 +172,18 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         crate::tools::internet::set_bootstrap_state("bootstrapped (embedded Arti)", true);
         let mut app = seeded_app();
-        app.user_name = "Mike".to_string();
+        // Synthetic name, never a real one: fixtures must not carry the name of
+        // whoever ran the session (AGENTS.md — the user's name never appears in
+        // the repository).
+        app.user_name = "Alex".to_string();
         let joined = render_rows_at(&mut app, 80, 24).join("\n");
 
         assert!(
-            joined.contains(&format!("[Mike] {} > ", glyphs::star())),
+            joined.contains(&format!("[Alex] {} > ", glyphs::star())),
             "transcript row must carry the user's name"
         );
         assert!(
-            joined.contains(&format!("{} Mike ", glyphs::star())),
+            joined.contains(&format!("{} Alex ", glyphs::star())),
             "input pane title must carry the user's name"
         );
         assert!(
@@ -257,7 +260,7 @@ mod tests {
             "hey pixy can you look at your own tui?".to_string(),
         ));
         app.transcript.push(TranscriptItem::Assistant {
-            content: "Of course, Mike. Let me **read** my own reflection and\n\n- check the layout\n- find the bugs\n\n`cargo test` is green, so let's dig deeper."
+            content: "Of course. Let me **read** my own reflection and\n\n- check the layout\n- find the bugs\n\n`cargo test` is green, so let's dig deeper."
                 .to_string(),
             cancelled: false,
         });

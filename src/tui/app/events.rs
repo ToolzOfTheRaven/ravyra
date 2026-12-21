@@ -91,7 +91,7 @@ impl App {
                 // reports in anyway. Recording its output is right; reviving the
                 // turn is not — `stop_now` deliberately cleared the spinner and
                 // put the session in `Cancelled`, and flipping back to `Thinking`
-                // would light the spinner on a session Mike just stopped.
+                // would light the spinner on a session the user just stopped.
                 if !self.cancel_pending {
                     self.state = AgentState::Thinking;
                 }
