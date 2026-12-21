@@ -8,7 +8,7 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-716_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Tests](https://img.shields.io/badge/tests-764_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-pixy)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
@@ -108,16 +108,16 @@ Kitty graphics, a side panel and full mouse support.
 
 ```
 ╭────────────────────────────────────────────────────────────────────────────╮
-│ ♡ PIXY v0.2.0                                        CONTEXT: 31.1% / 131k │
+│ 🍒 PIXY v0.2.0                                       CONTEXT: 31.1% / 131k │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
 │ ⚙ info                   │ │  [Mike] ★ > check the weather?                │
-│  Model   qwen4-35b       │ │  [Pixy] ♥ > of course~                        │
+│  Model   qwen4-35b       │ │  [Pixy] 🍒 > of course~                       │
 │  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
 │  Tor     route: de-entry │ │  │ ▸ get_forecast(city=…)                    ││
 │  session 42 msgs         │ │  │ ✔ 22°C, sunny                             ││
 │                          │ │  └───────────────────────────────────────────┘│
-│                          │ │  [Pixy] ♥ > all done~ ♡                       │
+│                          │ │  [Pixy] 🍒 > all done~ ♡                      │
 ╰──────────────────────────╯ ╰───────────────────────────────────────────────╯
                              ╭───────────────────────────────────────────────╮
                              │ ★ > _                                         │
@@ -270,9 +270,14 @@ Everything persists under `~/.pixy/`:
 | `PIXY_PRICE_PER_M` | $/1M tokens for the cost readout |
 | `PIXY_CONTEXT_WINDOW` | explicit override for auto-discovery |
 
-Five themes, persisted in `settings.yaml`: **Cherry** *(default)*, Purple,
-Green, Blue, Orange. Every color flows through one `tint()` so light variants
-and the ANSI-16 fallback stay in sync.
+Five themes, persisted in `settings.yaml`: **Cherry** *(default)*, **Dracula**,
+**Forest**, **Ocean**, **Orange**. Every color flows through one `tint()` so
+light variants and the ANSI-16 fallback stay in sync.
+
+Each theme also owns its own **identity mark** — 🍒 🦇 🌲 🐟 🍊 — drawn in the
+header, the status bar and every one of my transcript labels, so switching theme
+changes the mark everywhere at once. `/themes` previews each row with its own
+symbol, and terminals without emoji get plain-ASCII stand-ins.
 
 </details>
 
@@ -346,7 +351,7 @@ Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
 
 ```sh
 cargo build            # debug
-cargo test             # 716 inline unit tests
+cargo test             # 764 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
@@ -356,7 +361,7 @@ Six are `#[ignore]`d because they need a live inference server, a real Tor
 bootstrap, or they write demo audio into `target/demo-sounds` for listening.
 
 ```sh
-find src -name '*.rs' | xargs wc -l | tail -1   # ~44,300 lines
+find src -name '*.rs' | xargs wc -l | tail -1   # ~46,400 lines
 ```
 
 ---

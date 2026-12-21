@@ -181,14 +181,15 @@ src/
                    mouse, selection, scroll, palette, commands, events, turn,
                    sessions, images, clipboard, git, status, overlay, editing,
                    model, text, testkit
-    chrome/        theme.rs (Cherry default), glyphs.rs (ASCII fallback), widgets.rs
+    chrome/        theme.rs (5 themes + their symbols), glyphs.rs (ASCII
+                   fallback), widgets.rs
     dialogs/       settings.rs (/model /persona /themes /sessions), preview.rs
                    (Ctrl+O full-file), persona.rs (two-page form)
     render/        markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
 
-~44,300 lines of Rust including inline tests. The bulk is `tools/` (~19,400 —
-`internet` alone is ~5,100), then `tui/app/` (~5,600), then `agent/` (~3,200).
+~46,400 lines of Rust including inline tests. The bulk is `tools/` (~19,500 —
+`internet` alone is ~5,200), then `tui/app/` (~7,000), then `agent/` (~3,300).
 Run the recount command above before quoting a number.
 
 ### Data flow
@@ -585,12 +586,19 @@ aspirational items.
 - MUST ship a themeable palette honoring `NO_COLOR` and a 16-color fallback. All
   colors live in `tui/chrome/theme.rs`, all glyphs in `tui/chrome/glyphs.rs`.
 - Five selectable themes persisted in `settings.yaml`: `Cherry` (default, warm
-  candlelit gothic), `Purple`, `Green`, `Blue`, `Orange`. Every color must flow
+  candlelit gothic), `Dracula`, `Forest`, `Ocean`, `Orange`. Every color must flow
   through `tint()` so light variants and the ANSI-16 fallback stay in sync.
+- Each theme owns an **identity mark** (`ThemeName::symbol()`: 🍒 🦇 🌲 🐟 🍊) and
+  every identity chip draws `glyphs::mark()` — header, status bar and transcript
+  labels — so switching theme changes the mark everywhere at once. The theme
+  picker introduces each row with its own symbol, and `symbol_ascii()` stands in
+  for terminals without emoji. The pre-rename names (`Purple`, `Green`, `Blue`)
+  stay as aliases in `from_name`, so a `settings.yaml` written by an older build
+  resolves instead of falling back to the default.
 - Slim header bar above the chat pane; model/context info lives in the left
   side panel on wide layouts.
-- Label transcript roles inline (`[<user name>] ★ >`, `[Pixy] ♥ >`) and give the
-  input pane a `★ <user name>` title. The user's label is the name from
+- Label transcript roles inline (`[<user name>] ★ >`, `[Pixy] <theme symbol> >`)
+  and give the input pane a `★ <user name>` title. The user's label is the name from
   `persona.yaml` (`Persona::display_name()`), never an anonymous `[USER]` slot;
   `App::user_name` is the single source it renders from.
 - MUST NOT encode meaning in color alone (accessibility).
@@ -599,16 +607,16 @@ aspirational items.
 
 ```
 ╭────────────────────────────────────────────────────────────────────────╮
-│ ♡ PIXY v0.2.0                                                         │
+│ 🍒 PIXY v0.2.0                                                         │
 ╰────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
 │  ⚙ info                  │ │  [Mike] ★ > check the weather?                │
-│  Model   name: qwen4-35b │ │  [Pixy] ♥ > of course~ ♡                      │
+│  Model   name: qwen4-35b │ │  [Pixy] 🍒 > of course~ ♡                     │
 │  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
 │  Tor     route: de-entry │ │  │ ▸ get_forecast(city="Neo-Tokyo")          ││
 │                          │ │  │ ✔ 22°C, sunny                             ││
 │                          │ │  └───────────────────────────────────────────┘│
-│                          │ │  [Pixy] ♥ > all done~ ♡                       │
+│                          │ │  [Pixy] 🍒 > all done~ ♡                      │
 ╰──────────────────────────╯ ╰───────────────────────────────────────────────╯
                              ╭───────────────────────────────────────────────╮
                              │ ★ > _                                         │
@@ -644,6 +652,11 @@ ANSI), **aider** (input editing, diffs).
 - **Styling**: all colors in `tui/chrome/theme.rs` (accessor fns only — the raw
   consts are private), all glyphs in `tui/chrome/glyphs.rs`. Widgets and app code
   must not hardcode colors or Unicode glyphs.
+- **Measure display width, never `chars().count()`** (`unicode_width`). Identity
+  marks are emoji and occupy two cells, so a `chars().count()` on a line holding
+  one under-measures it and lets whatever sits beside it slide underneath.
+  Anything that sizes a string it is about to lay out goes through
+  `UnicodeWidthStr`.
 - **Path resolution has ONE owner**: `ToolContext::resolve_file_path` (joined
   onto the *persistent bash cwd*, then confined to the workdir). Never re-implement
   it. `agent/diff.rs` used to join against `config.workdir` with no confinement,
@@ -664,7 +677,7 @@ ANSI), **aider** (input editing, diffs).
 - **Dialogs**: split a modal into a pure `handle_key` state machine and a `draw`
   fn, so the event loop stays thin. `dialogs/settings.rs` and
   `dialogs/preview.rs` mirror `dialogs/persona.rs`.
-- Keep functions small and single-purpose. The harness is ~44,300 lines; resist
+- Keep functions small and single-purpose. The harness is ~46,400 lines; resist
   bloat — new capabilities fit the existing module boundaries or create a new
   one. The last three commits were all splits (`tui.rs` → modules,
   `app.rs` → 24 modules, `agent.rs` → 10 modules); a new 2000-line file is a
@@ -732,7 +745,20 @@ ANSI), **aider** (input editing, diffs).
   startup. Don't "simplify" that back.
 - **An unknown theme name is reported, not swallowed.** `set_theme_name` returns
   `None` for a typo and `main.rs` notes it with the valid names. The fallback
-  still happens (a wrong name must not stop the program).
+  still happens (a wrong name must not stop the program). The `/themes` error
+  lists its choices through `theme::all_names()`, derived from the enum — a
+  rename that forgets a hand-written list would offer a name that no longer
+  exists.
+- **A wide symbol owns two buffer cells, and the second is a phantom.**
+  `Buffer::set_stringn` resets the cell after a wide symbol and ratatui's diff
+  skips it, so the terminal never draws it — the glyph itself covers both cells.
+  Reading the raw grid therefore counts that cell as *unpainted background* and
+  as a *phantom space* in row text, and its index in a row string no longer
+  equals its column. Every test grid view goes through `testkit::rendered_symbols`
+  (which skips continuations); column-sensitive assertions use
+  `testkit::render_cells_at` and match on a cell's own `x`. This bit twice: the
+  background-coverage check and the border-inset check both read the grid
+  directly before.
 
 ## Known gaps / roadmap ideas
 
@@ -752,11 +778,11 @@ In rough priority order:
 
 Done since the first draft of this file: Esc cancel with partial output kept,
 the gothic theme family + side-panel chrome, five selectable themes persisted in
-`settings.yaml`, distinct `THINKING` blocks, local `models.yaml` config, context
-window auto-discovery, cell-accurate wrapping, the slash-command palette +
-`@path` completion, tool diffs, the Ctrl+O full-file preview overlay, mouse-drag
-selection with clipboard copy, workdir-scoped sessions + the `/sessions` resume
-picker, Kitty inline images, the `journal` tool, the `sound` tool (synthesis,
-mix, sequence), the `internet` video action over a SOCKS relay, the 716-test
-inline suite, and the layered compaction pipeline with the 10-section anchored
-summary.
+`settings.yaml` each with its own identity mark, distinct `THINKING` blocks,
+local `models.yaml` config, context window auto-discovery, cell-accurate
+wrapping, the slash-command palette + `@path` completion, tool diffs, the
+Ctrl+O full-file preview overlay, mouse-drag selection with clipboard copy,
+workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
+the `journal` tool, the `sound` tool (synthesis, mix, sequence), the `internet`
+video action over a SOCKS relay, the 764-test inline suite, and the layered
+compaction pipeline with the 10-section anchored summary.
