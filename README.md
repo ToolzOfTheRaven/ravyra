@@ -148,6 +148,11 @@ Mouse: wheel scrolls the transcript (or an open overlay), click toggles a card,
 drag selects and copies to the clipboard. Shift-held drags pass through so native
 terminal selection keeps working.
 
+File edits render as an old/new preview. The "before" side is captured *before*
+the tool runs and resolved against the same working directory the tool writes to,
+so what you review is the file that actually changed — including after a `cd`.
+Paths outside the working directory get no preview rather than an unconfined read.
+
 </details>
 
 <details>

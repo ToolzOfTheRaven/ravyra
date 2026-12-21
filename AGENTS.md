@@ -147,7 +147,8 @@ src/
     prompt.rs      init_session(): system message assembly
     one_shot.rs    Buffered single-message conversation
     internet.rs    Tor bootstrap + the online/offline decision
-    diff.rs        Old/new edit previews for tool cards
+    diff.rs        Old/new edit previews (neutral `EditPreview`; resolves
+                   paths through `ToolContext::resolve_file_path`)
     attach.rs      @path parsing and image attachment resolution
     vision.rs      Image payloads, MIME sniffing, multimodal messages
     summarize.rs   Short human-readable tool result descriptions
@@ -626,9 +627,23 @@ ANSI), **aider** (input editing, diffs).
 - **Styling**: all colors in `tui/chrome/theme.rs` (accessor fns only — the raw
   consts are private), all glyphs in `tui/chrome/glyphs.rs`. Widgets and app code
   must not hardcode colors or Unicode glyphs.
+- **Path resolution has ONE owner**: `ToolContext::resolve_file_path` (joined
+  onto the *persistent bash cwd*, then confined to the workdir). Never re-implement
+  it. `agent/diff.rs` used to join against `config.workdir` with no confinement,
+  which meant the diff preview read a different file than the tool wrote whenever
+  the model had `cd`'d, and read absolute paths outside the workdir. A second
+  resolver is a second set of bugs — call the owner.
+- **Layering**: `agent/` may import `tui::app` only at the event boundary (the
+  worker builds `UiEvent`s). Anything in `agent/` that produces data for the UI
+  returns a neutral type and lets the worker map it — `diff.rs` returns
+  `EditPreview`, the worker maps it to `ToolDiff`. A core module that names a
+  widget type is a core module pointed the wrong way.
 - **Tests**: inline in the module they cover. Pure functions (tool-call
   extraction, context parsing, cell-width wrapping, pane geometry, dialog state
-  machines) are the easy wins — test them when you touch them.
+  machines) are the easy wins — test them when you touch them. A guard test must
+  fail on the bug it guards: revert the fix and watch it go red, or it is
+  decoration. (`diff.rs`'s confinement test passed against the buggy code at first
+  because the outside file didn't exist — the read failed for an unrelated reason.)
 - **Dialogs**: split a modal into a pure `handle_key` state machine and a `draw`
   fn, so the event loop stays thin. `dialogs/settings.rs` and
   `dialogs/preview.rs` mirror `dialogs/persona.rs`.

@@ -1,10 +1,14 @@
-//! Old/new edit previews for the TUI.
+//! Old/new edit previews captured around a file mutation.
+//!
+//! Deliberately free of any `tui::` import: this module hands back a neutral
+//! [`EditPreview`] and the worker maps it onto the UI type at the event
+//! boundary. Capturing pre-edit content needs `ToolContext`, so this belongs
+//! to the agent layer — but it must not know what renders it.
 use std::io::Read as _;
 
 use serde_json::Value;
 
-use crate::config::Config;
-use crate::tui::app::ToolDiff;
+use crate::tools::ToolContext;
 
 /// Old/new text of a file edit/write, for diff rendering in the TUI.
 /// For edits this shows the actual replacement (old_string -> new_string).
@@ -29,7 +33,14 @@ pub(crate) fn cap_diff_text(text: &str) -> String {
     )
 }
 
-pub(crate) fn build_diff(call: &Value, previous_content: Option<String>) -> Option<ToolDiff> {
+/// Old/new text of one file mutation, independent of any UI representation.
+pub(crate) struct EditPreview {
+    pub path: String,
+    pub old: String,
+    pub new: String,
+}
+
+pub(crate) fn build_preview(call: &Value, previous_content: Option<String>) -> Option<EditPreview> {
     let tool = call["tool"].as_str()?;
     if !matches!(tool, "edit" | "write") {
         return None;
@@ -63,7 +74,7 @@ pub(crate) fn build_diff(call: &Value, previous_content: Option<String>) -> Opti
         ),
         _ => return None,
     };
-    Some(ToolDiff {
+    Some(EditPreview {
         path,
         old: cap_diff_text(&old),
         new: cap_diff_text(&new),
@@ -71,13 +82,15 @@ pub(crate) fn build_diff(call: &Value, previous_content: Option<String>) -> Opti
 }
 
 /// Read a file's current content before a mutation tool runs (best-effort).
-pub(crate) fn pre_edit_content(config: &Config, call: &Value) -> Option<String> {
+///
+/// Resolution goes through `ToolContext::resolve_file_path`, the same code the
+/// file tools use: relative paths follow the *persistent bash cwd*, and the
+/// result is confined to the workdir. Resolving against `config.workdir` here
+/// made the preview read a different file than the tool wrote whenever the
+/// model had `cd`'d earlier, and read absolute paths with no confinement at all.
+pub(crate) fn pre_edit_content(tools: &ToolContext, call: &Value) -> Option<String> {
     let raw_path = call["file_path"].as_str()?;
-    let path = if std::path::Path::new(raw_path).is_absolute() {
-        std::path::PathBuf::from(raw_path)
-    } else {
-        config.workdir.join(raw_path)
-    };
+    let path = tools.resolve_file_path(raw_path).ok()?;
     // Review (Low): read at most DIFF_CONTENT_CAP + 1 bytes so a huge file
     // can't be fully buffered just to build a diff preview.
     let file = std::fs::File::open(path).ok()?;
@@ -96,6 +109,7 @@ pub(crate) fn pre_edit_content(config: &Config, call: &Value) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::testutil::tool_call;
 
     #[test]
     fn cap_diff_text_truncates_at_char_boundary() {
@@ -109,5 +123,59 @@ mod tests {
         let head = capped.split("\n[... diff").next().unwrap();
         assert!(head.len() <= DIFF_CONTENT_CAP);
         assert!(head.len().is_multiple_of(2)); // no split multi-byte char
+    }
+
+    /// The preview must read the file the tool will actually write: relative
+    /// paths follow the persistent bash cwd, not the process workdir. Resolving
+    /// against `config.workdir` here showed the old content of a *different*
+    /// file whenever the model had `cd`'d earlier.
+    #[test]
+    fn pre_edit_content_follows_the_persistent_cwd() {
+        let (config, dir) = crate::agent::testutil::temp_config();
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("a.txt"), "from-nested").unwrap();
+        // Same relative name, different content at the workdir root.
+        std::fs::write(dir.join("a.txt"), "from-workdir").unwrap();
+
+        let mut tools = ToolContext::new(config);
+        tools.cwd = nested;
+
+        let call = tool_call("edit", "a.txt");
+        assert_eq!(
+            pre_edit_content(&tools, &call).as_deref(),
+            Some("from-nested")
+        );
+    }
+
+    /// The preview is best-effort and unconfined reads are not acceptable: a
+    /// hallucinated absolute path outside the workdir yields no preview rather
+    /// than silently buffering a system file.
+    ///
+    /// The outside file *exists* on purpose. With a missing file the read fails
+    /// for an unrelated reason and the assertion passes no matter what, which
+    /// is exactly how the first version of this test proved nothing.
+    #[test]
+    fn pre_edit_content_refuses_paths_outside_the_workdir() {
+        let (config, _dir) = crate::agent::testutil::temp_config();
+        let tools = ToolContext::new(config);
+
+        // A real, readable file that lives outside the workdir.
+        let outside = std::env::temp_dir().join(format!(
+            "pixy-diff-outside-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&outside, "secret-content").unwrap();
+
+        let call = tool_call("write", &outside.to_string_lossy());
+
+        // Confined: no preview, and the content never reaches us.
+        assert_eq!(pre_edit_content(&tools, &call), None);
+
+        std::fs::remove_file(&outside).ok();
     }
 }
