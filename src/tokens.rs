@@ -250,15 +250,26 @@ fn is_accented_latin(code: u32) -> bool {
         || (0x0370..=0x03FF).contains(&code) // Greek and Coptic
 }
 
-/// Estimate tokens in `text` with explicit weights.
+/// Raw character-class weight of `text`, in thousandths of a token.
 ///
-/// Rounds up: a partial token still occupies the window.
-pub fn estimate_with(weights: ClassWeights, text: &str) -> usize {
+/// The un-rounded counterpart of [`estimate_with`], and the only correct way to
+/// cost a *fragment* of a longer text. [`estimate_with`] rounds up, so summing
+/// its results per chunk charges a whole token for every partial one: a stream
+/// delivered as 500 two-character chunks would report ~500 tokens instead of
+/// ~50. Sum the raw weight and divide once, at the end.
+pub fn weight_sum(weights: ClassWeights, text: &str) -> u64 {
     let mut weighted = 0u64;
     for character in text.chars() {
         weighted += u64::from(weights.weight_of(character));
     }
-    weighted.div_ceil(1_000) as usize
+    weighted
+}
+
+/// Estimate tokens in `text` with explicit weights.
+///
+/// Rounds up: a partial token still occupies the window.
+pub fn estimate_with(weights: ClassWeights, text: &str) -> usize {
+    weight_sum(weights, text).div_ceil(1_000) as usize
 }
 
 /// Estimate tokens in `text` with the default profile's weights.
@@ -439,6 +450,36 @@ pub fn parse_prompt_tokens(usage: &serde_json::Value) -> Option<usize> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The reason `weight_sum` exists: per-chunk rounding inflates a stream.
+    /// A reply cut into small chunks must cost the same as the same reply whole.
+    #[test]
+    fn summing_raw_weight_over_fragments_matches_estimating_the_whole_text() {
+        let text = "the quick brown fox jumps over the lazy dog".repeat(12);
+        let whole = estimate_with(GENERIC, &text);
+
+        // One character per chunk: the worst case for per-chunk rounding.
+        let per_character: u64 = text
+            .chars()
+            .map(|c| weight_sum(GENERIC, &c.to_string()))
+            .sum();
+        assert_eq!(
+            per_character.div_ceil(1_000) as usize,
+            whole,
+            "raw weight must be additive across fragments"
+        );
+
+        // And the naive approach it replaces is demonstrably wrong here.
+        let naive: usize = text
+            .chars()
+            .map(|c| estimate_with(GENERIC, &c.to_string()))
+            .sum();
+        assert!(
+            naive > whole,
+            "per-chunk estimate_with must over-count, else the test proves nothing: \
+             {naive} vs {whole}"
+        );
+    }
 
     #[test]
     fn estimate_rounds_up() {

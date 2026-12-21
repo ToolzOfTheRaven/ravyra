@@ -41,6 +41,8 @@ impl App {
         self.compaction_started = None;
         self.session_tokens = compaction::count_tokens(&session.messages);
         self.tokens = 0;
+        // A restored transcript was never streamed live, so it has no speed.
+        self.throughput.reset();
 
         let mut shown = 0;
         for message in &session.messages {

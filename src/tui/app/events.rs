@@ -35,6 +35,11 @@ impl App {
                 // adding deltas here left the meter blind to every tool
                 // result, system prompt and tool schema.
                 self.tokens += est;
+                // Feed the side panel's tok/s readout. The timestamp is taken
+                // here rather than in the worker so the measurement is of the
+                // rate the *user* sees, including whatever the event channel
+                // added on the way — and so no new plumbing is needed.
+                self.throughput.observe(&delta, Instant::now());
                 self.streaming
                     .get_or_insert_with(|| StreamingBuf {
                         text: String::new(),

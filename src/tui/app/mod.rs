@@ -27,6 +27,7 @@
 //! - [`sessions`] restoring a saved session
 //! - [`status`] status bar, spinner, context meter
 //! - [`text`] small text helpers shared across the view
+//! - [`throughput`] live generation rate, in tokens per second
 //! - [`transcript`] building the chat lines the viewport scrolls
 //! - [`turn`] turn lifecycle, queueing, pause-after-cancel
 //!
@@ -52,6 +53,7 @@ pub mod sessions;
 pub mod state;
 pub mod status;
 pub mod text;
+pub mod throughput;
 pub mod transcript;
 pub mod turn;
 
@@ -69,6 +71,7 @@ use crate::tui::render::kitty;
 use model::StreamingBuf;
 pub use model::{AgentState, InputAction, ToolDiff, ToolImage, TranscriptItem, UiEvent};
 use selection::{PendingDrag, TextSelection};
+use throughput::Throughput;
 
 pub struct App {
     pub model: String,
@@ -145,7 +148,9 @@ pub struct App {
     compacting: bool,
     /// When the running compaction started, for its elapsed timer.
     compaction_started: Option<Instant>,
-    /// App-born instant used to phase the status-bar spinner.
+    /// Generation speed of the reply being streamed, for the side panel. Reset
+    /// on every turn, observed on every delta.
+    throughput: Throughput,
     /// Vision mode (auto/on/off) for the active model.
     vision: crate::models::VisionMode,
     /// Whether the active model is known to accept image inputs.
@@ -156,5 +161,6 @@ pub struct App {
     /// Terminal-absolute anchors for the last frame's visible image blocks;
     /// the event loop syncs kitty layers from this after each draw.
     image_anchors: Vec<kitty::ImageAnchor>,
+    /// App-born instant used to phase the status-bar spinner.
     born: Instant,
 }

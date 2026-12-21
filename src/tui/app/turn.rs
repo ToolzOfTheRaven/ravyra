@@ -12,6 +12,10 @@ impl App {
     pub fn begin_turn(&mut self) {
         self.state = AgentState::Thinking;
         self.tokens = 0;
+        // The panel's tok/s belongs to the reply that just finished, not to the
+        // one starting now. Dropping it here means the readout resets instead of
+        // reporting last turn's speed as if it were measured this turn.
+        self.throughput.reset();
         self.compacting = false;
         self.compaction_started = None;
         self.git_branch = detect_git_branch(&self.workdir);

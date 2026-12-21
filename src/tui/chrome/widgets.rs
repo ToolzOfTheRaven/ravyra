@@ -90,6 +90,11 @@ pub struct SidePanelInfo<'a> {
     pub context_pct: u8,
     pub session_tokens: usize,
     pub context_window: usize,
+    /// Generation speed of the current or most recent reply, pre-formatted
+    /// (`"42.3 tok/s"`). `None` before anything has streamed: a rate needs two
+    /// samples and elapsed time, so there is nothing honest to print yet, and a
+    /// placeholder would claim a measurement that was never taken.
+    pub tokens_per_sec: Option<&'a str>,
     /// Startup probe found no internet: show Offline Mode instead of Tor.
     pub offline: bool,
     pub tor_bootstrapped: bool,
@@ -146,6 +151,12 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
         label("image: "),
         value(info.vision.to_string()),
     ]));
+    // The one line that answers "is it generating, or is it wedged?". Only
+    // drawn once measured, matching the panel's rule for every other line that
+    // would otherwise advertise machinery the session has not used.
+    if let Some(rate) = info.tokens_per_sec {
+        lines.push(Line::from(vec![label("speed: "), value(rate.to_string())]));
+    }
     lines.push(Line::from(""));
 
     lines.push(Line::from(Span::styled("Context", theme::user_label())));
@@ -927,6 +938,7 @@ mod tests {
             context_pct: 10,
             session_tokens: 100,
             context_window: 1000,
+            tokens_per_sec: None,
             offline,
             tor_bootstrapped: false,
             tor_state: "not started",
@@ -1157,6 +1169,8 @@ mod portrait_tor_panel {
             context_pct: 42,
             session_tokens: 84_200,
             context_window: 200_000,
+            // Drawn so the portrait dump shows the line as it really reads.
+            tokens_per_sec: Some("42.3 tok/s"),
             offline: false,
             tor_bootstrapped: true,
             tor_state: "bootstrapped (embedded Arti)",

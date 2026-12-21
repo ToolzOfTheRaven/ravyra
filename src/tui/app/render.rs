@@ -68,6 +68,9 @@ impl App {
             } else {
                 crate::tools::internet::tor::live_info()
             };
+            // Formatted once per frame from the measured stream. Held in a local
+            // so the `String` outlives the borrow the panel takes.
+            let rate = self.throughput.rate_text();
             widgets::draw_side_panel(
                 frame,
                 side,
@@ -78,6 +81,7 @@ impl App {
                     context_pct: self.context_percent(),
                     session_tokens: self.session_tokens,
                     context_window: self.context_window,
+                    tokens_per_sec: rate.as_deref(),
                     offline: tor.offline,
                     tor_bootstrapped: tor.bootstrapped,
                     tor_state: &tor.bootstrap_state,
@@ -253,6 +257,20 @@ mod tests {
         app.thinking = Some("high".to_string());
         app.session_tokens = 84_200;
         app.context_window = 200_000;
+        // A measured rate, so the portrait shows the panel as a live session
+        // does rather than the empty state. The timestamps are fixed rather than
+        // real so the printed number is stable and does not depend on how fast
+        // the test machine happens to be — a portrait that changes every run is
+        // one you stop looking at.
+        let stream_start = Instant::now();
+        let reply = "Let me trace where the tokens actually stream in, and then \
+                     measure the gap between them."
+            .repeat(6);
+        app.throughput.observe(&reply, stream_start);
+        app.throughput.observe(
+            &reply,
+            stream_start + std::time::Duration::from_millis(2_400),
+        );
         app.input = "pixy, review this".to_string();
         app.cursor = app.input.len();
         app.transcript.clear();
@@ -284,6 +302,84 @@ mod tests {
                 println!("|{row}|");
             }
         }
+    }
+
+    /// The speed readout must reach the screen inside the panel's own columns.
+    ///
+    /// The panel is the only place the number is shown, so a measurement that is
+    /// correct and never drawn is the same as no feature at all. Asserted on the
+    /// panel's left columns, not the whole row: `contains` over a full row would
+    /// also match the same text sitting in the chat pane beside it.
+    #[test]
+    fn the_side_panel_shows_the_generation_speed_once_measured() {
+        let _guard = crate::tools::internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::tools::internet::set_bootstrap_state("bootstrapped (embedded Arti)", true);
+        let mut app = seeded_app();
+
+        // Nothing has streamed yet, so there is nothing honest to print.
+        let before = render_rows_at(&mut app, 120, 40).join("\n");
+        assert!(
+            !before.contains("tok/s"),
+            "the panel printed a speed before anything was measured"
+        );
+
+        // Stream a reply long enough and slow enough to produce a real rate.
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("the quick brown fox".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        app.apply_event(UiEvent::Delta("jumps over the lazy dog again".to_string()));
+
+        let rows = render_rows_at(&mut app, 120, 40);
+        let panel: Vec<String> = rows
+            .iter()
+            .map(|row| row.chars().take(34).collect())
+            .collect();
+        let speed_row = panel
+            .iter()
+            .find(|strip| strip.contains("speed:"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            speed_row.contains("tok/s"),
+            "the panel never drew the speed line; panel column was:\n{}",
+            panel.join("\n")
+        );
+        // And it sits under the model it describes, not in the chat pane.
+        assert!(
+            speed_row
+                .trim_start_matches('│')
+                .trim()
+                .starts_with("speed:"),
+            "the speed line is not inside the panel: |{speed_row}|"
+        );
+    }
+
+    /// A new turn must not inherit the previous reply's speed: the panel would
+    /// otherwise report last turn's rate as if it described this one.
+    #[test]
+    fn a_new_turn_clears_the_previous_speed() {
+        let _guard = crate::tools::internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::tools::internet::set_bootstrap_state("bootstrapped (embedded Arti)", true);
+        let mut app = seeded_app();
+        app.begin_turn();
+        app.apply_event(UiEvent::Delta("the quick brown fox".to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        app.apply_event(UiEvent::Delta("jumps over the lazy dog again".to_string()));
+        assert!(
+            app.throughput.tokens_per_second().is_some(),
+            "setup: no rate measured"
+        );
+
+        app.begin_turn();
+        let joined = render_rows_at(&mut app, 120, 40).join("\n");
+        assert!(
+            !joined.contains("tok/s"),
+            "the panel kept the previous turn's speed"
+        );
     }
 
     /// The stop notice must reach the actual screen, not just the transcript:
