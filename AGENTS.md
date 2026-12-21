@@ -488,12 +488,21 @@ aspirational items.
 ### 2. Layout & panes
 - Five panes (`tui/app/layout.rs`): header (3 rows), conversation, optional
   side panel, input, status bar (1 row).
-- The side panel appears at ≥84 columns (32 wide) or ≥68 (28 wide) and is
-  dropped below that so the conversation keeps full width. It shows model, context,
+- The side panel owns a full-height column on the **left**; the conversation and
+  the input pane stack inside the **right** column, so the input box lines up
+  exactly with the conversation box above it.
+- The panel appears at ≥84 columns (32 wide) or ≥68 (28 wide) and is dropped
+  below that so the conversation keeps full width. It shows model, context,
   tokens and the Tor route.
+- `panel_shown(area)` is the single predicate for whether the panel column
+  exists, and `input_width(area)` reports the columns left to the input pane;
+  MUST measure the input's wrapped height with `input_width`, never `area.width`
+  (the input no longer spans the terminal). `pane_layout` and `input_width`
+  consult the same predicate so they cannot disagree.
 - Conversation and side panel are disjoint *and* separated by `PANE_GUTTER = 1`;
   flush against each other their rounded borders share a column and read as one
-  pane overriding the other. There is a test that no panes overlap at any size.
+  pane overriding the other. There is a test that no panes overlap at any size,
+  and one that pins the panel to the left of the chat.
 
 ### 3. Mouse control
 - MUST enable mouse capture (SGR 1006 for coordinates beyond column 223). Wheel
@@ -572,8 +581,8 @@ aspirational items.
 - Five selectable themes persisted in `settings.yaml`: `Cherry` (default, warm
   candlelit gothic), `Purple`, `Green`, `Blue`, `Orange`. Every color must flow
   through `tint()` so light variants and the ANSI-16 fallback stay in sync.
-- Slim header bar above the chat pane; model/context info lives in the side panel
-  on wide layouts.
+- Slim header bar above the chat pane; model/context info lives in the left
+  side panel on wide layouts.
 - Label transcript roles inline (`[USER] ★ >`, `[Pixy] ♥ >`) and give the input
   pane a `★ >` prompt.
 - MUST NOT encode meaning in color alone (accessibility).
@@ -584,19 +593,19 @@ aspirational items.
 ╭────────────────────────────────────────────────────────────────────────╮
 │ ♡ PIXY v0.2.0                                                         │
 ╰────────────────────────────────────────────────────────────────────────╯
-╭────────────────────────────────────────╮ ╭────────────────────────────╮
-│  [USER] ★ > check the weather?         │ │ ⚙ info                     │
-│  [Pixy] ♥ > of course~ ♡              │ │ Model   name: qwen4-35b    │
-│  ┌─ [TOOL: weather_api] ─────────────┐ │ │ Context 31.1% / 131k       │
-│  │ ▸ get_forecast(city="Neo-Tokyo")  │ │ │ Tor     route: de-entry    │
-│  │ ✔ 22°C, Sunny ☀️                  │ │ ╰────────────────────────────╯
-│  └───────────────────────────────────┘ │
-│  [Pixy] ♥ > all done~ ♡                │
-╰────────────────────────────────────────╯
-╭────────────────────────────────────────╮
-│ ★ > _                                  │
-╰────────────────────────────────────────╯
-──────────────────────────────────────────────────────────────────────────
+╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
+│  ⚙ info                  │ │  [USER] ★ > check the weather?                │
+│  Model   name: qwen4-35b │ │  [Pixy] ♥ > of course~ ♡                      │
+│  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
+│  Tor     route: de-entry │ │  │ ▸ get_forecast(city="Neo-Tokyo")          ││
+│                          │ │  │ ✔ 22°C, sunny                             ││
+│                          │ │  └───────────────────────────────────────────┘│
+│                          │ │  [Pixy] ♥ > all done~ ♡                       │
+╰──────────────────────────╯ ╰───────────────────────────────────────────────╯
+                             ╭───────────────────────────────────────────────╮
+                             │ ★ > _                                         │
+                             ╰───────────────────────────────────────────────╯
+──────────────────────────────────────────────────────────────────────────────
  ready · qwen4-35b · 31.1% ctx
 ```
 
