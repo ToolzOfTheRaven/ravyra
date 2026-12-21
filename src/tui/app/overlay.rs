@@ -65,10 +65,13 @@ impl App {
     fn save_persona(&mut self, persona: &Persona) -> InputAction {
         match persona.save(&self.home) {
             Ok(()) => {
-                self.transcript.push(TranscriptItem::Note(
-                    "persona saved to ~/.pixy/persona.yaml (applies from the next session)"
-                        .to_string(),
-                ));
+                // The name labels the transcript and the input pane, so it
+                // takes effect here rather than waiting for the next session.
+                self.user_name = persona.display_name().to_string();
+                self.transcript.push(TranscriptItem::Note(format!(
+                    "persona saved to ~/.pixy/persona.yaml (talking to {} from now on)",
+                    self.user_name
+                )));
             }
             Err(error) => self.transcript.push(TranscriptItem::Error(format!(
                 "could not save persona: {error}"
@@ -203,6 +206,10 @@ mod tests {
         let persona = crate::persona::Persona::load(&home).expect("saved personas");
         assert_eq!(persona.user_name.as_deref(), Some("Alex"));
         assert!(persona.setup_done);
+
+        // The name labels the transcript and the input pane, so saving the form
+        // takes effect in this session instead of waiting for the next one.
+        assert_eq!(app.user_name, "Alex");
     }
 
     #[test]

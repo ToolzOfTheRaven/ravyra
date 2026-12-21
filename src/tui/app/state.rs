@@ -19,6 +19,7 @@ impl App {
         vision: crate::models::VisionMode,
         workdir: PathBuf,
         home: PathBuf,
+        user_name: String,
         server_context: Option<usize>,
         model_supports_images: bool,
     ) -> Self {
@@ -29,6 +30,7 @@ impl App {
             base_url: Some(base_url),
             thinking: Some(thinking.label().to_string()),
             home,
+            user_name,
             dialog: None,
             preview: None,
             opening_theme: None,

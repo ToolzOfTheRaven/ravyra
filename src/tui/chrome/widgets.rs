@@ -378,6 +378,8 @@ pub struct InputView<'a> {
     pub chips: &'a [String],
     pub queued: usize,
     pub active: bool,
+    /// Name the user goes by, shown in the pane title instead of "you".
+    pub user_name: &'a str,
 }
 
 /// Draw the input pane: attachment chips, multi-line text with a block
@@ -394,13 +396,14 @@ pub fn draw_input(frame: &mut Frame, area: Rect, view: &InputView) {
     };
     let title = if view.queued > 0 {
         format!(
-            " {} you {} {} queued ",
+            " {} {} {} {} queued ",
             glyphs::star(),
+            view.user_name,
             glyphs::queued_msg(),
             view.queued
         )
     } else {
-        format!(" {} you ", glyphs::star())
+        format!(" {} {} ", glyphs::star(), view.user_name)
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -891,6 +894,7 @@ mod tests {
                         chips: &vec!["chip".to_string(); chips],
                         queued: 0,
                         active: true,
+                        user_name: crate::persona::DEFAULT_USER_NAME,
                     },
                     inner_width,
                 );

@@ -111,7 +111,7 @@ Kitty graphics, a side panel and full mouse support.
 │ ♡ PIXY v0.2.0                                        CONTEXT: 31.1% / 131k │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
-│ ⚙ info                   │ │  [USER] ★ > check the weather?                │
+│ ⚙ info                   │ │  [Mike] ★ > check the weather?                │
 │  Model   qwen4-35b       │ │  [Pixy] ♥ > of course~                        │
 │  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
 │  Tor     route: de-entry │ │  │ ▸ get_forecast(city=…)                    ││
@@ -249,7 +249,7 @@ Everything persists under `~/.pixy/`:
 
 | File | What lives there |
 |---|---|
-| `persona.yaml` | your profile **and** Pixy's — identity has no defaults |
+| `persona.yaml` | your profile **and** Pixy's — identity has no defaults; your name labels the chat |
 | `settings.yaml` | appearance only (theme) |
 | `models.yaml` | endpoint, model, thinking mode + request shape, vision |
 | `memory.jsonl` | append-only facts and episodes |

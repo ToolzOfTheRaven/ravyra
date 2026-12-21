@@ -111,6 +111,7 @@ impl App {
                 chips: &self.attachments,
                 queued: self.queue.len(),
                 active: !self.is_busy(),
+                user_name: &self.user_name,
             },
         );
         widgets::draw_status(frame, layout.status, self.status_line(layout.status.width));
@@ -161,6 +162,33 @@ mod tests {
     use crate::tui::chrome::glyphs;
     use crate::tui::chrome::theme;
     use std::time::Instant;
+    /// The configured name labels both ends of the conversation: the user's
+    /// transcript row and the input pane's title. An anonymous `[USER]` / `you`
+    /// would mean the persona never reached the UI.
+    #[test]
+    fn user_name_labels_the_transcript_row_and_the_input_pane() {
+        let _guard = crate::tools::internet::STATUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::tools::internet::set_bootstrap_state("bootstrapped (embedded Arti)", true);
+        let mut app = seeded_app();
+        app.user_name = "Mike".to_string();
+        let joined = render_rows_at(&mut app, 80, 24).join("\n");
+
+        assert!(
+            joined.contains(&format!("[Mike] {} > ", glyphs::star())),
+            "transcript row must carry the user's name"
+        );
+        assert!(
+            joined.contains(&format!("{} Mike ", glyphs::star())),
+            "input pane title must carry the user's name"
+        );
+        assert!(
+            !joined.contains("[USER]"),
+            "the anonymous [USER] label must be gone"
+        );
+    }
+
     #[test]
     fn chrome_renders_header_labels_and_tool_card() {
         // The side panel polls the global Tor status; pin it so a parallel
@@ -169,20 +197,23 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::tools::internet::set_bootstrap_state("bootstrapped (embedded Arti)", true);
-        let joined = render_rows(&mut seeded_app()).join("\n");
+        let mut app = seeded_app();
+        let joined = render_rows(&mut app).join("\n");
+        // The user's row carries their name, not an anonymous `[USER]` slot.
+        let name = app.user_name.clone();
 
         assert!(joined.contains("PIXY v"), "header identity missing");
         // Model/context info moved to the side panel (wide layout).
         assert!(joined.contains("Context"), "side panel context missing");
         assert!(joined.contains("Tor route"), "side panel tor route missing");
         assert!(joined.contains("conversation"), "chat pane title missing");
-        assert!(joined.contains("[USER]"), "user label missing");
+        assert!(joined.contains(&format!("[{name}]")), "user label missing");
         assert!(joined.contains("[Pixy]"), "pixy label missing");
         // Label spacing is a visual contract: every role label ends with
         // `glyph > ` so columns line up across roles. Built from the glyph
         // fns so the assertions hold in ascii and unicode modes alike.
         assert!(
-            joined.contains(&format!("[USER] {} > ", glyphs::star())),
+            joined.contains(&format!("[{name}] {} > ", glyphs::star())),
             "user label spacing off"
         );
         assert!(

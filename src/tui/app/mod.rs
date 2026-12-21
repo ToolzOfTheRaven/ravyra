@@ -76,6 +76,10 @@ pub struct App {
     pub thinking: Option<String>,
     /// Pixy home dir (`~/.pixy`), where settings.yaml + models.yaml live.
     home: PathBuf,
+    /// Name the user goes by, from `persona.yaml`. Labels the user's messages
+    /// and the input prompt, so the transcript reads as a conversation with a
+    /// person rather than an anonymous `[USER]` slot.
+    user_name: String,
     /// Interactive /model or /themes dialog, when one is open.
     dialog: Option<settings::SettingsDialog>,
     /// Full write/edit preview overlay (Ctrl+O), when one is open.

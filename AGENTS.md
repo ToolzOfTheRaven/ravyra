@@ -589,8 +589,10 @@ aspirational items.
   through `tint()` so light variants and the ANSI-16 fallback stay in sync.
 - Slim header bar above the chat pane; model/context info lives in the left
   side panel on wide layouts.
-- Label transcript roles inline (`[USER] ★ >`, `[Pixy] ♥ >`) and give the input
-  pane a `★ >` prompt.
+- Label transcript roles inline (`[<user name>] ★ >`, `[Pixy] ♥ >`) and give the
+  input pane a `★ <user name>` title. The user's label is the name from
+  `persona.yaml` (`Persona::display_name()`), never an anonymous `[USER]` slot;
+  `App::user_name` is the single source it renders from.
 - MUST NOT encode meaning in color alone (accessibility).
 
 ### Layout sketch
@@ -600,7 +602,7 @@ aspirational items.
 │ ♡ PIXY v0.2.0                                                         │
 ╰────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
-│  ⚙ info                  │ │  [USER] ★ > check the weather?                │
+│  ⚙ info                  │ │  [Mike] ★ > check the weather?                │
 │  Model   name: qwen4-35b │ │  [Pixy] ♥ > of course~ ♡                      │
 │  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
 │  Tor     route: de-entry │ │  │ ▸ get_forecast(city="Neo-Tokyo")          ││

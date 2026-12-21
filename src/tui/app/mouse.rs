@@ -176,12 +176,23 @@ mod tests {
         apply_selection, line_text, selection_text, CellPos, TextSelection,
     };
     use crate::tui::chrome::theme;
+
+    use super::App;
+
+    /// Terminal column the user's message text starts on: the chat border is
+    /// one cell, then the `[name] ★ > ` label. Derived so renaming the user
+    /// cannot silently break these drags.
+    fn user_text_col(app: &App) -> u16 {
+        1 + app.user_label_prefix().chars().count() as u16
+    }
+
     #[test]
     fn mouse_drag_highlights_and_collects_transcript_text() {
         let mut app = mouse_app("mouse-drag");
-        // Inner chat starts at (1,1); display cell 11 is just after the label.
-        app.handle_mouse_down(12, 1);
-        app.handle_mouse_drag(17, 1);
+        // Inner chat starts at (1,1); the drag covers "hello" after the label.
+        let first = user_text_col(&app);
+        app.handle_mouse_down(first, 1);
+        app.handle_mouse_drag(first + 5, 1);
         assert!(app.selection.is_some(), "drag must create a selection");
 
         let (lines, _) = app.chat_lines(58);
@@ -197,7 +208,7 @@ mod tests {
             "selected text must be visibly highlighted"
         );
 
-        app.handle_mouse_up(17, 1);
+        app.handle_mouse_up(first + 5, 1);
         let (lines, _) = app.chat_lines(58);
         assert_eq!(
             selection_text(
@@ -212,9 +223,10 @@ mod tests {
     #[test]
     fn mouse_drag_backwards_selects_the_same_text() {
         let mut app = mouse_app("mouse-drag-backwards");
-        app.handle_mouse_down(17, 1);
-        app.handle_mouse_drag(12, 1);
-        app.handle_mouse_up(12, 1);
+        let first = user_text_col(&app);
+        app.handle_mouse_down(first + 5, 1);
+        app.handle_mouse_drag(first, 1);
+        app.handle_mouse_up(first, 1);
 
         let (lines, _) = app.chat_lines(58);
         assert_eq!(

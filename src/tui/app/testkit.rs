@@ -281,6 +281,7 @@ impl App {
             crate::models::VisionMode::Auto,
             workdir,
             home,
+            crate::persona::DEFAULT_USER_NAME.to_string(),
             server_context,
             false,
         )
