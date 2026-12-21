@@ -207,9 +207,13 @@ impl App {
                 }
                 // Direct form remains as a shortcut; the dialog is the normal path.
                 let Some(name) = theme::ThemeName::from_name(arg) else {
+                    // Derived from the enum, not hand-written: a rename that
+                    // forgets this string would send the user hunting for a
+                    // theme name that no longer exists.
                     self.transcript.push(TranscriptItem::Error(format!(
-                        "unknown theme '{}'. choose: Cherry | Purple | Green | Blue | Orange",
-                        arg
+                        "unknown theme '{}'. choose: {}",
+                        arg,
+                        theme::all_names()
                     )));
                     return Some(InputAction::None);
                 };
@@ -436,12 +440,27 @@ mod tests {
 
         // Valid selection: applied + persisted to settings.yaml.
         assert!(matches!(
-            app.run_command("/themes Blue"),
+            app.run_command("/themes Ocean"),
             Some(InputAction::None)
         ));
-        assert_eq!(theme::current_theme(), theme::ThemeName::Blue);
+        assert_eq!(theme::current_theme(), theme::ThemeName::Ocean);
         let settings = crate::settings::Settings::load(&dir).unwrap();
-        assert_eq!(settings.theme.as_deref(), Some("Blue"));
+        assert_eq!(settings.theme.as_deref(), Some("Ocean"));
+
+        // The pre-rename names still resolve, so an old settings.yaml written
+        // by an earlier build does not silently fall back to the default.
+        assert_eq!(
+            theme::ThemeName::from_name("Blue"),
+            Some(theme::ThemeName::Ocean)
+        );
+        assert_eq!(
+            theme::ThemeName::from_name("Purple"),
+            Some(theme::ThemeName::Dracula)
+        );
+        assert_eq!(
+            theme::ThemeName::from_name("Green"),
+            Some(theme::ThemeName::Forest)
+        );
 
         theme::set_theme(previous);
         let _ = std::fs::remove_dir_all(&dir);

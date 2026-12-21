@@ -1,7 +1,9 @@
 //! Warm-gothic color palette and shared styles for the TUI (design notes §8).
 //!
 //! Default theme is Cherry (warm candlelit plum). Users can switch via
-//! `/theme` (persisted in settings.yaml) among Cherry|Purple|Green|Blue|Orange.
+//! `/theme` (persisted in settings.yaml) among Cherry|Dracula|Forest|Ocean|
+//! Orange. Every theme owns a symbol (🍒 🦇 🌲 🐟 🍊) that acts as the
+//! identity mark in the header, status bar and transcript labels.
 //! `PIXY_THEME=light` flips to light variants, `NO_COLOR` strips every color
 //! (bold/underline still carry meaning), and terminals without truecolor
 //! support get a hand-authored ANSI-16 palette (see `basic16_dark`/
@@ -17,37 +19,65 @@ use ratatui::style::{Color, Modifier, Style};
 pub enum ThemeName {
     #[default]
     Cherry,
-    Purple,
-    Green,
-    Blue,
+    Dracula,
+    Forest,
+    Ocean,
     Orange,
 }
 
 impl ThemeName {
     pub const ALL: [ThemeName; 5] = [
         ThemeName::Cherry,
-        ThemeName::Purple,
-        ThemeName::Green,
-        ThemeName::Blue,
+        ThemeName::Dracula,
+        ThemeName::Forest,
+        ThemeName::Ocean,
         ThemeName::Orange,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             ThemeName::Cherry => "Cherry",
-            ThemeName::Purple => "Purple",
-            ThemeName::Green => "Green",
-            ThemeName::Blue => "Blue",
+            ThemeName::Dracula => "Dracula",
+            ThemeName::Forest => "Forest",
+            ThemeName::Ocean => "Ocean",
             ThemeName::Orange => "Orange",
+        }
+    }
+
+    /// Identity mark for this theme — the symbol that replaced the old heart.
+    ///
+    /// Emoji are double-width in most terminals, so anything laying out a line
+    /// with this must measure display width (`UnicodeWidthStr`), never
+    /// `chars().count()`.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            ThemeName::Cherry => "🍒",
+            ThemeName::Dracula => "🦇",
+            ThemeName::Forest => "🌲",
+            ThemeName::Ocean => "🐟",
+            ThemeName::Orange => "🍊",
+        }
+    }
+
+    /// Plain-ASCII stand-in for terminals without emoji (see `glyphs`).
+    pub fn symbol_ascii(self) -> &'static str {
+        match self {
+            ThemeName::Cherry => "[cherry]",
+            ThemeName::Dracula => "[dracula]",
+            ThemeName::Forest => "[forest]",
+            ThemeName::Ocean => "[ocean]",
+            ThemeName::Orange => "[orange]",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_lowercase().as_str() {
+            // The pre-rename names stay as aliases: a `settings.yaml` written
+            // by an older build must not silently fall back to the default.
             "cherry" | "default" | "red" | "pink" => Some(ThemeName::Cherry),
-            "purple" | "violet" => Some(ThemeName::Purple),
-            "green" | "sage" => Some(ThemeName::Green),
-            "blue" | "cyan" => Some(ThemeName::Blue),
+            "dracula" | "purple" | "violet" => Some(ThemeName::Dracula),
+            "forest" | "green" | "sage" => Some(ThemeName::Forest),
+            "ocean" | "blue" | "cyan" => Some(ThemeName::Ocean),
             "orange" | "amber" => Some(ThemeName::Orange),
             _ => None,
         }
@@ -56,18 +86,18 @@ impl ThemeName {
     fn as_u8(self) -> u8 {
         match self {
             ThemeName::Cherry => 0,
-            ThemeName::Purple => 1,
-            ThemeName::Green => 2,
-            ThemeName::Blue => 3,
+            ThemeName::Dracula => 1,
+            ThemeName::Forest => 2,
+            ThemeName::Ocean => 3,
             ThemeName::Orange => 4,
         }
     }
 
     fn from_u8(v: u8) -> Self {
         match v {
-            1 => ThemeName::Purple,
-            2 => ThemeName::Green,
-            3 => ThemeName::Blue,
+            1 => ThemeName::Dracula,
+            2 => ThemeName::Forest,
+            3 => ThemeName::Ocean,
             4 => ThemeName::Orange,
             _ => ThemeName::Cherry,
         }
@@ -136,7 +166,7 @@ const DARK_CHERRY: Palette = p(
     (43, 27, 37),
     (56, 36, 48),
 );
-const DARK_PURPLE: Palette = p(
+const DARK_DRACULA: Palette = p(
     (22, 16, 30),
     (196, 140, 255),
     (170, 110, 235),
@@ -150,7 +180,7 @@ const DARK_PURPLE: Palette = p(
     (38, 28, 52),
     (50, 38, 66),
 );
-const DARK_GREEN: Palette = p(
+const DARK_FOREST: Palette = p(
     (14, 22, 18),
     (130, 220, 160),
     (100, 200, 130),
@@ -164,7 +194,7 @@ const DARK_GREEN: Palette = p(
     (24, 38, 30),
     (32, 52, 40),
 );
-const DARK_BLUE: Palette = p(
+const DARK_OCEAN: Palette = p(
     (14, 20, 30),
     (120, 190, 255),
     (90, 160, 240),
@@ -215,7 +245,7 @@ const LIGHT_CHERRY: Palette = p(
     (243, 229, 222),
     (239, 223, 216),
 );
-const LIGHT_PURPLE: Palette = p(
+const LIGHT_DRACULA: Palette = p(
     (246, 243, 252),
     (126, 72, 190),
     (100, 46, 160),
@@ -229,7 +259,7 @@ const LIGHT_PURPLE: Palette = p(
     (236, 228, 246),
     (232, 222, 244),
 );
-const LIGHT_GREEN: Palette = p(
+const LIGHT_FOREST: Palette = p(
     (242, 249, 244),
     (39, 127, 81),
     (26, 104, 64),
@@ -243,7 +273,7 @@ const LIGHT_GREEN: Palette = p(
     (228, 242, 232),
     (222, 238, 228),
 );
-const LIGHT_BLUE: Palette = p(
+const LIGHT_OCEAN: Palette = p(
     (242, 247, 252),
     (41, 113, 188),
     (26, 88, 158),
@@ -385,31 +415,31 @@ fn palette() -> Palette {
             // olive (3) — the only warm hue left that is legible; it differs
             // from gold(11) by brightness.
             (false, ThemeName::Cherry) => basic16_dark(13),
-            (false, ThemeName::Purple) => basic16_dark(13),
-            (false, ThemeName::Green) => basic16_dark(14),
-            (false, ThemeName::Blue) => basic16_dark(14),
+            (false, ThemeName::Dracula) => basic16_dark(13),
+            (false, ThemeName::Forest) => basic16_dark(14),
+            (false, ThemeName::Ocean) => basic16_dark(14),
             (false, ThemeName::Orange) => basic16_dark(3),
             // Light: only four hues are both AA-passing and free of red(1)/
             // ok(2)/text(0)/gold(3)/dim(8). Green takes teal (6) and Orange
             // magenta (5), since neither green nor orange survives both tests.
             (true, ThemeName::Cherry) => basic16_light(5),
-            (true, ThemeName::Purple) => basic16_light(5),
-            (true, ThemeName::Green) => basic16_light(6),
-            (true, ThemeName::Blue) => basic16_light(12),
+            (true, ThemeName::Dracula) => basic16_light(5),
+            (true, ThemeName::Forest) => basic16_light(6),
+            (true, ThemeName::Ocean) => basic16_light(12),
             (true, ThemeName::Orange) => basic16_light(5),
         };
     }
     let name = ThemeName::from_u8(THEME.load(Ordering::Relaxed));
     match (LIGHT.load(Ordering::Relaxed), name) {
         (false, ThemeName::Cherry) => DARK_CHERRY,
-        (false, ThemeName::Purple) => DARK_PURPLE,
-        (false, ThemeName::Green) => DARK_GREEN,
-        (false, ThemeName::Blue) => DARK_BLUE,
+        (false, ThemeName::Dracula) => DARK_DRACULA,
+        (false, ThemeName::Forest) => DARK_FOREST,
+        (false, ThemeName::Ocean) => DARK_OCEAN,
         (false, ThemeName::Orange) => DARK_ORANGE,
         (true, ThemeName::Cherry) => LIGHT_CHERRY,
-        (true, ThemeName::Purple) => LIGHT_PURPLE,
-        (true, ThemeName::Green) => LIGHT_GREEN,
-        (true, ThemeName::Blue) => LIGHT_BLUE,
+        (true, ThemeName::Dracula) => LIGHT_DRACULA,
+        (true, ThemeName::Forest) => LIGHT_FOREST,
+        (true, ThemeName::Ocean) => LIGHT_OCEAN,
         (true, ThemeName::Orange) => LIGHT_ORANGE,
     }
 }
@@ -495,7 +525,7 @@ pub fn status_bar() -> Style {
         .bg(tint(palette().surface))
 }
 
-/// Accent chip inside the status bar (the heart).
+/// Accent chip inside the status bar (the theme symbol).
 pub fn status_accent() -> Style {
     Style::default()
         .fg(tint(palette().accent))
@@ -672,7 +702,7 @@ mod tests {
     #[test]
     fn all_names_lists_every_theme() {
         let names = all_names();
-        assert_eq!(names, "Cherry, Purple, Green, Blue, Orange");
+        assert_eq!(names, "Cherry, Dracula, Forest, Ocean, Orange");
         // Every canonical name must resolve back, so the list is not a lie.
         for name in names.split(", ") {
             assert!(

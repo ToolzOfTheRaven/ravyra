@@ -217,18 +217,18 @@ mod tests {
             "user label spacing off"
         );
         assert!(
-            joined.contains(&format!("[Pixy] {} > ", glyphs::heart())),
+            joined.contains(&format!("[Pixy] {} > ", glyphs::mark())),
             "pixy label spacing off"
         );
         assert!(
-            joined.contains(&format!("{} PIXY v", glyphs::heart())),
-            "header heart spacing off"
+            joined.contains(&format!("{} PIXY v", glyphs::mark())),
+            "header identity mark spacing off"
         );
         assert!(
             joined.contains(&format!(
                 "{} conversation {}",
-                glyphs::heart(),
-                glyphs::heart()
+                glyphs::mark(),
+                glyphs::mark()
             )),
             "chat title spacing off"
         );
@@ -568,7 +568,7 @@ mod chat_inset {
         for w in 84..=140u16 {
             let area = Rect::new(0, 0, w, 30);
             let mut app = seeded_app();
-            let rows = render_rows_at(&mut app, w, 30);
+            let rows = render_cells_at(&mut app, w, 30);
             let chat = crate::tui::app::layout::pane_layout(
                 area,
                 app.input_pane_height(crate::tui::app::layout::input_width(area)),
@@ -576,24 +576,28 @@ mod chat_inset {
             .chat;
             // The cells immediately inside each border, not the borders
             // themselves: with the inset those two columns stay empty.
-            let inner_left = usize::from(chat.x + 1);
-            let inner_right = usize::from(chat.right().saturating_sub(2));
+            let inner_left = chat.x + 1;
+            let inner_right = chat.right().saturating_sub(2);
             // Only the conversation's own rows: the header and the status bar
             // span the whole terminal and legitimately paint those columns.
-            let first = usize::from(chat.y + 1);
-            let last = usize::from(chat.bottom().saturating_sub(1));
+            let first = chat.y + 1;
+            let last = chat.bottom().saturating_sub(1);
             for (i, row) in rows
                 .iter()
                 .enumerate()
-                .skip(first)
-                .take(last.saturating_sub(first))
+                .skip(usize::from(first))
+                .take(usize::from(last.saturating_sub(first)))
             {
-                let chars: Vec<char> = row.chars().collect();
-                let touching = [inner_left, inner_right]
-                    .iter()
-                    .any(|col| chars.get(*col).is_some_and(|c| !c.is_whitespace()));
+                // Matched on the cell's own x, never on its index in a row
+                // string: the conversation's identity mark is an emoji and
+                // occupies two columns, so string index and column diverge.
+                let touching = [inner_left, inner_right].iter().any(|col| {
+                    row.iter()
+                        .any(|(x, symbol)| x == col && !symbol.trim().is_empty())
+                });
                 if touching {
-                    broken.push(format!("{w}x30 row {i} touches a border: |{row}|"));
+                    let text: String = row.iter().map(|(_, s)| s.as_str()).collect();
+                    broken.push(format!("{w}x30 row {i} touches a border: |{text}|"));
                 }
             }
         }
@@ -740,7 +744,9 @@ mod background_coverage {
             let buffer = terminal.current_buffer_mut();
             let area = buffer.area;
             for y in 0..area.height {
-                for x in 0..area.width {
+                // Wide symbols own two cells; the second is never painted and
+                // never drawn (see `rendered_symbols`), so it is not a gap.
+                for (x, _) in rendered_symbols(buffer, y, area.x, area.right()) {
                     if buffer[(x, y)].bg == Color::Reset {
                         unpainted.push(format!("{w}x{h}: cell ({x},{y}) is unpainted"));
                     }

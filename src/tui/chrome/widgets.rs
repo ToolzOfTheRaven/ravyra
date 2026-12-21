@@ -53,8 +53,11 @@ pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     };
     let row_width = usize::from(middle_row.width);
 
-    let identity = format!(" {} PIXY v{} ", glyphs::heart(), env!("CARGO_PKG_VERSION"));
-    let id_width = identity.chars().count().min(row_width);
+    // Display width, not char count: the identity mark is an emoji and
+    // occupies two cells, so `chars().count()` would under-measure the line
+    // and let the workdir hint slide underneath it.
+    let identity = format!(" {} PIXY v{} ", glyphs::mark(), env!("CARGO_PKG_VERSION"));
+    let id_width = UnicodeWidthStr::width(identity.as_str()).min(row_width);
     let left = Line::from(Span::styled(identity, theme::pixy_label()));
 
     let left_rect = Rect {
@@ -313,11 +316,11 @@ pub fn draw_chat(
         let bottom = scroll.saturating_add(view_height).min(total_visual);
         format!(
             " {} conversation  {top}-{bottom}/{total_visual} {} ",
-            glyphs::heart(),
-            glyphs::heart()
+            glyphs::mark(),
+            glyphs::mark()
         )
     } else {
-        format!(" {} conversation {} ", glyphs::heart(), glyphs::heart())
+        format!(" {} conversation {} ", glyphs::mark(), glyphs::mark())
     };
     let block = Block::default()
         .borders(Borders::ALL)

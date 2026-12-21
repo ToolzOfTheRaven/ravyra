@@ -366,8 +366,8 @@ pub fn draw(frame: &mut Frame, area: Rect, form: &PersonaForm) {
         .title(Span::styled(
             format!(
                 " {} tell pixy about {subject}{page_label} {} ",
-                glyphs::heart(),
-                glyphs::heart()
+                glyphs::mark(),
+                glyphs::mark()
             ),
             theme::modal_title(),
         ))

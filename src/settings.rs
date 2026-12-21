@@ -73,11 +73,11 @@ mod tests {
     fn theme_roundtrips() {
         let dir = temp_home("theme");
         let settings = Settings {
-            theme: Some("Blue".to_string()),
+            theme: Some("Ocean".to_string()),
         };
         settings.save(&dir).unwrap();
         let loaded = Settings::load(&dir).unwrap();
-        assert_eq!(loaded.theme.as_deref(), Some("Blue"));
+        assert_eq!(loaded.theme.as_deref(), Some("Ocean"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
