@@ -52,7 +52,7 @@ fn bing_title_re() -> &'static Regex {
 }
 
 /// One search hit.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SearchResult {
     pub title: String,
     pub url: String,
@@ -137,15 +137,30 @@ fn search_url(base: &str, query: &str) -> String {
 }
 
 /// The classified result of one engine attempt, used to drive the cascade.
+#[derive(Debug)]
 enum Outcome {
-    /// Parsed hits — the cascade stops and these become the results.
-    Hit(Vec<SearchResult>),
-    /// The page loaded but yielded nothing — move to the next engine.
-    Empty,
-    /// The engine refused us (403/429/503) — retry the same engine after a beat.
+    /// Parsed hits — the cascade stops and these become the results. Carries
+    /// the status they arrived with, for the same reason `Empty` does.
+    Hit(u16, Vec<SearchResult>),
+    /// The page loaded but yielded nothing, carrying the status it came back
+    /// with: the attempt log reports that number, so a challenge page cannot be
+    /// recorded as a clean "HTTP 200" empty result.
+    Empty(u16),
+    /// The engine refused us — retry the same engine after a beat.
     Blocked(u16),
     /// Transport or parse failure — retry the same engine after a beat.
     Failed(String),
+}
+
+/// True when the response is a bot challenge rather than a search page.
+///
+/// DuckDuckGo answers Tor exits with HTTP 202 and an anomaly challenge instead
+/// of a 403, so a status check alone classifies it as a merely empty result and
+/// the cascade never explains why the engine was skipped.
+fn is_bot_challenge(status: u16, html: &str) -> bool {
+    // 202 is DDG's challenge status; the asset path is its own marker and keeps
+    // the check honest if that status ever changes.
+    status == 202 || html.contains("assets/anomaly/images/challenge/")
 }
 
 async fn try_engine(
@@ -162,19 +177,66 @@ async fn try_engine(
         max_bytes: SEARCH_MAX_BYTES,
     };
     match http::fetch(client, url, &opts).await {
-        Ok(response) if matches!(response.status, 403 | 429 | 503) => {
-            Outcome::Blocked(response.status)
-        }
         Ok(response) => {
             let html = String::from_utf8_lossy(&response.body);
-            let found = (engine.parse)(&html);
-            if found.is_empty() {
-                Outcome::Empty
-            } else {
-                Outcome::Hit(found)
-            }
+            classify_response(response.status, &html, engine.parse)
         }
         Err(error) => Outcome::Failed(one_line(&error.to_string(), NOTE_LIMIT)),
+    }
+}
+
+/// Classify one response into an [`Outcome`], apart from the fetch so the
+/// decision can be tested without a network.
+fn classify_response(status: u16, html: &str, parse: fn(&str) -> Vec<SearchResult>) -> Outcome {
+    if is_bot_challenge(status, html) {
+        return Outcome::Blocked(status);
+    }
+    if matches!(status, 403 | 429 | 503) {
+        return Outcome::Blocked(status);
+    }
+    let found = parse(html);
+    if found.is_empty() {
+        Outcome::Empty(status)
+    } else {
+        Outcome::Hit(status, found)
+    }
+}
+
+/// Translate one engine outcome into the line the attempt log reports.
+///
+/// Apart from the cascade so what the log *writes* can be tested. Every
+/// transport string here comes from the response: hardcoding "HTTP 200" made the
+/// log report a clean empty search for a page that was actually a bot challenge.
+fn attempt_log(engine_id: &str, attempt: usize, outcome: &Outcome) -> AttemptLog {
+    match outcome {
+        Outcome::Hit(status, found) => AttemptLog {
+            engine: engine_id.into(),
+            attempt,
+            kind: "hit",
+            transport: format!("HTTP {status}"),
+            result_count: found.len(),
+        },
+        Outcome::Empty(status) => AttemptLog {
+            engine: engine_id.into(),
+            attempt,
+            kind: "empty",
+            transport: format!("HTTP {status}"),
+            result_count: 0,
+        },
+        Outcome::Blocked(status) => AttemptLog {
+            engine: engine_id.into(),
+            attempt,
+            kind: "blocked",
+            transport: format!("HTTP {status}"),
+            result_count: 0,
+        },
+        Outcome::Failed(note) => AttemptLog {
+            engine: engine_id.into(),
+            attempt,
+            kind: "failed",
+            transport: note.clone(),
+            result_count: 0,
+        },
     }
 }
 
@@ -195,49 +257,16 @@ pub async fn search(
             break;
         }
         for attempt in 1..=engine.attempts {
-            match try_engine(client, engine, query).await {
-                Outcome::Hit(found) => {
-                    attempts.push(AttemptLog {
-                        engine: engine.id.into(),
-                        attempt,
-                        kind: "hit",
-                        transport: "HTTP 200".into(),
-                        result_count: found.len(),
-                    });
+            let outcome = try_engine(client, engine, query).await;
+            attempts.push(attempt_log(engine.id, attempt, &outcome));
+            match outcome {
+                Outcome::Hit(_, found) => {
                     results = found;
                     source_engine = engine.id.into();
                     break 'engines;
                 }
-                Outcome::Empty => {
-                    attempts.push(AttemptLog {
-                        engine: engine.id.into(),
-                        attempt,
-                        kind: "empty",
-                        transport: "HTTP 200".into(),
-                        result_count: 0,
-                    });
-                    break; // re-running the same engine would not help
-                }
-                Outcome::Blocked(status) => {
-                    attempts.push(AttemptLog {
-                        engine: engine.id.into(),
-                        attempt,
-                        kind: "blocked",
-                        transport: format!("HTTP {status}"),
-                        result_count: 0,
-                    });
-                    if attempt < engine.attempts {
-                        tokio::time::sleep(RETRY_BACKOFF * attempt as u32).await;
-                    }
-                }
-                Outcome::Failed(note) => {
-                    attempts.push(AttemptLog {
-                        engine: engine.id.into(),
-                        attempt,
-                        kind: "failed",
-                        transport: note,
-                        result_count: 0,
-                    });
+                Outcome::Empty(_) => break, // re-running the same engine would not help
+                Outcome::Blocked(_) | Outcome::Failed(_) => {
                     if attempt < engine.attempts {
                         tokio::time::sleep(RETRY_BACKOFF * attempt as u32).await;
                     }
@@ -498,6 +527,94 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].url, "https://example.com/a");
         assert_eq!(results[0].title, "Example A");
+    }
+
+    /// A challenge page is a refusal, not an empty result: DDG answers Tor
+    /// exits with HTTP 202 and an anomaly page rather than a 403, and treating
+    /// that as "empty" made the cascade skip all three DDG engines silently.
+    #[test]
+    fn a_bot_challenge_is_not_mistaken_for_an_empty_search_page() {
+        let challenge = r#"
+            <form>Select all squares containing a duck</form>
+            <img src="https://html.duckduckgo.com/assets/anomaly/images/challenge/abc.jpg">
+            <a class="result__a" href="https://example.com/real">Real result</a>"#;
+        assert!(
+            is_bot_challenge(200, challenge),
+            "the asset path alone marks it"
+        );
+        assert!(
+            is_bot_challenge(202, "<html></html>"),
+            "202 is DDG's challenge"
+        );
+        // A genuine page with results is neither.
+        assert!(!is_bot_challenge(
+            200,
+            r#"<a class="result__a" href="https://e.com">T</a>"#
+        ));
+    }
+
+    /// The attempt log reports the status the engine actually returned. It used
+    /// to hardcode "HTTP 200" for every empty result, so a challenge page was
+    /// recorded as a clean empty search — the log lied about what happened.
+    #[test]
+    fn a_challenge_status_classifies_as_blocked_not_empty() {
+        let outcome = classify_response(202, "<html></html>", parse_ddg);
+        assert!(
+            matches!(outcome, Outcome::Blocked(202)),
+            "a 202 challenge must classify as blocked, got {outcome:?}"
+        );
+        // The statuses that always were refusals still are.
+        assert!(matches!(
+            classify_response(429, "<html></html>", parse_ddg),
+            Outcome::Blocked(429)
+        ));
+        // A genuinely empty 200 stays empty, and now carries its status.
+        assert!(matches!(
+            classify_response(200, "<html></html>", parse_ddg),
+            Outcome::Empty(200)
+        ));
+    }
+
+    /// A page that parses to hits wins over its status: a 200 with results is a
+    /// result, not a refusal or an empty page.
+    #[test]
+    fn a_page_with_hits_is_a_hit_whatever_its_status() {
+        let html = r#"<a class="result__a" href="https://example.com/a">Title</a>"#;
+        assert!(matches!(
+            classify_response(200, html, parse_ddg),
+            Outcome::Hit(_, found) if found.len() == 1
+        ));
+    }
+
+    /// Every transport string in the attempt log comes from the response that
+    /// produced it. Nothing may invent a status: a hardcoded "HTTP 200" turned a
+    /// bot challenge into a clean empty search in the report.
+    #[test]
+    fn the_attempt_log_reports_the_status_it_actually_saw() {
+        let hit = attempt_log(
+            "ddg-html",
+            1,
+            &Outcome::Hit(
+                200,
+                vec![SearchResult {
+                    title: "T".into(),
+                    url: "https://example.com".into(),
+                    snippet: String::new(),
+                }],
+            ),
+        );
+        assert_eq!(hit.transport, "HTTP 200");
+        assert_eq!(hit.result_count, 1);
+
+        let empty = attempt_log("ddg-lite", 2, &Outcome::Empty(204));
+        assert_eq!(empty.transport, "HTTP 204", "the status must survive");
+        assert_eq!(empty.kind, "empty");
+
+        let blocked = attempt_log("brave", 1, &Outcome::Blocked(429));
+        assert_eq!(blocked.transport, "HTTP 429");
+
+        let failed = attempt_log("bing", 1, &Outcome::Failed("dns refused".into()));
+        assert_eq!(failed.transport, "dns refused");
     }
 
     #[test]
