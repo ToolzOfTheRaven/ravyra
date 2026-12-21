@@ -130,9 +130,22 @@ pub fn link() -> &'static str {
     pick("⛓", "link:")
 }
 
-/// Pixy's label heart.
-pub fn heart() -> &'static str {
-    pick("♥", "<3")
+/// Identity mark for a specific theme, honoring the glyph mode.
+///
+/// `mark()` is this with the *current* theme; the picker needs the variant so
+/// every row can show its own symbol.
+pub fn mark_for(t: super::theme::ThemeName) -> &'static str {
+    pick(t.symbol(), t.symbol_ascii())
+}
+
+/// Identity mark: the active theme's symbol (🍒 🦇 🌲 🐟 🍊), replacing the
+/// old hardcoded heart. Every identity chip in the UI draws this, so switching
+/// theme changes the mark everywhere at once.
+///
+/// Emoji occupy two display cells, so callers that measure a line must use
+/// `UnicodeWidthStr`, not `chars().count()`.
+pub fn mark() -> &'static str {
+    mark_for(super::theme::current_theme())
 }
 
 /// Tool gear.
@@ -210,6 +223,62 @@ pub fn tool_box() -> ToolBox {
             vertical: "│",
             bottom_left: "└",
             bottom_right: "┘",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::theme::ThemeName;
+    use super::*;
+    use unicode_width::UnicodeWidthStr;
+
+    /// Every theme owns a distinct symbol, so the identity mark always says
+    /// which theme is active. A duplicate would make two themes indistinguishable.
+    #[test]
+    fn each_theme_has_its_own_symbol() {
+        let mut seen = std::collections::HashSet::new();
+        for theme in ThemeName::ALL {
+            let symbol = theme.symbol();
+            assert!(
+                seen.insert(symbol),
+                "{} shares its symbol with another theme",
+                theme.label()
+            );
+            assert!(!symbol.is_empty(), "{} has no symbol", theme.label());
+        }
+    }
+
+    /// The emoji are double-width; the ASCII fallback is not. Callers that lay
+    /// out a line must measure display width, so both forms are pinned here.
+    #[test]
+    fn symbols_are_wide_and_ascii_fallbacks_are_narrow() {
+        for theme in ThemeName::ALL {
+            assert_eq!(
+                UnicodeWidthStr::width(theme.symbol()),
+                2,
+                "{} symbol is not double-width",
+                theme.label()
+            );
+            assert!(
+                theme.symbol_ascii().is_ascii(),
+                "{} ascii fallback is not ascii",
+                theme.label()
+            );
+        }
+    }
+
+    /// `mark()` is `mark_for()` with the current theme, so the identity chip and
+    /// the picker can never disagree about what a theme's mark is.
+    #[test]
+    fn mark_matches_the_active_theme() {
+        assert_eq!(mark(), mark_for(super::super::theme::current_theme()));
+        for theme in ThemeName::ALL {
+            assert!(
+                mark_for(theme) == theme.symbol() || mark_for(theme) == theme.symbol_ascii(),
+                "{} mark is neither its emoji nor its fallback",
+                theme.label()
+            );
         }
     }
 }

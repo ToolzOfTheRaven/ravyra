@@ -10,6 +10,7 @@ use ratatui::Terminal;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
+use unicode_width::UnicodeWidthStr;
 
 use super::model::{InputAction, ToolCard, ToolDiff, ToolImage, ToolStatus, TranscriptItem};
 use super::App;
@@ -50,6 +51,34 @@ pub(super) fn render_rows(app: &mut App) -> Vec<String> {
     render_rows_at(app, 80, 24)
 }
 
+/// Cells of one row that a terminal actually renders, with their x positions.
+///
+/// A double-width symbol (every emoji) occupies two cells. `Buffer::set_stringn`
+/// resets the second one and ratatui's diff skips it, so the terminal never
+/// draws it — the glyph itself covers both cells. Reading the raw grid instead
+/// counts that cell as unpainted background and as a phantom space in row text,
+/// so every grid view goes through here.
+pub(super) fn rendered_symbols(
+    buffer: &ratatui::buffer::Buffer,
+    y: u16,
+    left: u16,
+    right: u16,
+) -> Vec<(u16, &str)> {
+    let mut out = Vec::new();
+    let mut continuation = false;
+    for x in left..right {
+        if continuation {
+            // Second half of the wide symbol at x-1: never painted, never drawn.
+            continuation = false;
+            continue;
+        }
+        let symbol: &str = buffer[(x, y)].symbol();
+        out.push((x, symbol));
+        continuation = symbol.width() > 1;
+    }
+    out
+}
+
 /// Render `app` into a `width`x`height` test terminal, one string per row.
 pub(super) fn render_rows_at(app: &mut App, width: u16, height: u16) -> Vec<String> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
@@ -61,9 +90,34 @@ pub(super) fn render_rows_at(app: &mut App, width: u16, height: u16) -> Vec<Stri
     let area = buffer.area;
     (0..area.height)
         .map(|y| {
-            (0..area.width)
-                .map(|x| buffer[(x, y)].symbol())
+            rendered_symbols(buffer, y, area.x, area.right())
+                .into_iter()
+                .map(|(_, symbol)| symbol)
                 .collect::<String>()
+        })
+        .collect()
+}
+
+/// Rendered cells per row: `(x, symbol)` for every cell a terminal draws.
+///
+/// Use this instead of a row string whenever a test cares about *which column*
+/// something lands in. A row string cannot answer that once a wide symbol
+/// (emoji) is on the line: the string is one char shorter than the columns it
+/// came from, so indexing it by column reads the wrong cell.
+pub(super) fn render_cells_at(app: &mut App, width: u16, height: u16) -> Vec<Vec<(u16, String)>> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    {
+        let mut frame = terminal.get_frame();
+        app.render(&mut frame);
+    }
+    let buffer = terminal.current_buffer_mut();
+    let area = buffer.area;
+    (0..area.height)
+        .map(|y| {
+            rendered_symbols(buffer, y, area.x, area.right())
+                .into_iter()
+                .map(|(x, symbol)| (x, symbol.to_string()))
+                .collect()
         })
         .collect()
 }
@@ -87,8 +141,9 @@ pub(super) fn chat_pane_text(app: &mut App, width: u16, height: u16) -> String {
     let right = chat.right().saturating_sub(1);
     (top..bottom)
         .map(|y| {
-            (left..right)
-                .map(|x| buffer[(x, y)].symbol())
+            rendered_symbols(buffer, y, left, right)
+                .into_iter()
+                .map(|(_, symbol)| symbol)
                 .collect::<String>()
         })
         .collect::<Vec<_>>()

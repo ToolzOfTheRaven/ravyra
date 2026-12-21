@@ -269,7 +269,7 @@ mod tests {
             app.handle_key(key(KeyCode::Right)),
             InputAction::None
         ));
-        assert_eq!(theme::current_theme(), theme::ThemeName::Purple);
+        assert_eq!(theme::current_theme(), theme::ThemeName::Dracula);
         assert!(matches!(
             app.handle_key(key(KeyCode::Right)),
             InputAction::None
@@ -283,7 +283,7 @@ mod tests {
         let settings = crate::settings::Settings::load(&home).expect("saved settings");
         assert_eq!(
             settings.theme.as_deref(),
-            Some(theme::ThemeName::Green.label())
+            Some(theme::ThemeName::Forest.label())
         );
         theme::set_theme(previous);
     }
@@ -307,7 +307,7 @@ mod tests {
 
         type_command(&mut app, "/themes");
         app.handle_key(key(KeyCode::Right));
-        assert_eq!(theme::current_theme(), theme::ThemeName::Purple);
+        assert_eq!(theme::current_theme(), theme::ThemeName::Dracula);
         assert!(matches!(
             app.handle_key(key(KeyCode::Esc)),
             InputAction::None

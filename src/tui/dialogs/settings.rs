@@ -649,6 +649,9 @@ impl ThemesDialog {
                         format!(" {} ", if active { glyphs::user_marker() } else { " " }),
                         style,
                     ),
+                    // Each row introduces itself with its own symbol, so the
+                    // picker shows what you are choosing, not just its name.
+                    Span::styled(format!("{} ", glyphs::mark_for(*name)), style),
                     Span::styled(label, style),
                     if active {
                         Span::styled("  ◀ previewing", style.add_modifier(Modifier::ITALIC))
@@ -853,7 +856,7 @@ mod tests {
         let mut dialog = ThemesDialog::new(theme::ThemeName::Cherry);
         assert_eq!(
             dialog.handle_key(KeyCode::Right),
-            DialogAction::Preview(theme::ThemeName::Purple)
+            DialogAction::Preview(theme::ThemeName::Dracula)
         );
         assert_eq!(dialog.handle_key(KeyCode::Esc), DialogAction::Cancelled);
     }
@@ -865,7 +868,7 @@ mod tests {
         dialog.handle_key(KeyCode::Right);
         assert_eq!(
             dialog.handle_key(KeyCode::Enter),
-            DialogAction::Theme(theme::ThemeName::Green)
+            DialogAction::Theme(theme::ThemeName::Forest)
         );
     }
 
