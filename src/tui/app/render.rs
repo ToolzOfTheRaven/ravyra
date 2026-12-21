@@ -56,6 +56,14 @@ impl App {
         }
         if let Some(side) = layout.side {
             let tor = crate::tools::internet::tor_status();
+            // Sampled, not folded into the status snapshot: the panel redraws
+            // at ~30 fps while Tor's own state moves on the order of seconds,
+            // so `live_info` answers from its own short-lived cache.
+            let live_tor = if tor.offline {
+                None
+            } else {
+                crate::tools::internet::tor::live_info()
+            };
             widgets::draw_side_panel(
                 frame,
                 side,
@@ -74,6 +82,7 @@ impl App {
                     tor_last_result: &tor.last_result,
                     tor_requests: tor.requests,
                     tor_rotations: tor.circuit_rotations,
+                    tor_live: live_tor.as_ref(),
                 },
             );
         }
