@@ -55,13 +55,19 @@ fn client_cell() -> &'static Mutex<Option<Arc<TorClient<PreferredRuntime>>>> {
 }
 
 /// Remember the shared client so the side panel can sample its live state.
+///
+/// Called by whoever *owns* the client ([`crate::tools::ToolContext::set_tor`]),
+/// never by [`bootstrap`]: a client that merely exists must not be able to
+/// hijack the panel, which is what let two Tor smoke tests clobber each other's
+/// route through process-wide state.
 pub(crate) fn register(client: &Arc<TorClient<PreferredRuntime>>) {
     let mut guard = client_cell().lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(client.clone());
 }
 
-/// Forget the shared client. Called at shutdown, so a late frame cannot sample
-/// a client the agent has already dropped.
+/// Forget the shared client. Called when the owner lets go of it
+/// ([`crate::tools::ToolContext::take_tor`]), so a late frame cannot sample a
+/// client the agent has already dropped.
 pub(crate) fn unregister() {
     let mut guard = client_cell().lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
@@ -130,25 +136,29 @@ pub async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> 
     let client = match TorClient::create_bootstrapped(config).await {
         Ok(client) => client,
         Err(error) => {
-            let error = anyhow::Error::new(error).context(
+            // No state write here either: the caller folds this error into the
+            // panel's Offline Mode reason (`agent::setup_internet`), so writing
+            // one first would only be overwritten — and would imply this
+            // function reports to the panel when it does not.
+            return Err(anyhow::Error::new(error).context(
                 "bootstrapping the embedded Tor client — the first run downloads the \
                  network consensus and can take up to a minute; retry if this was a timeout",
-            );
-            super::set_bootstrap_state(format!("error: {error:#}"), false);
-            return Err(error);
+            ));
         }
     };
-    // Hand the client to the side panel before announcing success: the panel
-    // would otherwise sample nothing for the first frame after bootstrap.
-    register(&client);
+    // No `register` here on purpose: this function *builds* a client, it does
+    // not own one. The owner installs it via `ToolContext::set_tor`, which is
+    // what makes the side panel sample it.
     super::set_bootstrap_state("bootstrapped (embedded Arti)", true);
     crate::notify::note("pixy: Tor connection established");
     Ok(client)
 }
 
 /// Mark the shared connection as closed at agent shutdown.
+///
+/// Only the reported state changes: dropping the client from the panel's view
+/// is `take_tor`'s job, because that is where ownership actually ends.
 pub fn mark_closed() {
-    unregister();
     super::set_bootstrap_state("closed (agent shutdown)", false);
 }
 
@@ -180,4 +190,15 @@ pub fn isolated(client: &Arc<TorClient<PreferredRuntime>>) -> Arc<TorClient<Pref
 /// How many circuit rotations this process has performed, for the side panel.
 pub fn rotations() -> u64 {
     CIRCUIT_ROTATIONS.load(Ordering::Relaxed)
+}
+
+/// A Tor configuration over `home`, for tests that need real Arti structure.
+///
+/// Exists so ownership tests can build a client without reaching the network:
+/// the same directories `bootstrap` uses, minus the consensus download.
+#[cfg(test)]
+pub(crate) fn tor_config_for_test(home: &Path) -> arti_client::config::TorClientConfig {
+    TorClientConfigBuilder::from_directories(home, home)
+        .build()
+        .expect("a Tor configuration over a fresh directory")
 }
