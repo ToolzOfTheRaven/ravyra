@@ -12,6 +12,12 @@ const PANE_GUTTER: u16 = 1;
 const HEADER_ROWS: u16 = 3;
 const STATUS_ROWS: u16 = 1;
 
+/// Fewest rows the conversation pane is given before the layout stops yielding
+/// space to it. Below `HEADER_ROWS + STATUS_ROWS + MIN_CHAT_ROWS` the status
+/// bar is the first thing to go, because a clipped status line reads worse than
+/// a shorter transcript.
+const MIN_CHAT_ROWS: u16 = 3;
+
 /// Vertical/horizontal split of the terminal into header, conversation pane,
 /// side panel, input pane and status bar.
 ///
@@ -69,15 +75,18 @@ pub(super) fn input_width(area: Rect) -> u16 {
 pub(super) fn pane_layout(area: Rect, input_height: u16) -> PaneLayout {
     let chunks = Layout::vertical([
         Constraint::Length(HEADER_ROWS),
-        Constraint::Min(3),
+        Constraint::Min(MIN_CHAT_ROWS),
         Constraint::Length(STATUS_ROWS),
     ])
     .split(area);
 
     let body = chunks[1];
     if !panel_shown(area) {
-        let rows =
-            Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)]).split(body);
+        let rows = Layout::vertical([
+            Constraint::Min(MIN_CHAT_ROWS),
+            Constraint::Length(input_height),
+        ])
+        .split(body);
         return PaneLayout {
             header: chunks[0],
             chat: rows[0],
@@ -93,8 +102,11 @@ pub(super) fn pane_layout(area: Rect, input_height: u16) -> PaneLayout {
         Constraint::Min(32),
     ])
     .split(body);
-    let rows =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)]).split(cols[2]);
+    let rows = Layout::vertical([
+        Constraint::Min(MIN_CHAT_ROWS),
+        Constraint::Length(input_height),
+    ])
+    .split(cols[2]);
     PaneLayout {
         header: chunks[0],
         chat: rows[0],
@@ -110,7 +122,9 @@ mod tests {
     use crate::tui::app::testkit::*;
     use ratatui::layout::Rect;
 
-    use crate::tui::app::layout::{input_width, pane_layout, side_panel_width};
+    use crate::tui::app::layout::{
+        input_width, pane_layout, side_panel_width, HEADER_ROWS, MIN_CHAT_ROWS, STATUS_ROWS,
+    };
     /// The conversation pane and the side panel must never share a cell, at
     /// any terminal size or input length: flush borders read as one pane
     /// painting over the other.
@@ -222,5 +236,89 @@ mod tests {
         // Too short: same, even when there is width for it.
         let short = pane_layout(Rect::new(0, 0, 120, 9), 3);
         assert!(short.side.is_none(), "120x9 should drop the side panel");
+    }
+
+    /// The panes tile the terminal exactly: every row is claimed once, none
+    /// twice, and the status bar is all-or-nothing.
+    ///
+    /// Written after a false alarm. Reading a probe dump I took a cramped
+    /// height for a pane drawn outside the terminal; the layout was right.
+    /// `Layout` feeds its constraints in order and clamps, so on a short
+    /// terminal the status bar simply drops to zero rows and the conversation
+    /// keeps the space. Nothing asserted that, though — so a future constraint
+    /// edit could introduce a gap or a double-claimed row and stay green.
+    #[test]
+    fn panes_tile_the_terminal_exactly() {
+        for h in 1u16..=30 {
+            for w in [40u16, 68, 84, 120, 200] {
+                for input_len in [0usize, 500, 3000] {
+                    let area = Rect::new(0, 0, w, h);
+                    let mut app = seeded_app();
+                    app.input = "word ".repeat(input_len / 5);
+                    let layout = pane_layout(area, app.input_pane_height(input_width(area)));
+                    let where_ = format!("{w}x{h} in={input_len}");
+
+                    let covered = u32::from(layout.header.height)
+                        + u32::from(layout.chat.height)
+                        + u32::from(layout.input.height)
+                        + u32::from(layout.status.height);
+                    assert_eq!(
+                        covered,
+                        u32::from(h),
+                        "{where_}: panes cover {covered} of {h} rows — a gap means a row no \
+                         pane paints, an overshoot a row claimed twice"
+                    );
+
+                    // The status bar either owns its row or none of it: a
+                    // partial bar would clip the status line mid-glyph.
+                    assert!(
+                        layout.status.height == 0 || layout.status.height == STATUS_ROWS,
+                        "{where_}: status bar is {} rows, expected 0 or {}",
+                        layout.status.height,
+                        STATUS_ROWS
+                    );
+                    if layout.status.height > 0 {
+                        assert_eq!(
+                            layout.status.bottom(),
+                            area.bottom(),
+                            "{where_}: status bar does not sit on the last row"
+                        );
+                    }
+
+                    // Rows stack without overlap: chat above input above status.
+                    assert!(
+                        layout.input.y >= layout.chat.bottom(),
+                        "{where_}: input {:?} starts inside chat {:?}",
+                        layout.input,
+                        layout.chat
+                    );
+                    if layout.status.height > 0 {
+                        assert!(
+                            layout.input.y >= layout.status.bottom()
+                                || layout.input.bottom() <= layout.status.y,
+                            "{where_}: input {:?} overlaps status {:?}",
+                            layout.input,
+                            layout.status
+                        );
+                    }
+
+                    // The load-bearing half: tiling alone is satisfied by any
+                    // partition, so it does not say the status bar still owns
+                    // its row. The bar is present exactly when the terminal has
+                    // room for the header, a minimum conversation and the bar.
+                    // Dropping `Length(STATUS_ROWS)` from the split leaves the
+                    // rows still summing to `h` — the freed row is absorbed into
+                    // the conversation — so only this catches it.
+                    let room_for_bar = h >= HEADER_ROWS + STATUS_ROWS + MIN_CHAT_ROWS;
+                    assert_eq!(
+                        layout.status.height,
+                        if room_for_bar { STATUS_ROWS } else { 0 },
+                        "{where_}: status bar owns {} rows, expected {}",
+                        layout.status.height,
+                        if room_for_bar { STATUS_ROWS } else { 0 }
+                    );
+                }
+            }
+        }
     }
 }
