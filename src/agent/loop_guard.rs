@@ -25,10 +25,22 @@ pub(crate) enum LoopVerdict {
 }
 
 impl LoopGuard {
-    const WINDOW: usize = 12;
+    /// Periods the cycle detector inspects, widest last.
+    const CYCLE_PERIODS: [usize; 3] = [2, 3, 4];
     const WARN_RUN: usize = 4;
     const STOP_RUN: usize = 8;
     const CYCLE_REPEATS: usize = 3;
+    /// Entries kept for repetition analysis.
+    ///
+    /// Derived, not chosen: `cycle_repeats` can only count a repeat once the
+    /// window holds `(repeats + 1) * period` entries, so a window of 12 capped
+    /// period 4 at exactly `CYCLE_REPEATS` — one short of the `CYCLE_REPEATS + 1`
+    /// that `Stop` demands. The widest period therefore warned forever and never
+    /// stopped, which is the endless loop this module exists to prevent. Sizing
+    /// the window from the widest period it must serve keeps that invariant true
+    /// when either number changes; `window_covers_every_period_it_detects` pins it.
+    const WINDOW: usize = (Self::CYCLE_REPEATS + 1)
+        * Self::CYCLE_PERIODS[Self::CYCLE_PERIODS.len() - 1];
 
     /// Record one completed tool call and return a verdict about whether the
     /// model is looping. Calls whose results change are progress, not a loop.
@@ -104,7 +116,7 @@ impl LoopGuard {
     }
 
     fn repeating_cycle_period(&self) -> Option<usize> {
-        for period in [2usize, 3, 4] {
+        for period in Self::CYCLE_PERIODS {
             let needed = period * Self::CYCLE_REPEATS;
             if self.recent.len() < needed {
                 continue;
@@ -484,5 +496,59 @@ mod tests {
         assert_ne!(tool_call_signature(&a), tool_call_signature(&c));
         assert_eq!(tool_result_signature(&a), tool_result_signature(&b));
         assert_ne!(tool_result_signature(&a), tool_result_signature(&c));
+    }
+
+    /// The window must be able to hold a full escalation for *every* period the
+    /// detector claims to cover, or the widest ones warn forever.
+    #[test]
+    fn window_covers_every_period_it_detects() {
+        for period in LoopGuard::CYCLE_PERIODS {
+            let needed_for_stop = (LoopGuard::CYCLE_REPEATS + 1) * period;
+            assert!(
+                LoopGuard::WINDOW >= needed_for_stop,
+                "period {period} needs {needed_for_stop} entries to reach Stop, \n\
+                 but the window holds only {}",
+                LoopGuard::WINDOW
+            );
+        }
+    }
+
+    /// The widest period the detector claims to cover must be able to reach
+    /// `Stop`, not just `Warn`.
+    ///
+    /// `cycle_repeats` only counts a repeat when `len >= (repeats + 1) * period`,
+    /// so a 12-entry window caps period 4 at exactly `CYCLE_REPEATS` — and `Stop`
+    /// needs one *more* than that. The guard therefore warned on every 4th call
+    /// and the turn ran forever, which is the endless loop this file exists to
+    /// prevent.
+    #[test]
+    fn a_four_call_cycle_escalates_to_stop() {
+        let mut guard = LoopGuard::default();
+        let calls: Vec<Value> = (0..4)
+            .map(|i| tool_call("read", &format!("cycle{i}.rs")))
+            .collect();
+        let results: Vec<Value> = (0..4)
+            .map(|i| json!({"ok": true, "output": format!("out {i}")}))
+            .collect();
+
+        let mut saw_warn = false;
+        let mut saw_stop = false;
+        'rounds: for _ in 0..10 {
+            for (call, result) in calls.iter().zip(&results) {
+                match guard.check(call, result) {
+                    LoopVerdict::Warn(_) => saw_warn = true,
+                    LoopVerdict::Stop(_) => {
+                        saw_stop = true;
+                        break 'rounds;
+                    }
+                    LoopVerdict::Ok => {}
+                }
+            }
+        }
+        assert!(saw_warn, "a 4-call cycle should warn");
+        assert!(
+            saw_stop,
+            "a persisting 4-call cycle must escalate to Stop, not warn forever"
+        );
     }
 }
