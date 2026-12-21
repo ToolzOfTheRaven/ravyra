@@ -155,6 +155,22 @@ impl App {
                 self.state = AgentState::Cancelled;
                 self.hold_queue_after_cancel();
             }
+            UiEvent::Interjection { content, woven } => {
+                // The worker has taken what the user typed mid-turn. When it
+                // wove the message into the running conversation, its staged copy
+                // must leave the queue: the user can see the words land in the
+                // chat *now*, instead of waiting out the turn and then watching
+                // them arrive a second time as a fresh message.
+                //
+                // Not woven (the turn ended before a boundary): the copy stays
+                // queued and the normal idle flush delivers it, so nothing typed
+                // is ever lost — it is just late, which is the old behaviour.
+                if woven {
+                    self.drop_queued(&content);
+                    self.transcript.push(TranscriptItem::User(content));
+                    self.auto_scroll = true;
+                }
+            }
             UiEvent::CompactionStarted => {
                 self.compacting = true;
                 self.compaction_started = Some(Instant::now());

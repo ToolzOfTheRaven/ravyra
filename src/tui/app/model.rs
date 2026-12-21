@@ -31,6 +31,13 @@ pub enum UiEvent {
     TurnDone,
     /// The user cancelled; partial output is kept and marked.
     Cancelled,
+    /// A message the user typed mid-turn, reported by the worker after it has
+    /// dealt with it. `woven` means the worker inserted it into the running
+    /// conversation at a clean boundary, so the UI's staged copy must leave the
+    /// queue instead of being sent again as a new turn. `false` means the turn
+    /// ended before a boundary was reached: the copy stays queued and the normal
+    /// flush delivers it, so nothing the user typed is ever lost.
+    Interjection { content: String, woven: bool },
     /// A compaction pass is starting: the summarizer call is in flight and
     /// the UI must say so instead of pretending the model is thinking.
     CompactionStarted,
@@ -143,6 +150,11 @@ pub(super) struct StreamingBuf {
 pub enum InputAction {
     None,
     Send(String),
+    /// A message typed *while a turn runs*. The worker takes it on its
+    /// interjection channel and weaves it in at the next clean boundary, so the
+    /// user stays connected mid-task instead of waiting out the whole turn.
+    /// The staged copy stays in the queue: it is the display and the fallback.
+    Interject(String),
     SetModel(ModelConfig),
     /// Turn planning mode on/off in the agent worker.
     SetPlanMode(bool),

@@ -1,6 +1,7 @@
 //! Test helpers shared by the `agent` submodules.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use tokio::sync::mpsc;
 
 use serde_json::{json, Value};
 
@@ -34,6 +35,17 @@ pub(crate) fn temp_config() -> (Config, PathBuf) {
         offline: false,
     };
     (config, dir)
+}
+
+/// An interjection inbox with nothing typed into it.
+///
+/// The sender is dropped with the return value, so a drain sees an empty inbox
+/// — exactly "the user said nothing mid-turn", the state most worker tests
+/// care about. Tests that *do* exercise interjection build their own pair so
+/// they hold the sending end.
+pub(crate) fn no_interjections() -> mpsc::UnboundedReceiver<String> {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    rx
 }
 
 pub(crate) fn tool_call(tool: &str, path: &str) -> Value {

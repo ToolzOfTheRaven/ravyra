@@ -142,6 +142,9 @@ fn handle_key(action: InputAction, worker: &mut Worker, app: &mut App) -> bool {
         bridge::Dispatch::Forward(WorkerCommand::Message(text)) => {
             start_turn(text, worker, app);
         }
+        // Typed mid-turn: straight to the tool loop, not the command channel.
+        // The staged copy stays in the queue until the worker confirms it.
+        bridge::Dispatch::Interject(text) => worker.interject(text),
         bridge::Dispatch::Forward(command) => worker.command(command, app),
         bridge::Dispatch::Cancel => worker.cancel_turn(app),
         bridge::Dispatch::Quit => return true,

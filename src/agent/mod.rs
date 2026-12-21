@@ -38,7 +38,7 @@ use crate::session::Session;
 use crate::tools;
 
 pub use prompt::init_session;
-pub use worker::worker;
+pub use worker::{worker, WorkerPorts};
 
 /// Commands the TUI sends to the background agent worker.
 pub enum WorkerCommand {
@@ -47,6 +47,12 @@ pub enum WorkerCommand {
     /// survive turn errors because the UI state machine owns the queue.
     Message(String),
     /// Apply and persist a new local model configuration.
+    ///
+    /// A message typed *mid-turn* is deliberately not a variant here: this
+    /// channel is drained only by the outer command loop, which is asleep for
+    /// the entire turn. That is the deafness — so interjections travel on their
+    /// own channel ([`WorkerPorts::interject`]) and are polled at clean
+    /// boundaries inside the tool loop instead.
     SetModel(ModelConfig),
     /// Turn planning mode on or off for this worker lifetime.
     SetPlanMode(bool),
