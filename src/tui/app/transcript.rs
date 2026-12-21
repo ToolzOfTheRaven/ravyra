@@ -11,6 +11,12 @@ use ratatui::text::Span;
 use super::model::{DisplayRole, TranscriptItem};
 use super::text::{first_line_preview, pixy_label_spans, split_thinking};
 use super::App;
+
+/// The live thinking box is a fixed 12 rows, padded with empty gutter rows
+/// while the model has not thought that much yet. A box that grows with every
+/// token shoves the answer down the pane on each frame — that is the flicker.
+/// The overflow count lives in the label so no row appears or vanishes.
+const LIVE_THINKING_ROWS: usize = 12;
 /// One logical transcript row before wrapping: the line to draw, the styled
 /// prefix that wrapped continuation lines repeat (hanging indent — thinking
 /// gutter, quote bar, list marker), and the tool card that owns the row for
@@ -170,23 +176,26 @@ impl App {
             // Live tail: re-laid out every frame, never cached.
             let (visible, thinking) = split_thinking(&streaming.text);
             if let Some(think) = thinking.filter(|t| !t.trim().is_empty()) {
+                let think_lines: Vec<&str> = think.lines().collect();
+                let tail = &think_lines[think_lines.len().saturating_sub(LIVE_THINKING_ROWS)..];
+                let hidden = think_lines.len() - tail.len();
+                let label = if hidden > 0 {
+                    format!("THINKING (live) · {} earlier lines", hidden)
+                } else {
+                    "THINKING (live)".to_string()
+                };
                 rows.push(TranscriptRow::plain(Line::from(vec![
                     Span::styled(
                         format!(" {} ", glyphs::thinking()),
                         theme::reasoning_label(),
                     ),
-                    Span::styled("THINKING (live)".to_string(), theme::reasoning_label()),
+                    Span::styled(label, theme::reasoning_label()),
                 ])));
-                let think_lines: Vec<&str> = think.lines().collect();
-                let start = think_lines.len().saturating_sub(8);
-                if start > 0 {
-                    rows.push(TranscriptRow::plain(Line::from(Span::styled(
-                        format!("   ┆ … {} earlier thinking lines", start),
-                        theme::reasoning_gutter(),
-                    ))));
-                }
-                for line in &think_lines[start..] {
+                for line in tail {
                     rows.push(TranscriptRow::thinking(line));
+                }
+                for _ in tail.len()..LIVE_THINKING_ROWS {
+                    rows.push(TranscriptRow::thinking(""));
                 }
             }
             if !visible.trim().is_empty() {
@@ -287,6 +296,7 @@ mod tests {
 
     use crate::tui::chrome::glyphs;
 
+    use super::LIVE_THINKING_ROWS;
     use crate::tui::app::model::{StreamingBuf, TranscriptItem};
     /// Thinking paragraphs keep their gutter on every wrapped row: wrapped
     /// continuation lines align under the block text (hanging indent) instead
@@ -364,5 +374,48 @@ mod tests {
             text.contains("let me write it"),
             "prose before the tool block lost"
         );
+    }
+
+    /// The live thinking box is a constant 13 rows — label plus 12 body rows —
+    /// whether the model has thought one line or forty. A box that grows per
+    /// token shoves the answer down the pane every frame; that is the flicker.
+    #[test]
+    fn the_live_thinking_box_never_changes_height() {
+        let row_texts = |think_lines: usize| {
+            let mut app = seeded_app();
+            app.streaming = Some(StreamingBuf {
+                text: format!("<thinking>{}</thinking>", "step.\n".repeat(think_lines)),
+                started: Instant::now(),
+            });
+            let (lines, _) = app.chat_lines(60);
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for count in [1usize, 5, LIVE_THINKING_ROWS, LIVE_THINKING_ROWS + 8] {
+            let texts = row_texts(count);
+            let label = texts
+                .iter()
+                .position(|row| row.contains("THINKING (live)"))
+                .expect("live thinking label missing");
+            let body: Vec<&String> = texts
+                .iter()
+                .skip(label + 1)
+                .take(LIVE_THINKING_ROWS)
+                .filter(|row| row.starts_with("   │ "))
+                .collect();
+            assert_eq!(
+                body.len(),
+                LIVE_THINKING_ROWS,
+                "{count} thinking lines: box is not a fixed {LIVE_THINKING_ROWS} rows"
+            );
+        }
     }
 }
