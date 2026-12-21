@@ -47,7 +47,12 @@ pub(super) fn seeded_app() -> App {
 
 /// Render `app` into an 80x24 test terminal and return one string per row.
 pub(super) fn render_rows(app: &mut App) -> Vec<String> {
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+    render_rows_at(app, 80, 24)
+}
+
+/// Render `app` into a `width`x`height` test terminal, one string per row.
+pub(super) fn render_rows_at(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
     {
         let mut frame = terminal.get_frame();
         app.render(&mut frame);
@@ -61,6 +66,33 @@ pub(super) fn render_rows(app: &mut App) -> Vec<String> {
                 .collect::<String>()
         })
         .collect()
+}
+
+/// Text of the conversation pane only: the chat area's interior rows, without
+/// borders, the header or the side panel. Soft wrapping shows up as row
+/// breaks here, so this is the right view for content-integrity checks.
+pub(super) fn chat_pane_text(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    {
+        let mut frame = terminal.get_frame();
+        app.render(&mut frame);
+    }
+    let buffer = terminal.current_buffer_mut();
+    let area = buffer.area;
+    let input_height = app.input_pane_height(area.width);
+    let chat = super::layout::pane_layout(area, input_height).chat;
+    let top = chat.y + 1;
+    let bottom = chat.bottom().saturating_sub(1);
+    let left = chat.x + 1;
+    let right = chat.right().saturating_sub(1);
+    (top..bottom)
+        .map(|y| {
+            (left..right)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// App with one image-carrying tool card, for placeholder/anchor tests.

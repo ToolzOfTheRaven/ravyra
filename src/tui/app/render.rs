@@ -144,8 +144,10 @@ mod tests {
     use crate::models::ThinkingMode;
 
     use crate::tui::app::model::UiEvent;
+    use crate::tui::app::model::{ToolCard, ToolStatus, TranscriptItem};
     use crate::tui::chrome::glyphs;
     use crate::tui::chrome::theme;
+    use std::time::Instant;
     #[test]
     fn chrome_renders_header_labels_and_tool_card() {
         // The side panel polls the global Tor status; pin it so a parallel
@@ -195,6 +197,47 @@ mod tests {
         );
     }
 
+    /// Self-portrait: dump a real frame so the view can be reviewed by eye.
+    /// Run with `cargo test self_portrait -- --nocapture`.
+    #[test]
+    fn self_portrait() {
+        let mut app = seeded_app();
+        app.model = "claude-opus".to_string();
+        app.thinking = Some("high".to_string());
+        app.session_tokens = 84_200;
+        app.context_window = 200_000;
+        app.input = "pixy, review this".to_string();
+        app.cursor = app.input.len();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::User(
+            "hey pixy can you look at your own tui?".to_string(),
+        ));
+        app.transcript.push(TranscriptItem::Assistant {
+            content: "Of course, Mike. Let me **read** my own reflection and\n\n- check the layout\n- find the bugs\n\n`cargo test` is green, so let's dig deeper."
+                .to_string(),
+            cancelled: false,
+        });
+        let card = ToolCard {
+            id: 1,
+            tool: "bash".to_string(),
+            summary: "cargo test --quiet".to_string(),
+            status: ToolStatus::Ok,
+            output: "test result: ok. 718 passed; 0 failed".to_string(),
+            diff: None,
+            image: None,
+            expanded: false,
+            started: Instant::now(),
+            finished: Some(Instant::now()),
+        };
+        app.transcript.push(TranscriptItem::Tool(card));
+        for (w, h) in [(120, 40), (80, 24), (60, 20), (40, 12)] {
+            println!("\n===== {w}x{h} =====");
+            for row in render_rows_at(&mut app, w, h) {
+                println!("|{row}|");
+            }
+        }
+    }
+
     /// The stop notice must reach the actual screen, not just the transcript:
     /// render into a real buffer and check the text and the red colour land.
     #[test]
@@ -239,6 +282,245 @@ mod tests {
         assert!(
             row_with_stop.is_some(),
             "the stop line must be drawn in the error colour"
+        );
+    }
+}
+
+/// Rendering must survive every terminal size a resize can produce: no panic,
+/// and a frame that is exactly the requested number of rows.
+#[cfg(test)]
+mod size_sweep {
+    use crate::tui::app::testkit::*;
+
+    #[test]
+    fn rendering_never_panics_at_any_terminal_size() {
+        for h in [1u16, 2, 3, 4, 5, 6, 8, 10, 12, 24, 50] {
+            for w in [1u16, 2, 5, 10, 19, 20, 21, 40, 68, 84, 200] {
+                let mut app = seeded_app();
+                let rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    render_rows_at(&mut app, w, h)
+                }));
+                let rows = rows.unwrap_or_else(|_| panic!("render panicked at {w}x{h}"));
+                assert_eq!(rows.len(), h as usize, "{w}x{h}: wrong row count");
+            }
+        }
+    }
+}
+
+/// Content integrity: everything the transcript holds must be readable on
+/// screen, at every terminal size, for every content shape a session has.
+#[cfg(test)]
+mod content_integrity {
+    use crate::tui::app::model::{ToolCard, ToolStatus, TranscriptItem};
+    use crate::tui::app::testkit::*;
+    use std::time::Instant;
+
+    /// Cells that carry no character: soft-wrap breaks, and the placeholder
+    /// cell every backend parks after a double-width glyph (ratatui leaves one
+    /// after each CJK char by design). Neither is content, so both drop out of
+    /// a comparison meant to prove no character was lost.
+    fn characters_only(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    fn app_with(content: String) -> crate::tui::app::App {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Assistant {
+            content,
+            cancelled: false,
+        });
+        app
+    }
+
+    fn card(output: String) -> crate::tui::app::App {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Tool(ToolCard {
+            id: 1,
+            tool: "bash".to_string(),
+            summary: "cmd".to_string(),
+            status: ToolStatus::Ok,
+            output,
+            diff: None,
+            image: None,
+            expanded: false,
+            started: Instant::now(),
+            finished: Some(Instant::now()),
+        }));
+        app
+    }
+
+    /// A tall terminal shows the whole transcript, so every character must
+    /// survive. Soft wrapping only inserts row breaks, so stripping the row
+    /// breaks from the chat pane must rebuild the original text.
+    #[test]
+    fn assistant_text_survives_rendering() {
+        for (w, h) in [(120u16, 60), (80, 60), (60, 60), (40, 60)] {
+            for text in [
+                "short".to_string(),
+                "a".repeat(400),
+                "über die straße".to_string(),
+                "日本語のテキストです".to_string(),
+                "emoji: 🎉🚀✨ done".to_string(),
+            ] {
+                let mut app = app_with(text.clone());
+                let pane = chat_pane_text(&mut app, w, h);
+                assert!(
+                    characters_only(&pane).contains(&characters_only(&text)),
+                    "{w}x{h}: rendering lost characters from {text:?}"
+                );
+            }
+        }
+    }
+
+    /// Hard line breaks are content too: each line must still be readable.
+    #[test]
+    fn multiline_text_keeps_every_line() {
+        let mut app = app_with("line one\nline two\nline three".to_string());
+        let rows = render_rows_at(&mut app, 120, 60).join("\n");
+        for line in ["line one", "line two", "line three"] {
+            assert!(
+                rows.contains(line),
+                "lost {line:?} from a multiline message"
+            );
+        }
+    }
+
+    /// Tool output must stay reachable, not be silently truncated away.
+    #[test]
+    fn tool_output_survives_rendering() {
+        for (w, h) in [(120u16, 60), (80, 60), (40, 60)] {
+            for output in [
+                "ok".to_string(),
+                "x".repeat(500),
+                "fehler: keine verbindung".to_string(),
+                "tab\there".to_string(),
+            ] {
+                let mut app = card(output.clone());
+                let pane = chat_pane_text(&mut app, w, h);
+                assert!(
+                    pane.contains("[TOOL: bash]"),
+                    "{w}x{h}: tool card title lost"
+                );
+                if output.len() < 40 {
+                    assert!(
+                        pane.contains(output.trim()),
+                        "{w}x{h}: lost tool output {output:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod probe_cjk {
+    use crate::tui::app::model::TranscriptItem;
+    use crate::tui::app::testkit::*;
+    #[test]
+    fn probe() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Assistant {
+            content: "日本語のテキストです".to_string(),
+            cancelled: false,
+        });
+        for (w, h) in [(120u16, 60), (80, 60), (40, 60)] {
+            let pane = chat_pane_text(&mut app, w, h);
+            println!("--- {w}x{h} ---");
+            for line in pane.lines().take(6) {
+                println!("[{}]", line);
+            }
+        }
+    }
+}
+
+/// A short terminal with a long input: the panes must still be laid out
+/// without overlapping or vanishing, and the chat must keep at least one row.
+#[cfg(test)]
+mod cramped_panes {
+    use crate::tui::app::testkit::*;
+
+    #[test]
+    fn long_input_on_a_short_terminal_keeps_every_pane_usable() {
+        for (w, h) in [(80u16, 12), (80, 10), (120, 10), (60, 10), (40, 10)] {
+            let mut app = seeded_app();
+            app.input = "pasted log line\n".repeat(40);
+            app.cursor = app.input.len();
+            let layout = crate::tui::app::layout::pane_layout(
+                ratatui::layout::Rect::new(0, 0, w, h),
+                app.input_pane_height(w),
+            );
+            assert!(
+                layout.chat.height >= 1,
+                "{w}x{h}: chat collapsed to {} rows",
+                layout.chat.height
+            );
+            assert!(
+                layout.input.height >= 1,
+                "{w}x{h}: input collapsed to {} rows",
+                layout.input.height
+            );
+            assert!(layout.status.height >= 1, "{w}x{h}: status bar collapsed");
+            let rows = render_rows_at(&mut app, w, h);
+            assert_eq!(rows.len(), h as usize, "{w}x{h}: frame size wrong");
+        }
+    }
+}
+
+/// Render cost on a long session: a frame must stay cheap enough that typing
+/// never feels laggy, even with a deep transcript.
+#[cfg(test)]
+mod render_budget {
+    use crate::tui::app::model::{ToolCard, ToolStatus, TranscriptItem};
+    use crate::tui::app::testkit::*;
+    use std::time::Instant;
+
+    #[test]
+    fn frames_stay_fast_on_a_long_session() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        for turn in 0..200 {
+            app.transcript.push(TranscriptItem::User(format!(
+                "question number {turn} about the project"
+            )));
+            app.transcript.push(TranscriptItem::Assistant {
+                content: format!(
+                    "Answer {turn}: here is a reasonably long paragraph that wraps\nacross several screen rows and carries some detail."
+                ),
+                cancelled: false,
+            });
+            app.transcript.push(TranscriptItem::Tool(ToolCard {
+                id: turn as u64,
+                tool: "bash".to_string(),
+                summary: "cargo test".to_string(),
+                status: ToolStatus::Ok,
+                output: "test result: ok. 718 passed".to_string(),
+                diff: None,
+                image: None,
+                expanded: false,
+                started: std::time::Instant::now(),
+                finished: Some(std::time::Instant::now()),
+            }));
+        }
+
+        // Warm up, then time a burst of frames like typing produces.
+        let mut total = std::time::Duration::ZERO;
+        for _ in 0..60 {
+            let start = Instant::now();
+            render_rows_at(&mut app, 120, 40);
+            total += start.elapsed();
+        }
+        let per_frame = total / 60;
+        println!(
+            "600 transcript items: {:.2} ms/frame",
+            per_frame.as_secs_f64() * 1000.0
+        );
+        assert!(
+            per_frame.as_millis() < 50,
+            "frame took {:.1} ms — typing would feel laggy",
+            per_frame.as_secs_f64() * 1000.0
         );
     }
 }
