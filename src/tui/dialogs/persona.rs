@@ -14,7 +14,8 @@ use ratatui::{
 };
 
 use crate::persona::{Persona, PixyProfile};
-use crate::ui::{glyphs, textfield::TextField, theme};
+use crate::tui::chrome::{glyphs, theme};
+use crate::tui::render::textfield::TextField;
 
 /// Number of user-profile fields; everything after them is the pixy page.
 const USER_FIELD_COUNT: usize = 6;

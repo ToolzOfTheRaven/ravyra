@@ -15,7 +15,6 @@ mod settings;
 mod tokens;
 mod tools;
 mod tui;
-mod ui;
 
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser};
@@ -75,19 +74,19 @@ async fn main() -> Result<()> {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
     let config = config::Config::from_cli(cli, config::ArgSources::from_matches(&matches))?;
-    ui::theme::configure();
+    tui::chrome::theme::configure();
     // m7: an unknown name used to be dropped with `let _ =`, so a typo in
     // `settings.yaml` silently left the default palette in place and the user
     // had no way to tell their setting was ignored. The fallback still happens
     // (a wrong theme name must not stop the program), but it is reported.
     if let Some(theme) = config.settings.theme.as_deref() {
-        if ui::theme::set_theme_name(theme).is_none() {
+        if tui::chrome::theme::set_theme_name(theme).is_none() {
             notify::note(format!(
                 "Ignoring theme '{theme}' from settings.yaml — unknown name. Valid themes: {}.",
-                ui::theme::all_names()
+                tui::chrome::theme::all_names()
             ));
         }
     }
-    ui::glyphs::configure();
+    tui::chrome::glyphs::configure();
     agent::run(config).await
 }

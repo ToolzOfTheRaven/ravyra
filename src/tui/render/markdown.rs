@@ -14,7 +14,7 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 use unicode_width::UnicodeWidthStr;
 
-use super::{glyphs, theme};
+use crate::tui::chrome::{glyphs, theme};
 
 /// A rendered line plus the styled prefix (quote bar / list marker) that
 /// wrapped continuation lines must repeat, so text hangs under its paragraph

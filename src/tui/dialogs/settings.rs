@@ -21,8 +21,8 @@ use crate::models::{
 use crate::persona::Persona;
 use crate::session::SessionInfo;
 use crate::tokens::TokenProfile;
-use crate::ui::persona::{self, PersonaForm};
-use crate::ui::{glyphs, theme};
+use crate::tui::chrome::{glyphs, theme};
+use crate::tui::dialogs::persona::{self, PersonaForm};
 
 /// Thinking modes in the order offered by the dialog.
 const THINKING_OPTIONS: [&str; 5] = ["off", "low", "medium", "high", "extra high"];

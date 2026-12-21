@@ -14,8 +14,8 @@ use std::time::Duration;
 use tokio::sync::mpsc::{self, error::TryRecvError, UnboundedReceiver, UnboundedSender};
 
 use crate::agent::WorkerCommand;
-use crate::ui::app::{App, InputAction, UiEvent};
-use crate::ui::kitty::Graphics;
+use crate::tui::app::{App, InputAction, UiEvent};
+use crate::tui::render::kitty::Graphics;
 
 /// Grace period for the worker to unwind after `Shutdown` + cancel before we
 /// abort it. A wedged worker must never freeze the quit path — the terminal

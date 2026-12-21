@@ -10,7 +10,7 @@ use crossterm::event::{self, Event, KeyEventKind};
 
 use crate::config::Config;
 use crate::persona::Persona;
-use crate::ui::persona::{self, PersonaForm, PersonaFormAction};
+use crate::tui::dialogs::persona::{self, PersonaForm, PersonaFormAction};
 
 use super::terminal::Screen;
 use super::POLL_INTERVAL;

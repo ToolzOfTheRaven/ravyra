@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use crate::agent::WorkerCommand;
 use crate::config::Config;
 use crate::tools::ToolContext;
-use crate::ui::app::{App, InputAction};
-use crate::ui::kitty::Graphics;
+use crate::tui::app::{App, InputAction};
+use crate::tui::render::kitty::Graphics;
 
 use super::bridge::{self, start_turn, Worker};
 use super::startup::{boot, Runtime};
