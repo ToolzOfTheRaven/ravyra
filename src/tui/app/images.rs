@@ -2,7 +2,7 @@
 
 use crate::tui::chrome::glyphs;
 use crate::tui::chrome::theme;
-use crate::tui::chrome::widgets::truncate_chars;
+use crate::tui::chrome::widgets::{chat_inner_width, truncate_chars, CHAT_INSET};
 use crate::tui::render::kitty;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -84,7 +84,7 @@ impl App {
             TranscriptItem::Tool(card) if card.id == card_id => card.image.as_deref(),
             _ => None,
         })?;
-        let inner_width = main_area.width.saturating_sub(2);
+        let inner_width = chat_inner_width(main_area);
         let (cols, _) = self.image_cell_rect(image, inner_width);
         let top = main_area.y + 1;
         let inner_height = main_area.height.saturating_sub(2);
@@ -102,7 +102,9 @@ impl App {
         Some(kitty::ImageAnchor {
             card_id,
             row: top + (visible_start - viewport_start) as u16,
-            col: main_area.x + 1,
+            // Past the border and the inset, so an image sits in the same
+            // column the transcript text starts at.
+            col: main_area.x + 1 + CHAT_INSET,
             cols,
             rows: visible_rows,
             crop: Self::image_crop(image, rows, skip_rows, visible_rows),

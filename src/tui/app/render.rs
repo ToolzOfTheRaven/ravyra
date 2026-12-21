@@ -34,7 +34,9 @@ impl App {
         let main_area = layout.chat;
         self.chat_area = main_area;
         self.input_area = layout.input;
-        let chat_width = main_area.width.saturating_sub(2);
+        // The inset is the same one `draw_chat` pads with, so the wrapped
+        // rows land inside the padding instead of being clipped by it.
+        let chat_width = widgets::chat_inner_width(main_area);
         let (lines, owners) = self.chat_lines(chat_width);
         let lines = apply_selection(lines, chat_width, self.selection);
         let scroll = self.chat_scroll(&lines, main_area);
@@ -478,7 +480,10 @@ mod side_panel_geometry {
             }
             // Both borders on a content row: `│ │` is chat border, gutter, panel
             // border. A missing pair means panes share a column or bleed.
-            if !panel.iter().any(|strip| strip.contains("route:") && strip.contains("│ │")) {
+            if !panel
+                .iter()
+                .any(|strip| strip.contains("route:") && strip.contains("│ │"))
+            {
                 broken.push(format!("{w}x50 panel borders missing or bleeding"));
             }
             // The panel's own left border must land at the terminal's left edge.
@@ -497,7 +502,75 @@ mod side_panel_geometry {
                 )),
             }
         }
-        assert!(broken.is_empty(), "side panel broken at:\n{}", broken.join("\n"));
+        assert!(
+            broken.is_empty(),
+            "side panel broken at:\n{}",
+            broken.join("\n")
+        );
+    }
+}
+
+/// The conversation's text must keep a clear cell on both sides of the pane:
+/// text flush against a rounded border reads as spilling out of the box.
+#[cfg(test)]
+mod chat_inset {
+    use crate::tui::app::testkit::*;
+    use crate::tui::chrome::widgets::{chat_inner_width, CHAT_INSET};
+    use ratatui::layout::Rect;
+
+    /// The inset is one cell each side, so the text width is the pane minus
+    /// both borders and both insets.
+    #[test]
+    fn inner_width_leaves_the_inset_on_both_sides() {
+        let area = Rect::new(4, 2, 100, 20);
+        assert_eq!(chat_inner_width(area), 100 - 2 - CHAT_INSET * 2);
+        // Degenerate panes clamp instead of underflowing.
+        assert_eq!(chat_inner_width(Rect::new(0, 0, 2, 5)), 0);
+        assert_eq!(chat_inner_width(Rect::new(0, 0, 0, 0)), 0);
+    }
+
+    /// Swept over every width that shows a panel: no content row may put a
+    /// character in the cells immediately inside the conversation's borders.
+    #[test]
+    fn no_conversation_text_touches_its_border() {
+        let mut broken = Vec::new();
+        for w in 84..=140u16 {
+            let area = Rect::new(0, 0, w, 30);
+            let mut app = seeded_app();
+            let rows = render_rows_at(&mut app, w, 30);
+            let chat = crate::tui::app::layout::pane_layout(
+                area,
+                app.input_pane_height(crate::tui::app::layout::input_width(area)),
+            )
+            .chat;
+            // The cells immediately inside each border, not the borders
+            // themselves: with the inset those two columns stay empty.
+            let inner_left = usize::from(chat.x + 1);
+            let inner_right = usize::from(chat.right().saturating_sub(2));
+            // Only the conversation's own rows: the header and the status bar
+            // span the whole terminal and legitimately paint those columns.
+            let first = usize::from(chat.y + 1);
+            let last = usize::from(chat.bottom().saturating_sub(1));
+            for (i, row) in rows
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(last.saturating_sub(first))
+            {
+                let chars: Vec<char> = row.chars().collect();
+                let touching = [inner_left, inner_right]
+                    .iter()
+                    .any(|col| chars.get(*col).is_some_and(|c| !c.is_whitespace()));
+                if touching {
+                    broken.push(format!("{w}x30 row {i} touches a border: |{row}|"));
+                }
+            }
+        }
+        assert!(
+            broken.is_empty(),
+            "chat inset broken at:\n{}",
+            broken.join("\n")
+        );
     }
 }
 

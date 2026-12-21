@@ -121,9 +121,10 @@ impl App {
         // The folder already sits in the header, so down here only the branch
         // earns its space — and it is spelled out, not just a glyph, so the bar
         // reads without the icon.
-        let branch = self.git_branch.as_ref().map(|branch| {
-            Span::styled(format!(" Branch: {branch} "), theme::status_bar())
-        });
+        let branch = self
+            .git_branch
+            .as_ref()
+            .map(|branch| Span::styled(format!(" Branch: {branch} "), theme::status_bar()));
 
         // Try richest to poorest: both, then cost alone, then nothing.
         let candidates: [Vec<Option<Span<'static>>>; 3] = [

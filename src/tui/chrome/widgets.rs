@@ -4,13 +4,28 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
     Frame,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{glyphs, theme};
 use crate::tools::internet::tor::LiveTorInfo;
+
+/// Cells kept empty between the conversation's text and its border, on each
+/// side. Text flush against a rounded border reads as spilling out of the
+/// pane; the inset is what makes the box look like a box.
+pub const CHAT_INSET: u16 = 1;
+
+/// Width available to the conversation's text: the pane minus its two borders
+/// and the inset on both sides.
+///
+/// Every consumer of the chat's text width MUST go through this — the wrap
+/// width, the image anchors and the test harness all have to agree, or the
+/// image ends up misaligned with the text beside it.
+pub fn chat_inner_width(area: Rect) -> u16 {
+    area.width.saturating_sub(2 + CHAT_INSET * 2)
+}
 
 /// What the header bar needs to draw itself (built by the app each frame).
 pub struct HeaderInfo<'a> {
@@ -175,9 +190,8 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
             Some(true) => (glyphs::ok(), theme::ok_text()),
             Some(false) => (glyphs::running(), theme::tagline()),
             None if info.tor_bootstrapped => (glyphs::ok(), theme::ok_text()),
-            None
-                if info.tor_state.contains("bootstrapping")
-                    || info.tor_state.contains("progress") =>
+            None if info.tor_state.contains("bootstrapping")
+                || info.tor_state.contains("progress") =>
             {
                 (glyphs::running(), theme::tagline())
             }
@@ -215,10 +229,7 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
                 lines.push(Line::from(vec![
                     label("stuck: "),
                     Span::styled(
-                        truncate_chars(
-                            &live.blocked,
-                            inner.width.saturating_sub(7) as usize,
-                        ),
+                        truncate_chars(&live.blocked, inner.width.saturating_sub(7) as usize),
                         theme::error_text(),
                     ),
                 ]));
@@ -312,6 +323,7 @@ pub fn draw_chat(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme::chat_border())
+        .padding(Padding::horizontal(CHAT_INSET))
         .title(title)
         .title_style(theme::pixy_label());
     // `Paragraph` composes every line it is handed before it writes the first
@@ -795,9 +807,14 @@ mod tests {
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
                     .expect("backend");
             slow.draw(|f| {
+                // The reference must carry the same geometry as `draw_chat`,
+                // padding included: this test compares the *slice* against the
+                // *full render*, so a differing inset would only ever show up
+                // as a one-cell shift on every row.
                 let block = Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
+                    .padding(Padding::horizontal(CHAT_INSET))
                     .title(" x ");
                 Paragraph::new(lines.clone())
                     .block(block)
@@ -959,10 +976,7 @@ mod tests {
             !text.contains("not exposed by API"),
             "the placeholder exit line is still drawn: {text}"
         );
-        assert!(
-            !text.contains("exit:"),
-            "an exit line came back: {text}"
-        );
+        assert!(!text.contains("exit:"), "an exit line came back: {text}");
     }
 
     /// Live progress is the one line that keeps moving, so it must be drawn
@@ -999,7 +1013,10 @@ mod tests {
         info.tor_live = Some(&healthy);
         let text = side_panel_text(&info);
         assert!(text.contains("100%"), "missing full progress: {text}");
-        assert!(!text.contains("stuck:"), "healthy client shows a blockage: {text}");
+        assert!(
+            !text.contains("stuck:"),
+            "healthy client shows a blockage: {text}"
+        );
 
         let stuck = LiveTorInfo {
             progress_frac: 0.3,
@@ -1041,10 +1058,9 @@ mod tests {
         for width in 20u16..=60 {
             let mut info = sample_info(false);
             info.tor_live = Some(&live);
-            let mut terminal = ratatui::Terminal::new(
-                ratatui::backend::TestBackend::new(width, 24),
-            )
-            .expect("test backend");
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24))
+                    .expect("test backend");
             terminal
                 .draw(|frame| draw_side_panel(frame, frame.area(), &info))
                 .expect("draw");
@@ -1066,7 +1082,11 @@ mod tests {
                 }
             }
         }
-        assert!(broken.is_empty(), "progress bar overflows:\n{}", broken.join("\n"));
+        assert!(
+            broken.is_empty(),
+            "progress bar overflows:\n{}",
+            broken.join("\n")
+        );
     }
 
     #[test]
@@ -1141,10 +1161,8 @@ mod portrait_tor_panel {
             tor_live: Some(&live),
         };
         println!("\n===== ready =====");
-        let mut terminal = ratatui::Terminal::new(
-            ratatui::backend::TestBackend::new(38, 24),
-        )
-        .expect("backend");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(38, 24)).expect("backend");
         terminal
             .draw(|f| draw_side_panel(f, f.area(), &info))
             .expect("draw");
@@ -1162,16 +1180,12 @@ mod portrait_tor_panel {
             ready: false,
             blocked: "We seem to be offline — no connection".to_string(),
         };
-        let mut info2 = SidePanelInfo {
-            ..info
-        };
+        let mut info2 = SidePanelInfo { ..info };
         info2.tor_live = Some(&stuck);
         info2.tor_state = "bootstrapping (downloading consensus)…";
         println!("\n===== stuck =====");
-        let mut terminal = ratatui::Terminal::new(
-            ratatui::backend::TestBackend::new(38, 24),
-        )
-        .expect("backend");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(38, 24)).expect("backend");
         terminal
             .draw(|f| draw_side_panel(f, f.area(), &info2))
             .expect("draw");

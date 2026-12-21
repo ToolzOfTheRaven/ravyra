@@ -503,6 +503,12 @@ aspirational items.
   flush against each other their rounded borders share a column and read as one
   pane overriding the other. There is a test that no panes overlap at any size,
   and one that pins the panel to the left of the chat.
+- The conversation keeps `CHAT_INSET = 1` empty cell on each side, so text never
+  touches its border. `widgets::chat_inner_width(area)` is the single source for
+  that width: the wrap width, the Kitty image anchors and the `draw_chat`
+  padding all read it, and a differing value would misalign images against the
+  text beside them. A test sweeps every panel width and fails if any
+  conversation row puts a character in the cells inside the borders.
 
 ### 3. Mouse control
 - MUST enable mouse capture (SGR 1006 for coordinates beyond column 223). Wheel

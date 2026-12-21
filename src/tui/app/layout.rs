@@ -57,7 +57,8 @@ fn panel_shown(area: Rect) -> bool {
 /// rows once the panel column is taken away.
 pub(super) fn input_width(area: Rect) -> u16 {
     if panel_shown(area) {
-        area.width.saturating_sub(side_panel_width(area.width) + PANE_GUTTER)
+        area.width
+            .saturating_sub(side_panel_width(area.width) + PANE_GUTTER)
     } else {
         area.width
     }
@@ -75,8 +76,8 @@ pub(super) fn pane_layout(area: Rect, input_height: u16) -> PaneLayout {
 
     let body = chunks[1];
     if !panel_shown(area) {
-        let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)])
-            .split(body);
+        let rows =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)]).split(body);
         return PaneLayout {
             header: chunks[0],
             chat: rows[0],
@@ -92,8 +93,8 @@ pub(super) fn pane_layout(area: Rect, input_height: u16) -> PaneLayout {
         Constraint::Min(32),
     ])
     .split(body);
-    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)])
-        .split(cols[2]);
+    let rows =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(input_height)]).split(cols[2]);
     PaneLayout {
         header: chunks[0],
         chat: rows[0],
@@ -180,29 +181,24 @@ mod tests {
             let side = layout.side.expect("panel shown at this size");
 
             assert_eq!(
-                layout.input.x,
-                layout.chat.x,
+                layout.input.x, layout.chat.x,
                 "{w}x{h}: input {:?} is not under chat {:?}",
-                layout.input,
-                layout.chat
+                layout.input, layout.chat
             );
             assert_eq!(
-                layout.input.width,
-                layout.chat.width,
+                layout.input.width, layout.chat.width,
                 "{w}x{h}: input {:?} is not as wide as chat {:?}",
-                layout.input,
-                layout.chat
+                layout.input, layout.chat
             );
             assert_eq!(
                 side.height,
                 layout.chat.height + layout.input.height,
-                "{w}x{h}: panel {:?} does not span chat + input", 
+                "{w}x{h}: panel {:?} does not span chat + input",
                 side
             );
             assert_eq!(
-                side.y,
-                layout.chat.y,
-                "{w}x{h}: panel {:?} does not start with the chat", 
+                side.y, layout.chat.y,
+                "{w}x{h}: panel {:?} does not start with the chat",
                 side
             );
         }
