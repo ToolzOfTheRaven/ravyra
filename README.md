@@ -11,6 +11,7 @@ and paints, listens, remembers and wanders the web through Tor while it works.*
 [![Tests](https://img.shields.io/badge/tests-716_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-pixy)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
+[![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
 
 `cargo build --release` · no runtime dependencies outside crates.io · no cloud, no API key, no telemetry
 
@@ -365,6 +366,12 @@ find src -name '*.rs' | xargs wc -l | tail -1   # ~44,300 lines
   *and* the tool guards race, so a stalled stream stops immediately and a
   `bash`/`write`/`edit` about to run is refused instead of executing after the
   interrupt.
+
+---
+
+## 📄 license
+
+MIT — see [LICENSE](LICENSE).
 
 ---
 
