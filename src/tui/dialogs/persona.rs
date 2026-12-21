@@ -70,13 +70,6 @@ pub struct PersonaForm {
     focus: usize,
     /// Transient message shown when a submit was rejected (e.g. empty name).
     error: Option<String>,
-    /// Voice few-shots carried through untouched.
-    ///
-    /// The form has no field for them, so without this a submit would rebuild
-    /// `PixyProfile` from the buffers alone and silently delete every example
-    /// the user hand-wrote into `persona.yaml`. Editing the form must never be
-    /// able to destroy data it does not display.
-    voice_examples: Vec<String>,
 }
 
 impl PersonaForm {
@@ -183,7 +176,6 @@ impl PersonaForm {
             fields,
             focus: 0,
             error: None,
-            voice_examples: pixy.voice_examples.clone(),
         }
     }
 
@@ -331,7 +323,6 @@ impl PersonaForm {
             behavior: field_text(10),
             appearance: field_text(11),
             wants: field_text(12),
-            voice_examples: self.voice_examples.clone(),
         };
         Some(Persona {
             user_name: Some(user_name),
