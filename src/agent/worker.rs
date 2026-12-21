@@ -665,11 +665,12 @@ mod tests {
             next_tool_id: 1,
         };
 
-        let child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawning the background job");
-        let pid = child.id();
+        // Spawned the way the bash tool spawns: its own process group, so this
+        // exercises the group kill rather than falling through to `child.kill()`.
+        let mut command = std::process::Command::new("sleep");
+        tools::own_process_group(&mut command);
+        let child = command.arg("30").spawn().expect("spawning the background job");
+        let pid = child.id() as i32;
         worker.tools.jobs.insert(
             "job-1".to_string(),
             tools::JobRecord {
@@ -686,11 +687,15 @@ mod tests {
         assert!(worker.tools.jobs.is_empty(), "the old job registry is gone");
         // Give the signal a moment to land, then confirm the process is dead.
         std::thread::sleep(std::time::Duration::from_millis(300));
+        // `kill(pid, 0)` probes liveness without sending a signal. Probing the
+        // pid directly, not the group: after `child.wait()` reaps it the pid is
+        // gone either way, so this pins "the job died" — it does *not* by itself
+        // prove the whole group was signalled.
+        // SAFETY: `kill` is async-signal-safe; signal 0 performs error checking
+        // only and delivers nothing.
+        let alive = unsafe { libc::kill(pid, 0) == 0 };
         assert!(
-            !std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .status()
-                .is_ok_and(|status| status.success()),
+            !alive,
             "job {pid} must not survive the restore"
         );
     }

@@ -32,19 +32,39 @@ pub struct JobRecord {
     pub out_path: PathBuf,
 }
 
+/// Signal a whole process group with `kill(-pgid, sig)`.
+///
+/// A child spawned via [`own_process_group`] leads its own group, so its pid *is*
+/// the group id and callers can pass it straight through.
+///
+/// This calls into `libc` rather than shelling out to `/bin/kill` on purpose: a
+/// subprocess leaks its stderr into the parent (a stale pid printed
+/// `kill: no such process` into an otherwise silent test suite), and it needs the
+/// `kill` binary to exist at all — which minimal containers do not guarantee.
+#[cfg(unix)]
+pub(crate) fn signal_process_group(pgid: i32, signal: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: `kill` is async-signal-safe and takes only plain integers; a
+    // negative pgid signals the group, which is exactly the intent here.
+    let rc = unsafe { libc::kill(-pgid, signal) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Kill a spawned shell *and its whole process group* (Review 2.1).
 ///
 /// `Child::kill` only signals the direct `bash` child, so a `bash -c 'npm start'`
 /// kill leaves npm and its children running forever. Commands are spawned with
 /// `process_group(0)`, which makes the shell its own group leader — so the
-/// group id equals the child pid and `kill -TERM -<pgid>` reaches the tree.
+/// group id equals the child pid and `signal_process_group` reaches the tree.
 #[cfg(unix)]
 pub(crate) fn kill_process_group(child: &mut std::process::Child) {
-    let pgid = child.id() as i32;
-    // TERM first so children can clean up, then the group is gone either way.
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &format!("-{pgid}")])
-        .status();
+    // TERM first so children can clean up. A group that already exited is not an
+    // error worth reporting: `child.kill()` below is what guarantees the handle
+    // is reaped either way.
+    let _ = signal_process_group(child.id() as i32, libc::SIGTERM);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1134,5 +1154,86 @@ mod tests {
         let err = remember(&mut ctx, &json!({"fact":"x".repeat(501)})).unwrap_err();
         assert!(err.to_string().contains("too long"));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The claim `kill_process_group` exists to make: a *grandchild* dies with
+    /// the shell. `Child::kill` only signals the direct child, so a
+    /// `bash -c 'npm start'` teardown used to leave npm — and its children —
+    /// running forever, reparented to init.
+    #[cfg(unix)]
+    #[test]
+    fn killing_a_process_group_reaches_grandchildren() {
+        let dir = std::env::temp_dir().join(format!(
+            "pixy-group-kill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+
+        // The `npm start` shape: bash backgrounds a child and then waits, so the
+        // sleep is a child of the shell and a grandchild of this test.
+        let mut command = std::process::Command::new("bash");
+        command
+            .arg("-c")
+            .arg(format!("sleep 30 & echo $! > {}; wait", pid_file.display()));
+        super::own_process_group(&mut command);
+        let mut child = command.spawn().expect("spawning the shell");
+
+        // Wait for the grandchild to record its pid, so the kill is not racing
+        // the spawn and asserting against an empty group.
+        let grandchild = wait_for_recorded_pid(&pid_file);
+        super::kill_process_group(&mut child);
+
+        assert!(
+            !pid_survives(grandchild, std::time::Duration::from_secs(2)),
+            "grandchild {grandchild} outlived its process group"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Block until `path` holds a pid, or fail loudly. Polling beats a fixed
+    /// sleep: the shell may not have forked yet.
+    #[cfg(unix)]
+    fn wait_for_recorded_pid(path: &std::path::Path) -> i32 {
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the shell never recorded its grandchild's pid");
+    }
+
+    /// True if `pid` is still around at the end of `budget`.
+    ///
+    /// The poll is not laziness: a just-signalled grandchild is reparented to
+    /// init, which reaps it a moment later — and a zombie still answers
+    /// `kill(pid, 0)` as alive, so one check would be a race.
+    ///
+    /// Returning early on death and only returning `true` once the budget burns
+    /// down matters: a grandchild that ignores SIGTERM must report as *surviving*.
+    /// Checking `elapsed >= budget` in the same condition as `kill != 0` would
+    /// fold "still alive after two seconds" into "dead", and the test would pass
+    /// against the very leak it exists to catch.
+    #[cfg(unix)]
+    fn pid_survives(pid: i32, budget: std::time::Duration) -> bool {
+        let started = std::time::Instant::now();
+        loop {
+            // SAFETY: `kill` is async-signal-safe and signal 0 only performs
+            // error checking — it delivers nothing.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return false; // gone: signalled, and init has reaped it
+            }
+            if started.elapsed() >= budget {
+                return true; // alive for the whole budget: the leak
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }

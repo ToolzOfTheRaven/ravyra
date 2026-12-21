@@ -148,9 +148,9 @@ async fn run_foreground(
         Wait::Failed => (None, false, false),
     };
     if !matches!(wait, Wait::Finished(_)) {
-        // Signal the group as a std child (the pid is the group leader), then
-        // reap the tokio handle — the tree dies, not just the `bash` wrapper.
-        kill_process_group_std(child.id());
+        // The pid is the group leader, so one TERM reaches the whole tree — not
+        // just the `bash` wrapper. Then reap the tokio handle.
+        signal_group_tokio(child.id());
         let _ = child.kill().await;
         let _ = child.wait().await; // reap
     }
@@ -241,14 +241,16 @@ fn job_script(ctx: &ToolContext, command: &str, pwd_file: Option<&std::path::Pat
     }
 }
 
-/// Signal a spawned shell's whole process group (used for tokio children,
-/// whose `Child` is not `std::process::Child`).
-fn kill_process_group_std(pid: Option<u32>) {
+/// Signal a spawned shell's whole process group, for tokio children whose
+/// `Child` is not `std::process::Child` and so has no `kill_process_group`.
+///
+/// Delegates to [`super::signal_process_group`] rather than shelling out to
+/// `/bin/kill`: a subprocess leaks its stderr into ours, and needs the `kill`
+/// binary to exist — minimal containers do not guarantee it.
+fn signal_group_tokio(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .status();
+        let _ = super::signal_process_group(pid as i32, libc::SIGTERM);
     }
 }
 
