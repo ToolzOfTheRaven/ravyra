@@ -416,6 +416,14 @@ fn parse_url(raw: &str) -> Result<Url> {
     }
 }
 
+/// Each ignored Tor smoke test gets its own Arti home: `--ignored` runs them
+/// in one process, and two clients bootstrapping into the same directory fight
+/// over it. Shared so sibling test modules can use it.
+#[cfg(test)]
+fn tor_smoke_home(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("pixy-tor-smoke-{tag}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,7 +481,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_tor_fetch_smoke() {
-        let home = std::env::temp_dir().join("pixy-tor-smoke");
+        let home = tor_smoke_home("fetch");
         std::fs::create_dir_all(&home).unwrap();
         let client = tor::bootstrap(&home).await.expect("bootstrap tor");
         let url = Url::parse("https://example.com/").unwrap();
@@ -495,7 +503,7 @@ mod circuit_rotation_tests {
     #[tokio::test]
     #[ignore]
     async fn a_rotated_circuit_is_a_different_client_and_still_reaches_the_network() {
-        let home = std::env::temp_dir().join("pixy-tor-smoke");
+        let home = tor_smoke_home("rotation");
         std::fs::create_dir_all(&home).unwrap();
         let client = tor::bootstrap(&home).await.expect("bootstrap tor");
         let before = tor::rotations();
