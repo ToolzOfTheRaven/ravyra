@@ -314,14 +314,47 @@ pub fn draw_chat(
         .border_style(theme::chat_border())
         .title(title)
         .title_style(theme::pixy_label());
+    // `Paragraph` composes every line it is handed before it writes the first
+    // visible row, so passing the whole transcript makes a frame cost
+    // O(scrollback): 20 ms per frame on a long session, against 1 ms for the
+    // viewport. When the rows arrive pre-wrapped one-to-one with visual rows —
+    // the normal case — the visible window is a plain slice. Anything else
+    // falls back to the full render, keeping the `Wrap` safety net correct.
+    let (text, offset) = match prewrapped_window(&lines, scroll, total_visual, view_height) {
+        Some((from, to)) => (lines[from..to].to_vec(), 0),
+        None => (lines, scroll),
+    };
     // Lines arrive pre-wrapped to the pane width from the app, so this wrap
     // is a safety net only — it keeps pathological lines visible instead of
     // silently truncating them.
-    let paragraph = Paragraph::new(lines)
+    let paragraph = Paragraph::new(text)
         .block(block)
-        .scroll((scroll, 0))
+        .scroll((offset, 0))
         .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
+}
+
+/// Logical row range covering the visible window, or `None` when rows are not
+/// one-to-one with visual rows and the full transcript must be rendered.
+///
+/// `visual_line_count` is already the source of truth for scroll math; comparing
+/// it with the row count tells us whether any logical line wrapped, without
+/// re-wrapping the transcript to find out.
+fn prewrapped_window(
+    lines: &[Line],
+    scroll: u16,
+    total_visual: u16,
+    view_height: u16,
+) -> Option<(usize, usize)> {
+    let rows = u16::try_from(lines.len()).ok()?;
+    if rows != total_visual {
+        return None;
+    }
+    let from = usize::from(scroll).min(lines.len());
+    let to = from
+        .saturating_add(usize::from(view_height))
+        .min(lines.len());
+    Some((from, to))
 }
 
 /// What the input pane needs to draw itself (built by the app each frame).
@@ -731,6 +764,89 @@ pub fn draw_follow_pill(frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::widgets::Widget;
+
+    /// `draw_chat` must show the same rows whether it slices the transcript or
+    /// renders all of it. The slice is the fast path, so an off-by-one in the
+    /// window would show up here as a blank or shifted pane.
+    #[test]
+    fn sliced_chat_matches_the_full_render() {
+        let lines: Vec<Line> = (0..400).map(|i| Line::from(format!("row {i}"))).collect();
+        let area = Rect::new(0, 0, 30, 10);
+        let view_height = area.height.saturating_sub(2);
+
+        for scroll in [0u16, 1, 195, 390, 399, 500] {
+            let mut fast =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                    .expect("backend");
+            fast.draw(|f| {
+                draw_chat(
+                    f,
+                    area,
+                    lines.clone(),
+                    scroll,
+                    lines.len() as u16,
+                    view_height,
+                )
+            })
+            .expect("draw");
+
+            let mut slow =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                    .expect("backend");
+            slow.draw(|f| {
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .title(" x ");
+                Paragraph::new(lines.clone())
+                    .block(block)
+                    .scroll((scroll, 0))
+                    .wrap(Wrap { trim: false })
+                    .render(area, f.buffer_mut());
+            })
+            .expect("draw");
+
+            assert_eq!(
+                inner_rows(&fast, area),
+                inner_rows(&slow, area),
+                "scroll {scroll}: sliced chat pane differs from the full render"
+            );
+        }
+    }
+
+    /// Content rows inside the border, ignoring the block title: the slice must
+    /// not change what the conversation shows, only how it is drawn.
+    fn inner_rows(
+        terminal: &ratatui::Terminal<ratatui::backend::TestBackend>,
+        area: Rect,
+    ) -> Vec<String> {
+        let buf = terminal.backend().buffer().clone();
+        let top = area.y + 1;
+        let height = area.height.saturating_sub(2);
+        (top..top + height)
+            .map(|row| {
+                (area.x..area.right())
+                    .map(|col| buf[(col, row)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// A wrapped line makes rows and visual rows disagree, so the window cannot
+    /// be sliced and the full render has to stay in charge.
+    #[test]
+    fn wrapped_rows_fall_back_to_the_full_render() {
+        assert!(prewrapped_window(&[], 0, 0, 8).is_some());
+        assert!(prewrapped_window(&[Line::from("a")], 0, 1, 8).is_some());
+        assert!(
+            prewrapped_window(&[Line::from("a")], 0, 3, 8).is_none(),
+            "one logical row spanning three visual rows must not be sliced"
+        );
+        let lines = vec![Line::from("a"), Line::from("b")];
+        assert_eq!(prewrapped_window(&lines, 0, 2, 8), Some((0, 2)));
+        assert_eq!(prewrapped_window(&lines, 1, 2, 8), Some((1, 2)));
+    }
 
     /// The pane height the app measures must cover every row `draw_input`
     /// produces, or the cursor scrolls out of a too-short box.
