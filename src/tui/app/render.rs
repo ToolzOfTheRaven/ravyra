@@ -436,6 +436,59 @@ mod probe_cjk {
     }
 }
 
+/// The side panel must keep its content inside its own columns: labels intact,
+/// both borders present, and nothing borrowed from the chat pane beside it.
+#[cfg(test)]
+mod side_panel_geometry {
+    use crate::tui::app::testkit::*;
+
+    /// Every width that shows a panel, not just one guess.
+    const PANEL_WIDTHS: std::ops::RangeInclusive<u16> = 84..=220;
+
+    /// The panel plus its gutter, taken from the right edge of a rendered row.
+    /// Slicing first matters: a `contains` over the whole row would also match
+    /// the same word sitting in the chat pane beside it.
+    fn panel_columns(row: &str) -> String {
+        let chars: Vec<char> = row.chars().collect();
+        chars[chars.len().saturating_sub(34)..].iter().collect()
+    }
+
+    #[test]
+    fn side_panel_labels_render_intact_at_real_geometry() {
+        let mut broken = Vec::new();
+        for w in PANEL_WIDTHS {
+            let mut app = seeded_app();
+            let rows = render_rows_at(&mut app, w, 50);
+            let panel: Vec<String> = rows.iter().map(|row| panel_columns(row)).collect();
+            for label in ["Model", "usage:", "state:", "route:", "Context"] {
+                if !panel.iter().any(|strip| strip.contains(label)) {
+                    broken.push(format!("{w}x50 panel column lost {label:?}"));
+                }
+            }
+            // Both borders on a content row: `│ │` is chat border, gutter, panel
+            // border. A missing pair means panes share a column or bleed.
+            if !panel.iter().any(|strip| strip.contains("route:") && strip.contains("│ │")) {
+                broken.push(format!("{w}x50 panel borders missing or bleeding"));
+            }
+            // The panel's own right border must land inside the terminal. The
+            // status bar also ends a row, so check the panel row, not the last.
+            let label_row = rows
+                .iter()
+                .find(|row| row.contains("route: per-stream"))
+                .cloned()
+                .unwrap_or_default();
+            let chars: Vec<char> = label_row.chars().collect();
+            match chars.last() {
+                Some('│') => {}
+                other => broken.push(format!(
+                    "{w}x50 side panel right border is {other:?}: |{label_row}|"
+                )),
+            }
+        }
+        assert!(broken.is_empty(), "side panel broken at:\n{}", broken.join("\n"));
+    }
+}
+
 /// A short terminal with a long input: the panes must still be laid out
 /// without overlapping or vanishing, and the chat must keep at least one row.
 #[cfg(test)]
