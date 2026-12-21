@@ -1,0 +1,877 @@
+//! The interactive worker: command handling and worker state.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use crate::compaction::{self, CompactionPolicy, TokenMeter};
+use crate::llm::{visible_reply, LlmClient};
+use crate::models::{ModelConfig, VisionMode};
+use crate::session::Session;
+use crate::tools;
+use crate::tools::ToolContext;
+use crate::tui::app::UiEvent;
+
+use super::attach::{parse_user_attachments, resolve_image_paths};
+use super::diff::{build_diff, pre_edit_content};
+use super::loop_guard::{looks_incomplete_reply, LoopGuard, LoopVerdict};
+use super::prompt::system_message;
+use super::summarize::{describe_tool, format_tool_result_text, summarize_result};
+use super::turn::{compact_if_needed, CompactionCheck, CompactionGate};
+use super::vision::{
+    build_user_message, effective_user_text, tool_image_payload, tool_result_message,
+};
+use super::WorkerCommand;
+
+/// Shared state for one interactive worker lifetime.
+pub(crate) struct Worker {
+    client: LlmClient,
+    pub(crate) tools: ToolContext,
+    pub(crate) session: Session,
+    /// Compaction policy for the context window; `None` when the window is
+    /// too small for the margin math (compaction disabled, doc §5.8).
+    policy: Option<CompactionPolicy>,
+    /// Planning mode: when on, every model call gets the planning
+    /// instructions plus a fresh PLAN.md reminder (transient, not persisted).
+    plan_mode: bool,
+    /// Compaction give-up state for this session (Review Bug 1).
+    compaction_gate: CompactionGate,
+    /// M11: prices this endpoint's context — the configured character weights
+    /// plus the correction learned from the server's own `usage.prompt_tokens`.
+    /// Uncalibrated on a server that never reports usage, where the plain
+    /// heuristic stands alone.
+    token_meter: TokenMeter,
+    events: mpsc::UnboundedSender<UiEvent>,
+    cancel: Arc<AtomicBool>,
+    next_tool_id: u64,
+}
+
+/// Background agent task: owns the session, streams events to the TUI.
+/// The cancel flag is owned by the caller (the TUI) so it can interrupt a
+/// stuck stream from outside — e.g. on quit, before the bounded join.
+pub async fn worker(
+    client: LlmClient,
+    tools: ToolContext,
+    session: Session,
+    context_window: usize,
+    mut commands: mpsc::UnboundedReceiver<WorkerCommand>,
+    events: mpsc::UnboundedSender<UiEvent>,
+    cancel: Arc<AtomicBool>,
+) {
+    // Read the profile before `tools` moves into the worker.
+    let token_profile = tools.config.token_profile;
+    let mut worker = Worker {
+        client,
+        tools,
+        session,
+        policy: CompactionPolicy::for_window(context_window),
+        plan_mode: false,
+        compaction_gate: CompactionGate::default(),
+        token_meter: TokenMeter::new(token_profile),
+        events,
+        cancel: cancel.clone(),
+        next_tool_id: 1,
+    };
+    // Process-spawning tools share the worker's flag, so Esc kills a running
+    // child instead of waiting out that command's timeout.
+    worker.tools.set_cancel(cancel);
+
+    // The session is seeded with the system prompt at startup, so the meter
+    // must not wait for the first user turn to report a non-zero size.
+    let _ = worker.events.send(UiEvent::ContextUsage {
+        tokens: worker.token_meter.messages(&worker.request_messages()),
+    });
+
+    while let Some(command) = commands.recv().await {
+        match command {
+            WorkerCommand::Message(text) => {
+                worker.reset_cancel();
+                let outcome = worker.run_turn(&text).await;
+                match outcome {
+                    Ok(()) => {
+                        let _ = worker.events.send(UiEvent::TurnDone);
+                    }
+                    Err(error) => {
+                        let _ = worker.events.send(UiEvent::Error(error.to_string()));
+                    }
+                }
+            }
+            WorkerCommand::SetModel(cfg) => match worker.apply_model_config(cfg).await {
+                Ok((cfg, supports_images, context_window)) => {
+                    let _ = worker.events.send(UiEvent::ModelChanged(
+                        cfg.clone(),
+                        supports_images,
+                        context_window,
+                    ));
+                    // The system prompt is re-seeded for the new model (and
+                    // its capability note can change), so the meter must be
+                    // refreshed even before the next user turn.
+                    let _ = worker.events.send(UiEvent::ContextUsage {
+                        tokens: worker.token_meter.messages(&worker.request_messages()),
+                    });
+                    let _ = worker.events.send(UiEvent::Note(format!(
+                        "model config saved: {}",
+                        cfg.summary()
+                    )));
+                }
+                Err(error) => {
+                    let _ = worker.events.send(UiEvent::Error(format!(
+                        "failed to set model config: {error}"
+                    )));
+                }
+            },
+            WorkerCommand::SetPlanMode(enabled) => {
+                worker.plan_mode = enabled;
+                let note = if enabled {
+                    "planning mode ON — PLAN.md reminders will accompany every turn".to_string()
+                } else {
+                    "planning mode OFF".to_string()
+                };
+                let _ = worker.events.send(UiEvent::Note(note));
+                // The reminder counts toward the request payload. Update the
+                // meter at the moment the mode changes, not on the next turn.
+                let _ = worker.events.send(UiEvent::ContextUsage {
+                    tokens: worker.token_meter.messages(&worker.request_messages()),
+                });
+            }
+            WorkerCommand::RestoreSession(session) => worker.restore_session(session),
+            WorkerCommand::ListModels => match worker.client.fetch_models(&worker.cancel).await {
+                Ok(models) if models.is_empty() => {
+                    let _ = worker.events.send(UiEvent::Note(
+                        "no models reported by server (GET /models returned empty list)"
+                            .to_string(),
+                    ));
+                }
+                Ok(models) => {
+                    let mut lines = String::from(
+                        "available local models:
+",
+                    );
+                    for (i, m) in models.iter().take(50).enumerate() {
+                        lines.push_str(&format!(
+                            "  {}. {}
+",
+                            i + 1,
+                            m
+                        ));
+                    }
+                    if models.len() > 50 {
+                        lines.push_str(&format!("  … and {} more", models.len() - 50));
+                    }
+                    let _ = worker
+                        .events
+                        .send(UiEvent::Note(lines.trim_end().to_string()));
+                }
+                Err(error) => {
+                    let _ = worker
+                        .events
+                        .send(UiEvent::Error(format!("failed to list models: {error}")));
+                }
+            },
+            WorkerCommand::Cancel => worker.cancel_turn(),
+            WorkerCommand::Shutdown => break,
+        }
+    }
+    // Review 2.1: reap every background job before exiting, or the children
+    // outlive the harness reparented to init. Drop the shared Tor connection
+    // here too — agent shutdown closes the one established at startup.
+    worker.tools.shutdown();
+}
+
+impl Worker {
+    fn reset_cancel(&mut self) {
+        self.cancel.store(false, Ordering::Relaxed);
+    }
+
+    async fn apply_model_config(&mut self, cfg: ModelConfig) -> Result<(ModelConfig, bool, usize)> {
+        // Persist in config/home and update runtime client + tool context config.
+        self.tools.config.apply_model_config(&cfg)?;
+        self.client.set_model_config(&cfg);
+        // The new model invalidates the old probe; re-probe so an Auto setting
+        // reflects the new model instead of staying stuck on stale data.
+        let probe = if matches!(cfg.vision, VisionMode::Auto) {
+            self.client.fetch_model_supports_images().await
+        } else {
+            None
+        };
+        crate::models::warn_if_vision_unknown(cfg.vision, probe);
+        self.client.set_vision_probe(probe);
+        self.tools.config.vision_probe = probe;
+        self.tools.config.model_supports_images =
+            crate::models::resolve_image_support(cfg.vision, probe);
+        // Review (Low): the system message carries the tool schemas and the
+        // image-capability note, both derived from the config. Re-seed it so
+        // later turns don't send the previous model's prompt. The JSONL keeps
+        // the old line (append-only by design); only the in-memory copy moves.
+        if self
+            .session
+            .messages
+            .first()
+            .is_some_and(|message| message["role"] == json!("system"))
+        {
+            self.session.messages[0] = system_message(&self.tools.config);
+        }
+        // The window is a property of the active model/endpoint, not of the
+        // worker: refetch it after the client has been switched and rebuild the
+        // compaction policy before the next turn. `resolve_context_window`
+        // re-applies any PIXY_CONTEXT_WINDOW override.
+        let context_window =
+            compaction::resolve_context_window(self.client.fetch_context_window().await);
+        self.policy = CompactionPolicy::for_window(context_window);
+        // Exhaustion was decided against the old policy. A different window
+        // (or even a changed system prompt) can make compaction viable again,
+        // so give the session a fresh gate under the new policy.
+        self.compaction_gate = CompactionGate::default();
+        // M11: the learned correction describes the *previous* tokenizer. Keep
+        // the new endpoint's configured profile and forget what the old server
+        // taught us — a correction measured against the wrong tokenizer is
+        // worse than no correction at all.
+        self.token_meter = TokenMeter::new(self.tools.config.token_profile);
+        Ok((
+            self.client.model_config(),
+            self.tools.config.model_supports_images,
+            context_window,
+        ))
+    }
+
+    /// Swap in a saved transcript and re-seed the system message with the
+    /// current persona/tool schemas (a restored file contains only the
+    /// conversation messages). Tool/runtime state starts fresh so read guards,
+    /// cwd, and background jobs cannot leak across sessions.
+    fn restore_session(&mut self, mut session: Session) {
+        session
+            .messages
+            .retain(|message| message["role"] != json!("system"));
+        session
+            .messages
+            .insert(0, system_message(&self.tools.config));
+        let note = format!("session restored: {}", session.id());
+        self.session = session;
+        // The exhaustion gate belongs to one session. Carrying it into a
+        // restored (possibly much smaller) transcript would silently disable
+        // compaction there for the rest of the worker's lifetime.
+        self.compaction_gate = CompactionGate::default();
+        // Reset per-session state, but keep the startup Tor connection: it is
+        // owned by the agent, not by any one session.
+        let tor = self.tools.take_tor();
+        // … and the cancel flag. A fresh context builds its own flag; handing it
+        // the worker's keeps Esc able to kill a running command after a restore.
+        let cancel = self.cancel.clone();
+        // M1: the old context owns real OS resources — background children and
+        // the loopback SOCKS listener. Dropping it kills neither, so tear it
+        // down explicitly before replacing it, or repeated restores accumulate
+        // reparented jobs and orphaned ports.
+        self.tools.release_session();
+        self.tools = ToolContext::new(self.tools.config.clone());
+        self.tools.set_cancel(cancel);
+        if let Some(tor) = tor {
+            self.tools.set_tor(tor);
+        }
+        // Review (Low): keep tool ids monotonic for the whole worker
+        // lifetime. The TUI correlates tool events by id and may still hold
+        // timers from before the restore; restarting at 1 could re-issue one.
+        let _ = self.events.send(UiEvent::Note(note));
+        // The restored transcript has a freshly seeded system prompt (and a
+        // plan reminder when plan mode is on) that the UI cannot see. Report
+        // the real request size immediately instead of waiting for the first
+        // turn's ContextUsage and briefly showing a too-low number.
+        let _ = self.events.send(UiEvent::ContextUsage {
+            tokens: self.token_meter.messages(&self.request_messages()),
+        });
+    }
+
+    fn cancel_turn(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// One full turn: stream the model, run tools, repeat.
+    pub(crate) async fn run_turn(&mut self, text: &str) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            let _ = self.events.send(UiEvent::Cancelled);
+            return Ok(());
+        }
+        let (user_text, candidates) = parse_user_attachments(text);
+        let (image_paths, unresolved) = resolve_image_paths(&self.tools.config, &candidates);
+        if !unresolved.is_empty() {
+            let _ = self.events.send(UiEvent::Note(format!(
+                "ignored unresolvable image reference(s): {}",
+                unresolved.join(", ")
+            )));
+        }
+        let user_text = effective_user_text(text, &user_text, &candidates, &image_paths);
+        if !image_paths.is_empty() && !self.tools.config.model_supports_images {
+            let error = anyhow::anyhow!(
+                "the current model is not configured as image-capable; enable vision or use a vision model"
+            );
+            let _ = self.events.send(UiEvent::Error(error.to_string()));
+            // M3: the TUI already shows the user's text. Dropping the turn here
+            // would leave the durable transcript without it, so the model never
+            // sees the request and a `/sessions` restore loses it too.
+            self.persist_attachment_error(&user_text, &error)?;
+            return Ok(());
+        }
+        if !image_paths.is_empty() {
+            let names = image_paths
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = self.events.send(UiEvent::Note(format!(
+                "attached {} image(s): {names}",
+                image_paths.len()
+            )));
+        }
+        let message = match build_user_message(&user_text, &image_paths) {
+            Ok(message) => message,
+            Err(error) => {
+                let _ = self.events.send(UiEvent::Error(error.to_string()));
+                self.persist_attachment_error(&user_text, &error)?;
+                return Ok(());
+            }
+        };
+        self.session.push_message(message)?;
+        self.streaming_conversation().await
+    }
+
+    /// Persist the user's prose as plain text with an explicit note about why
+    /// the attachment could not be sent (M3). Without this the UI and the
+    /// session diverge: the user sees their message, the transcript does not.
+    fn persist_attachment_error(&mut self, user_text: &str, error: &anyhow::Error) -> Result<()> {
+        let content = format!(
+            "{user_text}\n\n[attachment not sent: {error}]",
+            user_text = user_text.trim(),
+            error = error
+        );
+        self.session.push("user", &content)
+    }
+
+    /// Messages for the next model call: the session plus a transient
+    /// `<plan_reminder>` while planning mode is on. The reminder is never
+    /// appended to the session, so the JSONL transcript stays clean.
+    fn request_messages(&self) -> Vec<Value> {
+        let mut messages = self.session.messages.clone();
+        if !self.plan_mode {
+            return messages;
+        }
+        let plan_file = crate::plan::load(&self.tools.config.workdir).ok().flatten();
+        messages.push(json!({
+            "role": "user",
+            "content": crate::plan::reminder(plan_file.as_deref()),
+        }));
+        messages
+    }
+
+    /// Tool loop with streaming: deltas go to the UI as they arrive.
+    /// No artificial round limit: the loop runs until the model answers,
+    /// the user cancels, or an error occurs.
+    async fn streaming_conversation(&mut self) -> Result<()> {
+        let mut empty_visible_replies = 0usize;
+        let mut intermediate_nudges = 0usize;
+        let mut tool_rounds = 0usize;
+        let mut loop_guard = LoopGuard::default();
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                let _ = self.events.send(UiEvent::Cancelled);
+                return Ok(());
+            }
+            // The plan reminder is injected into the request but never stored
+            // in the session. Measure that transient part once so the compaction
+            // trigger, the exhaustion check and the UI meter all use the same
+            // token count as the payload actually sent to the model.
+            let planned_request = self.request_messages();
+            let transient_tokens = self
+                .token_meter
+                .messages(&planned_request)
+                .saturating_sub(self.token_meter.messages(&self.session.messages));
+            if let Some(outcome) = compact_if_needed(
+                &self.client,
+                &self.events,
+                &self.cancel,
+                CompactionCheck::new(
+                    self.policy,
+                    self.token_meter,
+                    &mut self.session,
+                    &mut self.compaction_gate,
+                    transient_tokens,
+                ),
+            )
+            .await
+            {
+                let exhausted = self.compaction_gate.exhausted();
+                let _ = self.events.send(UiEvent::Compacted {
+                    tokens_freed: outcome.tokens_freed,
+                    note: outcome.note,
+                });
+                if exhausted {
+                    let _ = self.events.send(UiEvent::Note(
+                        "compaction could not free enough context — this session is full. \
+                         Start a new session to continue."
+                            .to_string(),
+                    ));
+                }
+            }
+            let stream_events = self.events.clone();
+            let cancel = self.cancel.clone();
+            // Rebuild after compaction so the payload (and the meter) reflect
+            // the rewritten session rather than the pre-compaction snapshot.
+            let request_messages = self.request_messages();
+            let _ = self.events.send(UiEvent::ContextUsage {
+                tokens: self.token_meter.messages(&request_messages),
+            });
+            // M11: the estimate we compared against the trigger line, paired
+            // with whatever the server says it actually counted. This is the
+            // only ground truth available for this endpoint's tokenizer.
+            let estimated = self.token_meter.messages(&request_messages);
+            let turn = self
+                .client
+                .chat_stream(&request_messages, &cancel, move |delta: &str| {
+                    let _ = stream_events.send(UiEvent::Delta(delta.to_string()));
+                })
+                .await?;
+            if let Some(reported) = turn.prompt_tokens {
+                self.token_meter.observe(estimated, reported);
+            }
+
+            if self.cancel.load(Ordering::Relaxed) {
+                let _ = self.events.send(UiEvent::Cancelled);
+                return Ok(());
+            }
+
+            let Some(call) = turn.tool_call else {
+                // If a tool block was present but unparsable, ask the model to
+                // resend a valid tool call instead of silently dropping the turn.
+                if crate::llm::has_tool_block(&turn.content) && tool_rounds < 200 {
+                    empty_visible_replies += 1;
+                    self.session.push(
+                        "assistant",
+                        &crate::llm::text_without_thinking(&turn.content),
+                    )?;
+                    if empty_visible_replies > 2 {
+                        let _ = self.events.send(UiEvent::Error(
+                            "model emitted an unparsable tool call repeatedly".to_string(),
+                        ));
+                        return Ok(());
+                    }
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": "SYSTEM_NOTE: Your previous message contained a tool call that could not be parsed. Resend the tool call as a single valid ```tool JSON block, or answer the user directly."
+                    }))?;
+                    let _ = self.events.send(UiEvent::Note(
+                        "model emitted unparsable tool call; requesting retry".to_string(),
+                    ));
+                    continue;
+                }
+                let visible = visible_reply(&turn.content);
+                if visible.trim().is_empty() {
+                    empty_visible_replies += 1;
+                    self.session.push("assistant", "")?;
+                    if empty_visible_replies > 2 {
+                        let _ = self.events.send(UiEvent::Error(
+                            "model produced no visible answer after multiple retries".to_string(),
+                        ));
+                        return Ok(());
+                    }
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": "SYSTEM_NOTE: Your previous reply had no user-visible answer. Continue and provide the final answer (or the next tool call)."
+                    }))?;
+                    let _ = self.events.send(UiEvent::Note(
+                        "model returned no visible answer; requesting continuation".to_string(),
+                    ));
+                    continue;
+                }
+                // Some models stop mid-task with a progress/continuation message
+                // instead of the next tool call or a real final answer. When we've
+                // already done tool work this turn, nudge the model to continue a
+                // few times so the user doesn't have to type "continue".
+                if tool_rounds > 0 && intermediate_nudges < 3 && looks_incomplete_reply(&visible) {
+                    intermediate_nudges += 1;
+                    self.session.push("assistant", &visible)?;
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": "SYSTEM_NOTE: The task is not complete yet. Do not stop with a progress update. Continue now: make the next tool call, or provide the final completed answer."
+                    }))?;
+                    let _ = self.events.send(UiEvent::Note(format!(
+                        "model paused mid-task; requesting continuation ({intermediate_nudges}/3)"
+                    )));
+                    continue;
+                }
+                self.session.push("assistant", &visible)?;
+                let _ = self.events.send(UiEvent::Message { content: visible });
+                return Ok(());
+            };
+            empty_visible_replies = 0;
+            intermediate_nudges = 0;
+            tool_rounds += 1;
+
+            // Persist assistant turn for model context: keep tool block, strip thinking markup.
+            // This is critical for the dev loop: the next model call must see the tool
+            // call it issued, followed by TOOL_RESULT, or it will lose track and stop.
+            let stored_turn = crate::llm::text_without_thinking(&turn.content)
+                .trim()
+                .to_string();
+            self.session.push("assistant", &stored_turn)?;
+            let id = self.next_tool_id;
+            self.next_tool_id += 1;
+            let tool = call["tool"].as_str().unwrap_or("?").to_string();
+            let summary = describe_tool(&call);
+            let _ = self.events.send(UiEvent::ToolStart {
+                id,
+                tool: tool.clone(),
+                summary: summary.clone(),
+            });
+
+            // Capture pre-mutation content BEFORE the tool runs, so the TUI
+            // diff shows real old/new instead of post-write garbage.
+            let pre_content = pre_edit_content(&self.tools.config, &call);
+            let _ = self.events.send(UiEvent::ToolRunning { id });
+            // Esc that landed while the model was still streaming: stop at a
+            // clean boundary instead of executing one more mutation nobody
+            // asked for. The result is still recorded, so the transcript stays
+            // consistent and the session resumes cleanly with a new message.
+            let result = if self.cancel.load(Ordering::Relaxed) {
+                Err(anyhow::anyhow!(
+                    "interrupted by Esc before `{tool}` ran — nothing was changed"
+                ))
+            } else {
+                tools::dispatch(&mut self.tools, &call).await
+            };
+
+            let (ok, output) = match &result {
+                Ok(value) => (
+                    value["ok"].as_bool().unwrap_or(true),
+                    summarize_result(value),
+                ),
+                Err(error) => (false, error.to_string()),
+            };
+            let diff = result
+                .as_ref()
+                .ok()
+                .and_then(|_| build_diff(&call, pre_content));
+            // Extract the inline-display payload BEFORE the model message
+            // consumes the base64 `image` key below.
+            let image = result
+                .as_ref()
+                .ok()
+                .and_then(|value| tool_image_payload(&tool, value));
+            let _ = self.events.send(UiEvent::ToolOutput {
+                id,
+                output: if ok {
+                    format_tool_result_text(&tool, &call, &output)
+                } else {
+                    output
+                },
+                ok,
+                diff,
+                image,
+            });
+
+            let result_json =
+                result.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
+            self.session.push_message(tool_result_message(
+                result_json.clone(),
+                self.tools.config.model_supports_images,
+            ))?;
+
+            // Loop protection runs on the completed call: identical arguments
+            // are fine when the result changes (polls, edits, re-reads). Only
+            // unchanged results count as no-progress repetition.
+            match loop_guard.check(&call, &result_json) {
+                LoopVerdict::Ok => {}
+                LoopVerdict::Warn(note) => {
+                    let _ = self.events.send(UiEvent::Note(note.clone()));
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": note
+                    }))?;
+                    continue;
+                }
+                LoopVerdict::Stop(msg) => {
+                    self.session.push_message(json!({
+                        "role": "user",
+                        "content": format!("SYSTEM_NOTE: {msg}")
+                    }))?;
+                    // The worker turns an Err into one UiEvent::Error and no
+                    // TurnDone, so the UI stays in its error state.
+                    return Err(anyhow::anyhow!(msg));
+                }
+            }
+
+            if self.cancel.load(Ordering::Relaxed) {
+                let _ = self.events.send(UiEvent::Cancelled);
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::prompt::init_session;
+    use super::super::turn::{settle_compaction, CompactionGate};
+    use super::*;
+    use crate::agent::testutil::{temp_config, CONTRACT_VALID_SUMMARY};
+    use crate::compaction::{compact_session, count_tokens, CompactionOutcome};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Arc;
+
+    use crate::llm::LlmClient;
+    use crate::tools::ToolContext;
+    use serde_json::json;
+
+    /// M1: a restore must tear down the outgoing context's OS resources.
+    /// Dropping a `Child` does not kill the process, so without an explicit
+    /// teardown every `/sessions` switch leaves a job reparented to init.
+    #[test]
+    fn restoring_session_reaps_jobs_and_stops_relay() {
+        let (config, _dir) = temp_config();
+        let (events, _received) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: CompactionGate::default(),
+            token_meter: TokenMeter::new(config.token_profile),
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+        };
+
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawning the background job");
+        let pid = child.id();
+        worker.tools.jobs.insert(
+            "job-1".to_string(),
+            tools::JobRecord {
+                command: "sleep 30".to_string(),
+                child,
+                out_path: _dir.join("job-1.out"),
+            },
+        );
+
+        let mut restored = Session::new(&config).unwrap();
+        restored.push("user", "switch me").unwrap();
+        worker.restore_session(restored);
+
+        assert!(worker.tools.jobs.is_empty(), "the old job registry is gone");
+        // Give the signal a moment to land, then confirm the process is dead.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success()),
+            "job {pid} must not survive the restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn toggling_plan_mode_refreshes_the_context_meter() {
+        let (config, _dir) = temp_config();
+        let (commands, cmd_rx) = mpsc::unbounded_channel();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let handle = tokio::spawn(worker(
+            LlmClient::new(config.clone()),
+            ToolContext::new(config.clone()),
+            init_session(&config).unwrap(),
+            32_768,
+            cmd_rx,
+            events,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        commands.send(WorkerCommand::SetPlanMode(true)).unwrap();
+        commands.send(WorkerCommand::Shutdown).unwrap();
+        handle.await.unwrap();
+
+        let mut usages = Vec::new();
+        while let Ok(event) = received.try_recv() {
+            if let UiEvent::ContextUsage { tokens } = event {
+                usages.push(tokens);
+            }
+        }
+        assert_eq!(usages.len(), 2, "startup and plan-toggle measurements");
+        assert!(
+            usages[1] > usages[0],
+            "the reminder is part of the next request: {:?}",
+            usages
+        );
+    }
+
+    #[test]
+    fn restoring_a_session_resets_the_compaction_gate_and_reports_usage() {
+        let (config, _dir) = temp_config();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: {
+                let mut gate = CompactionGate::default();
+                gate.give_up();
+                gate
+            },
+            token_meter: TokenMeter::new(config.token_profile),
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+        };
+        assert!(worker.compaction_gate.exhausted(), "gate starts exhausted");
+
+        let mut restored = Session::new(&config).unwrap();
+        restored.push("user", "hello again").unwrap();
+        worker.restore_session(restored);
+
+        assert!(
+            !worker.compaction_gate.exhausted(),
+            "a different session must compact normally"
+        );
+        assert!(
+            received
+                .try_recv()
+                .is_ok_and(|event| matches!(event, UiEvent::Note(_))),
+            "restore note is still sent"
+        );
+        assert!(
+            matches!(received.try_recv(), Ok(UiEvent::ContextUsage { tokens }) if tokens > 0),
+            "the UI gets the real size of the restored request"
+        );
+    }
+
+    /// Review Bug 1: a compaction that leaves usage at the trigger line must
+    /// close the gate, so the tool loop stops paying for summarizer calls that
+    /// free nothing. Before, the trigger re-fired every round, forever.
+    #[tokio::test]
+    async fn compaction_stops_when_it_cannot_free_enough() {
+        let (config, dir) = temp_config();
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        let mut session = init_session(&config).unwrap();
+        // A system prompt that alone sits above the trigger line: no summary can
+        // shrink it, so every compaction is a no-op and the trigger re-fires.
+        // Sized through the estimator itself, so this fixture does not break
+        // when the token costing changes.
+        let sample = "x".repeat(1_000);
+        let sample_tokens = compaction::estimate_tokens(&sample);
+        let huge = sample.repeat((policy.trigger_hi + 1).div_ceil(sample_tokens));
+        assert!(
+            compaction::estimate_tokens(&huge) > policy.trigger_hi,
+            "the fixture must actually sit above the trigger line"
+        );
+        session.messages[0]["content"] = json!(huge);
+        session.push("user", "keep going").unwrap();
+        session.push("assistant", "ok").unwrap();
+        let mut gate = CompactionGate::default();
+        let transcript = dir.join("session.jsonl");
+
+        // The summarizer counts its calls: a looping implementation would be
+        // called once per round.
+        let calls = AtomicU32::new(0);
+        let mut rounds_without_compaction = 0usize;
+        for _round in 0..5 {
+            if gate.exhausted() {
+                rounds_without_compaction += 1;
+                continue;
+            }
+            if !policy.should_compact(count_tokens(&session.messages)) {
+                rounds_without_compaction += 1;
+                continue;
+            }
+            let outcome = compact_session(
+                &mut compaction::SessionView {
+                    transcript_path: &transcript,
+                    messages: &mut session.messages,
+                },
+                &policy,
+                |_prompt: String| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(CONTRACT_VALID_SUMMARY.to_string()))
+                },
+            )
+            .await
+            .unwrap();
+            let settled =
+                settle_compaction(policy, count_tokens(&session.messages), &mut gate, outcome);
+            assert!(
+                settled
+                    .note
+                    .contains("compaction disabled for this session"),
+                "the outcome says the session is full: {}",
+                settled.note
+            );
+        }
+
+        assert!(
+            calls.load(Ordering::SeqCst) <= 1,
+            "at most one summarizer call, not one per round (zero when there is no new history to summarise)"
+        );
+        assert!(gate.exhausted(), "the gate is closed");
+        assert_eq!(
+            rounds_without_compaction, 4,
+            "rounds 2..5 skip the pipeline"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compaction that *does* get under the trigger line leaves the gate open,
+    /// so later compactions still happen.
+    #[test]
+    fn compaction_that_helps_keeps_the_gate_open() {
+        let policy = CompactionPolicy::for_window(131_072).unwrap();
+        let mut gate = CompactionGate::default();
+        let below = vec![json!({"role": "user", "content": "small"})];
+        let outcome = settle_compaction(
+            policy,
+            count_tokens(&below),
+            &mut gate,
+            CompactionOutcome {
+                tokens_freed: 5_000,
+                note: "llm summary".to_string(),
+            },
+        );
+        assert!(!gate.exhausted());
+        assert_eq!(outcome.tokens_freed, 5_000);
+        assert!(
+            !outcome.note.contains("disabled"),
+            "no give-up note: {}",
+            outcome.note
+        );
+    }
+    /// M3: an attachment error must not swallow the user's message. The TUI has
+    /// already rendered it, so the transcript needs a plain-text copy or the
+    /// model and any later `/sessions` restore never see the request.
+    #[tokio::test]
+    async fn image_validation_failure_still_persists_user_text() {
+        let (config, dir) = temp_config();
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, b"not really a png").unwrap();
+        let (events, _received) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: CompactionGate::default(),
+            token_meter: TokenMeter::new(config.token_profile),
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+        };
+        worker.tools.config.model_supports_images = false;
+
+        worker.run_turn("compare @shot.png for me").await.unwrap();
+
+        let last = worker.session.messages.last().unwrap();
+        let content = last["content"].as_str().unwrap();
+        assert_eq!(last["role"], json!("user"));
+        assert!(content.contains("compare"), "prose was lost: {content}");
+        assert!(content.contains("attachment not sent"), "{content}");
+    }
+}

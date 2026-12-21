@@ -1,0 +1,77 @@
+//! The agent loop: prompt -> model -> tool calls -> results -> repeat.
+//!
+//! The interactive TUI drives the worker through `WorkerCommand`s; all
+//! progress is streamed back as `UiEvent`s. `Cancel` interrupts mid-turn.
+//!
+//! This module is split by responsibility rather than by size:
+//!
+//! * [`internet`] — Tor bootstrap and the offline-mode decision
+//! * [`one_shot`] — buffered single-message conversation
+//! * [`prompt`]  — system message assembly (identity, memory, journal, vision)
+//! * [`worker`]  — the interactive worker and its state
+//! * [`turn`]    — one turn: streaming, tool dispatch, compaction
+//! * [`loop_guard`] — no-progress repetition detection
+//! * [`diff`]    — old/new edit previews for the TUI
+//! * [`attach`]  — `@path` parsing and image attachment resolution
+//! * [`vision`]  — image payloads, MIME sniffing, multimodal messages
+//! * [`summarize`] — short human-readable tool result descriptions
+
+pub(crate) mod attach;
+pub(crate) mod diff;
+pub(crate) mod internet;
+pub(crate) mod loop_guard;
+pub(crate) mod one_shot;
+pub(crate) mod prompt;
+pub(crate) mod summarize;
+
+#[cfg(test)]
+pub(crate) mod testutil;
+pub(crate) mod turn;
+pub(crate) mod vision;
+pub(crate) mod worker;
+
+use anyhow::Result;
+
+use crate::config::Config;
+use crate::models::ModelConfig;
+use crate::session::Session;
+use crate::tools;
+
+pub use prompt::init_session;
+pub use worker::worker;
+
+/// Commands the TUI sends to the background agent worker.
+pub enum WorkerCommand {
+    /// Start a user turn. The TUI queues messages that arrive while a turn
+    /// runs and flushes them once the worker goes idle; queued messages
+    /// survive turn errors because the UI state machine owns the queue.
+    Message(String),
+    /// Apply and persist a new local model configuration.
+    SetModel(ModelConfig),
+    /// Turn planning mode on or off for this worker lifetime.
+    SetPlanMode(bool),
+    /// Replace the live session with a saved transcript for this workdir.
+    RestoreSession(Session),
+    /// Fetch available models from the configured local inference server.
+    ListModels,
+    /// Interrupt the running turn; partial output is kept.
+    Cancel,
+    /// Stop the worker and exit.
+    Shutdown,
+}
+
+/// Run one conversation: single message (one-shot) or interactive TUI.
+///
+/// Startup establishes the shared Tor client, but never at the cost of the
+/// whole harness: `--no-internet` skips it, no reachability means Offline
+/// Mode, and a Tor bootstrap failure also degrades to Offline Mode. Only the
+/// `internet` tool is unavailable in those cases — file editing and local-model
+/// chat keep working.
+pub async fn run(config: Config) -> Result<()> {
+    let mut ctx = tools::ToolContext::new(config.clone());
+    internet::setup_internet(&config, &mut ctx).await;
+    match config.initial_message.clone() {
+        Some(message) => one_shot::run(config, ctx, message).await,
+        None => crate::tui::run_tui(config, ctx).await,
+    }
+}
