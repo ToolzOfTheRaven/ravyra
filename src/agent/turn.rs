@@ -15,7 +15,7 @@ use crate::tools;
 use crate::tools::ToolContext;
 use crate::tui::app::UiEvent;
 
-use super::loop_guard::{looks_incomplete_reply, LoopGuard, LoopVerdict};
+use super::loop_guard::{looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES};
 use super::vision::tool_result_message;
 
 /// Per-session compaction state.
@@ -59,7 +59,8 @@ pub(crate) async fn conversation_loop(
     // One-shot mode has no UI: drop compaction progress events on the floor.
     let (events, _sink) = mpsc::unbounded_channel();
     let mut empty_visible_replies = 0usize;
-    let mut intermediate_nudges = 0usize;
+    // Per turn, never reset by a tool round: see MAX_MID_TASK_NUDGES.
+    let mut nudges = 0usize;
     let mut tool_rounds = 0usize;
     let mut gate = CompactionGate::default();
     let mut loop_guard = LoopGuard::default();
@@ -111,8 +112,11 @@ pub(crate) async fn conversation_loop(
             // Same mid-task pause guard as the streaming worker: if tools have
             // already run this turn, don't accept an obvious progress update as
             // the final answer.
-            if tool_rounds > 0 && intermediate_nudges < 3 && looks_incomplete_reply(&visible) {
-                intermediate_nudges += 1;
+            if tool_rounds > 0
+                && nudges < MAX_MID_TASK_NUDGES
+                && looks_incomplete_reply(&visible)
+            {
+                nudges += 1;
                 session.push("assistant", &visible)?;
                 session.push_message(json!({
                     "role": "user",
@@ -125,7 +129,6 @@ pub(crate) async fn conversation_loop(
             return Ok(());
         };
         empty_visible_replies = 0;
-        intermediate_nudges = 0;
         tool_rounds += 1;
 
         // Persist assistant turn for model context: keep tool block, strip thinking markup.

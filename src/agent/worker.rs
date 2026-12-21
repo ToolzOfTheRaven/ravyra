@@ -16,7 +16,7 @@ use crate::tui::app::{ToolDiff, UiEvent};
 
 use super::attach::{parse_user_attachments, resolve_image_paths};
 use super::diff::{build_preview, pre_edit_content};
-use super::loop_guard::{looks_incomplete_reply, LoopGuard, LoopVerdict};
+use super::loop_guard::{looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES};
 use super::prompt::system_message;
 use super::summarize::{describe_tool, format_tool_result_text, summarize_result};
 use super::turn::{compact_if_needed, CompactionCheck, CompactionGate};
@@ -50,6 +50,9 @@ pub(crate) struct Worker {
     interject: mpsc::UnboundedReceiver<String>,
     cancel: Arc<AtomicBool>,
     next_tool_id: u64,
+    /// Mid-task continuation nudges spent this turn. Per turn, never reset by a
+    /// tool call — see [`Worker::nudge`].
+    nudge_count: usize,
 }
 
 /// The three channel ends the worker task is plugged into.
@@ -96,6 +99,7 @@ pub async fn worker(
         interject,
         cancel: cancel.clone(),
         next_tool_id: 1,
+        nudge_count: 0,
     };
     // Process-spawning tools share the worker's flag, so Esc kills a running
     // child instead of waiting out that command's timeout.
@@ -311,6 +315,10 @@ impl Worker {
 
     /// One full turn: stream the model, run tools, repeat.
     pub(crate) async fn run_turn(&mut self, text: &str) -> Result<()> {
+        // The nudge budget belongs to the turn, so a fresh turn gets a fresh
+        // one. Resetting it here and not in the tool loop is the whole point:
+        // per turn, never per tool call.
+        self.nudge_count = 0;
         if self.cancel.load(Ordering::Relaxed) {
             let _ = self.events.send(UiEvent::Cancelled);
             return Ok(());
@@ -401,7 +409,6 @@ impl Worker {
     /// the user cancels, or an error occurs.
     async fn stream_rounds(&mut self) -> Result<()> {
         let mut empty_visible_replies = 0usize;
-        let mut intermediate_nudges = 0usize;
         let mut tool_rounds = 0usize;
         let mut loop_guard = LoopGuard::default();
         loop {
@@ -519,15 +526,14 @@ impl Worker {
                 // instead of the next tool call or a real final answer. When we've
                 // already done tool work this turn, nudge the model to continue a
                 // few times so the user doesn't have to type "continue".
-                if tool_rounds > 0 && intermediate_nudges < 3 && looks_incomplete_reply(&visible) {
-                    intermediate_nudges += 1;
-                    self.session.push("assistant", &visible)?;
-                    self.session.push_message(json!({
-                        "role": "user",
-                        "content": "SYSTEM_NOTE: The task is not complete yet. Do not stop with a progress update. Continue now: make the next tool call, or provide the final completed answer."
-                    }))?;
+                if tool_rounds > 0
+                    && looks_incomplete_reply(&visible)
+                    && self.nudge(&visible)?
+                {
                     let _ = self.events.send(UiEvent::Note(format!(
-                        "model paused mid-task; requesting continuation ({intermediate_nudges}/3)"
+                        "model paused mid-task; requesting continuation ({}/{})",
+                        self.nudge_count,
+                        MAX_MID_TASK_NUDGES
                     )));
                     continue;
                 }
@@ -541,7 +547,6 @@ impl Worker {
                 return Ok(());
             };
             empty_visible_replies = 0;
-            intermediate_nudges = 0;
             tool_rounds += 1;
 
             // Persist assistant turn for model context: keep tool block, strip thinking markup.
@@ -669,6 +674,27 @@ impl Worker {
         }
     }
 
+    /// Mid-task continuation nudge, at most [`MAX_MID_TASK_NUDGES`] per turn.
+    ///
+    /// The budget is per *turn*, not per tool round. A counter reset on every
+    /// tool call lets the model emit a progress update, run one tool, emit
+    /// another progress update, and be nudged forever with the turn never
+    /// ending. That is an endless loop in the one place the loop guard cannot
+    /// see: the guard watches tool calls, and this path has none.
+    fn nudge(&mut self, visible: &str) -> Result<bool> {
+        if self.nudge_count >= MAX_MID_TASK_NUDGES {
+            // Out of budget: the progress update stands as the turn's answer.
+            return Ok(false);
+        }
+        self.nudge_count += 1;
+        self.session.push("assistant", visible)?;
+        self.session.push_message(json!({
+            "role": "user",
+            "content": "SYSTEM_NOTE: The task is not complete yet. Do not stop with a progress update. Continue now: make the next tool call, or provide the final completed answer."
+        }))?;
+        Ok(true)
+    }
+
     /// Weave every message typed mid-turn into the running conversation.
     ///
     /// Only ever called at a clean boundary (see [`Worker::stream_rounds`]), so
@@ -736,6 +762,7 @@ mod tests {
             interject: no_interjections(),
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
+            nudge_count: 0,
         };
 
         // Spawned the way the bash tool spawns: its own process group, so this
@@ -828,6 +855,7 @@ mod tests {
             interject: no_interjections(),
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
+            nudge_count: 0,
         };
         assert!(worker.compaction_gate.exhausted(), "gate starts exhausted");
 
@@ -970,6 +998,7 @@ mod tests {
             interject: no_interjections(),
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
+            nudge_count: 0,
         };
         worker.tools.config.model_supports_images = false;
 
@@ -1104,6 +1133,7 @@ mod tests {
             interject,
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
+            nudge_count: 0,
         };
 
         // Typed while the turn is running, before any tool has finished.
@@ -1132,6 +1162,117 @@ mod tests {
             told |= matches!(event, UiEvent::Interjection { woven: true, .. });
         }
         assert!(told, "the TUI must hear that the message was woven in");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A server that never stops: tool call, progress update, tool call, …
+    ///
+    /// The model alternates a tool round with "let me look further", so it never
+    /// produces a real final answer. Every tool call reads a *different* file on
+    /// purpose — identical repeats would trip `LoopGuard` and stop the turn for
+    /// the wrong reason, hiding the nudge budget this test is about.
+    async fn progress_forever_server(dir: &std::path::Path) -> String {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let addr = listener.local_addr().expect("local addr");
+        let dir = dir.to_path_buf();
+        tokio::spawn(async move {
+            let mut round = 0u32;
+            loop {
+                let Ok((mut socket, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let _body = drain_request(&mut socket).await;
+                let content = if round.is_multiple_of(2) {
+                    let path = dir.join(format!("probe{round}.txt"));
+                    std::fs::write(&path, "data").ok();
+                    format!(
+                        "<tool_call>{{\"tool\": \"read\", \"file_path\": \"{}\"}}</tool_call>",
+                        path.display()
+                    )
+                } else {
+                    "Let me look further into this.".to_string()
+                };
+                round += 1;
+                let payload = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"choices": [{"delta": {"content": content}}]})
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    payload.len()
+                );
+                if socket.write_all(head.as_bytes()).await.is_err()
+                    || socket.write_all(payload.as_bytes()).await.is_err()
+                {
+                    return;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// The nudge budget is per turn, so a model that keeps announcing progress
+    /// gets nudged `MAX_MID_TASK_NUDGES` times and then has to be believed.
+    ///
+    /// This is an endless loop the loop guard cannot see: the guard watches tool
+    /// calls, and the nudged replies carry none. When the counter reset on every
+    /// tool round, this server held the turn open forever — the worker would keep
+    /// asking "is the task complete?" for a task that never completed. The
+    /// timeout is the assertion that matters: without the fix this test hangs
+    /// instead of failing.
+    #[tokio::test]
+    async fn a_model_that_only_announces_progress_is_nudged_a_bounded_number_of_times() {
+        let (config, dir) = temp_config();
+        let base = progress_forever_server(&dir).await;
+
+        let mut config = config;
+        config.base_url = base;
+        config.model = "stub-model".to_string();
+
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut worker = Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: CompactionGate::default(),
+            token_meter: TokenMeter::new(config.token_profile),
+            events,
+            interject: no_interjections(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+            nudge_count: 0,
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(20), worker.run_turn("keep going"))
+            .await
+            .expect("the turn must end: an endless progress-update loop never returns")
+            .unwrap();
+
+        // Exactly the budget spent, then the progress update stands as the answer.
+        assert_eq!(
+            worker.nudge_count, MAX_MID_TASK_NUDGES,
+            "the nudge budget must be spent exactly once per turn"
+        );
+
+        let mut nudges = 0;
+        while let Ok(event) = received.try_recv() {
+            if let UiEvent::Note(note) = event {
+                if note.contains("requesting continuation") {
+                    nudges += 1;
+                }
+            }
+        }
+        assert_eq!(
+            nudges, MAX_MID_TASK_NUDGES,
+            "the TUI must see exactly {MAX_MID_TASK_NUDGES} continuation nudges"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -330,6 +330,18 @@ pub(crate) fn looks_incomplete_reply(text: &str) -> bool {
         || ends_ellipsis
 }
 
+/// Mid-task continuation nudges allowed per turn.
+///
+/// The budget for [`looks_incomplete_reply`], and deliberately *not* reset by a
+/// tool call. A counter that resets on every tool round lets the model emit a
+/// progress update, run one tool, emit another progress update, and be nudged
+/// forever with the turn never ending — an endless loop in the one place
+/// [`LoopGuard`] cannot see, because this path involves no tool call at all.
+///
+/// Small on purpose: the nudge exists so the user never has to type "continue",
+/// not so a model that keeps announcing progress can hold the turn open.
+pub(crate) const MAX_MID_TASK_NUDGES: usize = 3;
+
 #[cfg(test)]
 mod tests {
     use super::*;
