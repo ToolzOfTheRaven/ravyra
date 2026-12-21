@@ -9,6 +9,7 @@ use std::time::Instant;
 use super::git::detect_git_branch;
 use super::model::AgentState;
 use super::text::env_number;
+use super::throughput::Throughput;
 use super::App;
 impl App {
     #[allow(clippy::too_many_arguments)]
@@ -53,6 +54,7 @@ impl App {
             streaming: None,
             tokens: 0,
             session_tokens: 0,
+            throughput: Throughput::default(),
             git_branch: detect_git_branch(&workdir),
             price_per_m,
             context_window,
