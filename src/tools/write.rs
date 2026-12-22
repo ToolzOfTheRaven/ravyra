@@ -115,6 +115,8 @@ mod tests {
             model_supports_images: false,
             vision_probe: None,
             token_profile: Default::default(),
+            provider: Default::default(),
+            api_key: None,
             workdir: dir.clone(),
             home: dir.clone(),
             initial_message: None,

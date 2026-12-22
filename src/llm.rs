@@ -16,7 +16,10 @@
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use scoville::providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+use scoville::providers::{
+    AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, OpenAiCompatibleConfig,
+    OpenAiCompatibleProvider, OpenRouterConfig, OpenRouterProvider,
+};
 use scoville::types::{ChatRequest, Content, ContentPart, Message, Reasoning, Role, StreamEvent};
 use scoville::Client;
 use serde_json::{json, Value};
@@ -34,15 +37,21 @@ use crate::net::{
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 use crate::config::Config;
-use crate::models::{normalize_base_url, ModelConfig, ThinkingStyle};
+use crate::models::{normalize_base_url, ModelConfig, ProviderKind, ThinkingStyle};
 
-/// Provider id the configured endpoint is registered under in scoville.
-const PROVIDER_ID: &str = "ravyra";
+/// Provider id used for the local OpenAI-compatible endpoint.
+///
+/// Only that one is ours to choose: scoville's hosted providers each hardcode
+/// their own id, so the id actually registered is recorded on the client
+/// instead of assumed to be a constant.
+const LOCAL_PROVIDER_ID: &str = "ravyra";
 
-/// Scoville-backed client for the configured OpenAI-compatible endpoint.
+/// Scoville-backed client for the configured inference endpoint.
 pub struct LlmClient {
     inference: Client,
     config: Config,
+    /// Id the currently registered provider sits under in `inference`.
+    provider_id: String,
 }
 
 /// One assistant turn: either plain text content or a requested tool call.
@@ -64,6 +73,7 @@ impl LlmClient {
         let mut client = Self {
             inference: Client::new(),
             config,
+            provider_id: String::new(),
         };
         client.register_provider();
         client
@@ -73,37 +83,114 @@ impl LlmClient {
     ///
     /// Called on construction and whenever the model config changes, because
     /// the provider owns the base URL and cannot be edited in place.
+    ///
+    /// The provider kind decides which scoville provider gets built, because
+    /// these are different wire protocols and not just different URLs: Anthropic
+    /// wants `/v1/messages` with `x-api-key`, Copilot wants
+    /// `Authorization: Token`, OpenRouter wants attribution headers. Sending an
+    /// OpenAI-shaped body at any of them fails in a way that reads like a server
+    /// problem rather than a misconfiguration.
     fn register_provider(&mut self) {
-        let config = OpenAiCompatibleConfig::new(
-            PROVIDER_ID,
-            "Ravyra endpoint",
-            self.config.base_url.clone(),
-        )
-        .with_default_model(self.config.model.clone())
-        // The redirect budget is the *shared* one. Left unset, scoville follows
-        // reqwest's default of 10 hops while the Tor stack stops at 5 — so the
-        // same looping URL was "gives up" over here and "still working" over
-        // there. One number, two stacks.
-        .with_max_redirects(MAX_REDIRECTS);
+        // Copied out first: the arms below take `&mut self` to register.
+        let kind = self.config.provider;
+        let base_url = self.config.base_url.clone();
+        let model = self.config.model.clone();
+        let api_key = self.config.api_key.clone();
+
+        let outcome = match kind {
+            ProviderKind::OpenAiCompatible => {
+                let mut config =
+                    OpenAiCompatibleConfig::new(LOCAL_PROVIDER_ID, "Ravyra endpoint", base_url)
+                        .with_default_model(model)
+                        // The redirect budget is the *shared* one. Left unset, scoville
+                        // follows reqwest's default of 10 hops while the Tor stack stops
+                        // at 5 — so the same looping URL was "gives up" over here and
+                        // "still working" over there. One number, two stacks.
+                        .with_max_redirects(MAX_REDIRECTS);
+                if let Some(key) = api_key {
+                    config = config.with_api_key(key);
+                }
+                OpenAiCompatibleProvider::new(config).and_then(|p| self.register(p))
+            }
+            // `AnthropicConfig::default()` already picks up ANTHROPIC_API_KEY,
+            // so an unset `api_key` here still means "let scoville find it".
+            ProviderKind::Anthropic => {
+                let mut config = AnthropicConfig::default()
+                    .with_base_url(base_url)
+                    .with_default_model(model);
+                if let Some(key) = api_key {
+                    config = config.with_api_key(key);
+                }
+                AnthropicProvider::new(config).and_then(|p| self.register(p))
+            }
+            ProviderKind::OpenRouter => {
+                let mut config = OpenRouterConfig::default()
+                    .with_base_url(base_url)
+                    .with_default_model(model)
+                    // OpenRouter asks for attribution so a key can be tied to an app.
+                    .with_x_title("ravyra");
+                if let Some(key) = api_key {
+                    config = config.with_api_key(key);
+                }
+                OpenRouterProvider::new(config).and_then(|p| self.register(p))
+            }
+            // Ravyra owns the endpoint, so Copilot is used as the OpenAI-compatible
+            // front: that honours both `base_url` and an explicit key. scoville's
+            // CLI-login mode stays available for harnesses that want it.
+            ProviderKind::Copilot => {
+                CopilotProvider::new(CopilotConfig::openai_compatible(base_url, api_key))
+                    .and_then(|p| self.register(p))
+            }
+        };
+
         // m6: building the provider can fail (its reqwest client), and a
         // degraded state nobody reports is indistinguishable from a working
         // one until the first turn dies with "provider not found". Say so.
-        match OpenAiCompatibleProvider::new(config) {
-            Ok(provider) => {
-                self.inference.register_provider(provider);
-            }
-            Err(err) => {
-                crate::notify::note(format!(
-                    "inference provider could not be built: {err}. Chat will not work until the endpoint is reconfigured."
-                ));
-            }
+        if let Err(err) = outcome {
+            // Forget the id as well: scoville keeps the previously registered
+            // provider and still treats it as default, so a failed switch would
+            // otherwise keep answering from the endpoint the user just left.
+            self.provider_id.clear();
+            crate::notify::note(format!(
+                "inference provider could not be built: {err}. Chat will not work until the endpoint is reconfigured."
+            ));
         }
+    }
+
+    /// Record the id under which `provider` registers, then hand it to the client.
+    ///
+    /// Every request has to be aimed at this id: it is `"ravyra"` for the local
+    /// endpoint, but scoville's hosted providers each name themselves.
+    fn register<P>(&mut self, provider: P) -> scoville::Result<()>
+    where
+        P: scoville::InferenceProvider + 'static,
+    {
+        self.provider_id = provider.id().to_owned();
+        self.inference.register_provider(provider);
+        Ok(())
+    }
+
+    /// The id a request has to be aimed at.
+    ///
+    /// Never `None` on purpose: scoville falls back to its *default* provider,
+    /// which survives a failed re-registration, so asking for "the default" can
+    /// reach an endpoint the user has already switched away from. An empty id
+    /// means nothing is registered, and that has to be said out loud.
+    fn active_provider(&self) -> Result<&str> {
+        anyhow::ensure!(
+            !self.provider_id.is_empty(),
+            "no inference provider is registered — the last one failed to build, see the notification above"
+        );
+        Ok(self.provider_id.as_str())
     }
 
     /// Update the active model configuration.
     pub fn set_model_config(&mut self, cfg: &ModelConfig) {
         self.config.base_url = normalize_base_url(&cfg.base_url);
         self.config.model = cfg.model.trim().to_string();
+        // Both decide which provider gets built, so they travel with the rest.
+        self.config.provider = cfg.provider;
+        self.config.api_key = cfg.api_key.clone();
         self.config.thinking = cfg.thinking;
         self.config.vision = cfg.vision;
         self.config.thinking_style = cfg.thinking_style;
@@ -145,7 +232,7 @@ impl LlmClient {
             _ = wait_for_cancel(cancel) => anyhow::bail!("cancelled while listing models"),
             result = tokio::time::timeout(
                 METADATA_TIMEOUT,
-                self.inference.list_models(Some(PROVIDER_ID)),
+                self.inference.list_models(Some(self.active_provider()?)),
             ) => result,
         }
         .context("requesting /models")?
@@ -214,7 +301,8 @@ impl LlmClient {
         // answers headers and then wedges would hang the turn without this.
         let mut stream = tokio::time::timeout(
             RESPONSE_HEADER_TIMEOUT,
-            self.inference.chat_stream(Some(PROVIDER_ID), request),
+            self.inference
+                .chat_stream(Some(self.active_provider()?), request),
         )
         .await
         .context(format!(
@@ -1180,7 +1268,7 @@ mod tests {
         close_reasoning, extract_tool_call, human_size, json_object_in, message_from_value,
         open_reasoning, parse_context_window, parse_model_supports_images, salvage_live_tool_call,
         split_tool_block, text_without_tool_call, tool_args_summary_of, Config, LlmClient,
-        WRAPPER_CLOSE, WRAPPER_OPEN,
+        ProviderKind, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1697,6 +1785,8 @@ mod tests {
             model_supports_images: false,
             vision_probe: None,
             token_profile: Default::default(),
+            provider: Default::default(),
+            api_key: None,
             workdir: std::env::current_dir().unwrap(),
             home: std::env::temp_dir(),
             initial_message: None,
@@ -1901,6 +1991,8 @@ mod tests {
             model_supports_images: false,
             vision_probe: None,
             token_profile: Default::default(),
+            provider: Default::default(),
+            api_key: None,
             workdir: std::env::temp_dir(),
             home: std::env::temp_dir(),
             initial_message: None,
@@ -1908,6 +2000,43 @@ mod tests {
             persona: crate::persona::Persona::default(),
             offline: false,
         }
+    }
+
+    /// Every provider kind registers the scoville provider that speaks its wire
+    /// protocol, under the id that provider actually names.
+    ///
+    /// The ids are not ours to choose: scoville's hosted providers each hardcode
+    /// theirs, so a dispatch that assumed one constant id would aim every
+    /// request at a provider that was never registered.
+    #[test]
+    fn each_provider_kind_registers_under_the_id_scoville_names() {
+        for (kind, expected) in [
+            (ProviderKind::OpenAiCompatible, "ravyra"),
+            (ProviderKind::Anthropic, "anthropic"),
+            (ProviderKind::OpenRouter, "openrouter"),
+            (ProviderKind::Copilot, "copilot"),
+        ] {
+            let mut config = stub_config("https://example.test/v1".to_string());
+            config.provider = kind;
+            let client = LlmClient::new(config);
+            assert_eq!(
+                client.provider_id, expected,
+                "{kind:?} registered under the wrong id"
+            );
+            assert_eq!(client.active_provider().unwrap(), expected);
+        }
+    }
+
+    /// A client whose provider failed to build must refuse requests instead of
+    /// falling back to scoville's default: that default survives a failed
+    /// re-registration, so it would answer from an endpoint the user already
+    /// switched away from.
+    #[test]
+    fn a_client_without_a_provider_refuses_rather_than_falling_back() {
+        let mut client = LlmClient::new(stub_config("http://127.0.0.1:9/v1".to_string()));
+        client.provider_id.clear();
+        let err = client.active_provider().unwrap_err().to_string();
+        assert!(err.contains("no inference provider is registered"));
     }
 
     /// A server that answers 500, sends `body_len` bytes, then stalls forever.

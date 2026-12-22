@@ -1,7 +1,9 @@
-//! Local model configuration persisted as `models.yaml` in the ravyra home dir.
+//! Model configuration persisted as `models.yaml` in the ravyra home dir.
 //!
-//! This stores the inference endpoint and model selection used by the harness.
-//! Only local/OpenAI-compatible endpoints are supported by the harness.
+//! This stores which inference provider the harness talks to, the endpoint and
+//! model selection, and the request-shape knobs. The provider kind decides the
+//! URL policy: `openai_compatible` stays loopback-only, while the hosted
+//! providers (Anthropic, OpenRouter, Copilot) require HTTPS or a loopback proxy.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +19,113 @@ use crate::tokens::TokenProfile;
 
 /// Name of the models config file inside the ravyra home dir.
 pub const MODELS_FILE: &str = "models.yaml";
+
+/// Which inference provider a [`ModelConfig`] describes.
+///
+/// The kind is not cosmetic: it decides the URL policy
+/// ([`ProviderKind::validate_base_url`]), whether credentials are expected, and
+/// which scoville provider gets built. `openai_compatible` is the default and
+/// the only loopback-allowed kind, so a `models.yaml` written before this field
+/// existed keeps its exact meaning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// A local OpenAI-compatible server (llama.cpp, Ollama, LM Studio, vLLM…).
+    #[default]
+    OpenAiCompatible,
+    /// Anthropic Messages API, with OAuth/CLI credential support.
+    Anthropic,
+    /// OpenRouter, an OpenAI-compatible gateway with attribution headers.
+    OpenRouter,
+    /// GitHub Copilot: CLI token import or an OpenAI-compatible front.
+    Copilot,
+}
+
+impl ProviderKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProviderKind::OpenAiCompatible => "openai_compatible",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::OpenRouter => "openrouter",
+            ProviderKind::Copilot => "copilot",
+        }
+    }
+
+    /// Every kind, in the order the UI lists them.
+    pub fn all() -> &'static [Self] {
+        &[
+            ProviderKind::OpenAiCompatible,
+            ProviderKind::Anthropic,
+            ProviderKind::OpenRouter,
+            ProviderKind::Copilot,
+        ]
+    }
+
+    /// Parse from user input (case/separator insensitive), matching the style
+    /// of `ThinkingMode::from_name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let key = name.trim().to_lowercase().replace(['-', ' '], "_");
+        match key.as_str() {
+            "openai" | "openai_compatible" | "compatible" | "local" | "" => {
+                Some(Self::OpenAiCompatible)
+            }
+            "anthropic" | "claude" => Some(Self::Anthropic),
+            "openrouter" | "open_router" => Some(Self::OpenRouter),
+            "copilot" | "github_copilot" | "github" => Some(Self::Copilot),
+            _ => None,
+        }
+    }
+
+    /// Endpoint scoville would use when the config leaves `base_url` empty.
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            ProviderKind::OpenAiCompatible => "http://127.0.0.1:8080/v1",
+            ProviderKind::Anthropic => "https://api.anthropic.com",
+            ProviderKind::OpenRouter => "https://openrouter.ai/api/v1",
+            ProviderKind::Copilot => "https://api.githubcopilot.com",
+        }
+    }
+
+    /// The model scoville itself falls back to, when it names one.
+    ///
+    /// `None` means "no vendor default": OpenRouter fronts hundreds of models
+    /// and OpenAI-compatible servers vary, so inventing a name there would be a
+    /// guess dressed up as a default. Callers keep the user's model instead.
+    /// The two values below are scoville's own, not ours.
+    pub fn default_model(self) -> Option<&'static str> {
+        match self {
+            ProviderKind::Anthropic => Some("claude-sonnet-4-5"),
+            ProviderKind::Copilot => Some("gpt-4o"),
+            ProviderKind::OpenAiCompatible | ProviderKind::OpenRouter => None,
+        }
+    }
+
+    /// The URL policy for this provider kind.
+    ///
+    /// `openai_compatible` keeps the loopback-only rule exactly as it was. The
+    /// hosted kinds require HTTPS — plaintext would put an API key on the wire
+    /// — but also accept a loopback URL, because a local reverse proxy in front
+    /// of a hosted provider is legitimate.
+    pub fn validate_base_url(self, url: &str) -> Result<()> {
+        let url = url.trim();
+        match self {
+            ProviderKind::OpenAiCompatible => anyhow::ensure!(
+                is_local_base_url(url),
+                "refusing non-local model base URL '{}'. The `openai_compatible` provider is local-only (http://127.0.0.1/..., http://localhost/..., http://[::1]/...). For a hosted endpoint set `provider: anthropic`, `openrouter` or `copilot`.",
+                url
+            ),
+            ProviderKind::Anthropic | ProviderKind::OpenRouter | ProviderKind::Copilot => {
+                anyhow::ensure!(
+                    is_https_base_url(url) || is_local_base_url(url),
+                    "refusing base URL '{}' for provider '{}': hosted providers need https (or a loopback proxy), never plaintext http — an API key would travel unencrypted.",
+                    url,
+                    self.label()
+                )
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Vision/image-input mode for multimodal models.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +323,19 @@ pub struct ModelConfig {
     /// to `generic`, so existing `models.yaml` files load unchanged.
     #[serde(default)]
     pub token_profile: TokenProfile,
+    /// Which inference provider this endpoint belongs to. Defaults to
+    /// `openai_compatible`, so a `models.yaml` written before this field
+    /// existed loads unchanged.
+    #[serde(default)]
+    pub provider: ProviderKind,
+    /// Explicit API key for a hosted provider.
+    ///
+    /// Stored in plaintext in `models.yaml`; prefer the environment instead
+    /// (`ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GH_TOKEN`), which scoville
+    /// reads when this is `None`. Saving a config that carries a key restricts
+    /// the file to its owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
 }
 
 impl ModelConfig {
@@ -238,7 +360,21 @@ impl ModelConfig {
             vision,
             thinking_style: ThinkingStyle::None,
             token_profile: TokenProfile::default(),
+            provider: ProviderKind::default(),
+            api_key: None,
         }
+    }
+
+    /// Choose the inference provider for this endpoint.
+    pub fn with_provider(mut self, provider: ProviderKind) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Attach an explicit API key (see the field docs: env is preferred).
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self
     }
 
     pub fn path(home: &Path) -> PathBuf {
@@ -256,43 +392,57 @@ impl ModelConfig {
             .with_context(|| format!("reading {}", path.display()))?;
         let cfg: Self = serde_yaml::from_str(&text)
             .with_context(|| format!("parsing {} as YAML", path.display()))?;
-        Ok(Some(cfg.validated_local()?))
+        Ok(Some(cfg.validated()?))
     }
 
     /// Save to `~/.ravyra/models.yaml`.
     pub fn save(&self, home: &Path) -> Result<()> {
-        let cfg = self.validated_local()?;
+        let cfg = self.validated()?;
         let path = Self::path(home);
         let text = serde_yaml::to_string(&cfg).context("serializing model config as YAML")?;
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        // A file holding an API key must not be world-readable. `models.yaml`
+        // otherwise keeps whatever permissions it had, so a shared home dir can
+        // still read the model selection.
+        if cfg.api_key.is_some() {
+            restrict_owner_only(&path);
+        }
         Ok(())
     }
 
-    /// Validate and normalize a config for the local-only harness policy.
-    pub fn validated_local(&self) -> Result<Self> {
-        let base_url = normalize_base_url(&self.base_url);
-        anyhow::ensure!(
-            is_local_base_url(&base_url),
-            "refusing non-local model base URL '{}'. ravyra supports local OpenAI-compatible endpoints only (http://127.0.0.1/..., http://localhost/..., http://[::1]/...).",
-            base_url
-        );
+    /// Validate and normalize a config against its provider's policy.
+    ///
+    /// The local-only rule is not relaxed, only scoped: `openai_compatible`
+    /// still demands a loopback endpoint, while the hosted providers require
+    /// HTTPS or a loopback proxy. An empty `base_url` resolves to the
+    /// provider's default endpoint instead of failing.
+    pub fn validated(&self) -> Result<Self> {
+        let base_url = if self.base_url.trim().is_empty() {
+            self.provider.default_base_url().to_string()
+        } else {
+            normalize_base_url(&self.base_url)
+        };
+        self.provider.validate_base_url(&base_url)?;
         let model = self.model.trim().to_string();
         anyhow::ensure!(!model.is_empty(), "model name must not be empty");
         Ok(Self {
+            provider: self.provider,
             base_url,
             model,
             thinking: self.thinking,
             vision: self.vision,
             thinking_style: self.thinking_style,
             token_profile: self.token_profile,
+            api_key: self.api_key.clone(),
         })
     }
 
     /// A short display string for the status/transcript.
     pub fn summary(&self) -> String {
         format!(
-            "{} @ {} (thinking: {}, style: {}, vision: {}, tokens: {})",
+            "{} via {} @ {} (thinking: {}, style: {}, vision: {}, tokens: {})",
             self.model,
+            self.provider.label(),
             self.base_url,
             self.thinking.label(),
             self.thinking_style.label(),
@@ -345,15 +495,158 @@ pub fn is_local_base_url(url: &str) -> bool {
     }
 }
 
+/// True for a well-formed HTTPS endpoint carrying no embedded credentials.
+///
+/// Hosted providers are reached over HTTPS because plaintext would put an API
+/// key on the wire. Userinfo is rejected for the same reason it is in
+/// [`is_local_base_url`]: the authority is whatever follows the `@`.
+pub fn is_https_base_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if parsed.username() != "" || parsed.password().is_some() {
+        return false;
+    }
+    parsed.host_str().is_some()
+}
+
+/// Restrict a file to its owner (0600). Best-effort: on non-Unix platforms, or
+/// when the call fails, the file keeps the permissions it already had.
+#[cfg(unix)]
+fn restrict_owner_only(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_owner_only(_path: &Path) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn validated_local_rejects_remote_endpoints() {
+    fn validated_rejects_remote_endpoints_for_the_local_provider() {
         let cfg = ModelConfig::new("https://example.com/v1", "m", ThinkingMode::Off);
-        let err = cfg.validated_local().unwrap_err().to_string();
+        let err = cfg.validated().unwrap_err().to_string();
         assert!(err.contains("refusing non-local"));
+        // The error has to name the way out, not just the refusal.
+        assert!(err.contains("provider: anthropic"));
+    }
+
+    /// The hosted kinds accept their own endpoints over HTTPS.
+    #[test]
+    fn hosted_providers_accept_https_endpoints() {
+        for (kind, url) in [
+            (ProviderKind::Anthropic, "https://api.anthropic.com"),
+            (ProviderKind::OpenRouter, "https://openrouter.ai/api/v1"),
+            (ProviderKind::Copilot, "https://api.githubcopilot.com"),
+        ] {
+            let cfg = ModelConfig::new(url, "m", ThinkingMode::Off).with_provider(kind);
+            assert!(cfg.validated().is_ok(), "{kind:?} rejected {url}");
+        }
+    }
+
+    /// Plaintext http to a hosted provider would put an API key on the wire.
+    #[test]
+    fn hosted_providers_refuse_plaintext_http() {
+        let cfg = ModelConfig::new("http://api.anthropic.com", "m", ThinkingMode::Off)
+            .with_provider(ProviderKind::Anthropic);
+        let err = cfg.validated().unwrap_err().to_string();
+        assert!(err.contains("never plaintext http"));
+    }
+
+    /// A local reverse proxy in front of a hosted provider is legitimate.
+    #[test]
+    fn hosted_providers_accept_a_loopback_proxy() {
+        let cfg = ModelConfig::new("http://127.0.0.1:8899", "m", ThinkingMode::Off)
+            .with_provider(ProviderKind::Anthropic);
+        assert!(cfg.validated().is_ok());
+    }
+
+    /// The userinfo trick must not work through the hosted path either.
+    #[test]
+    fn hosted_providers_reject_userinfo() {
+        let cfg = ModelConfig::new("https://api.anthropic.com@evil.com", "m", ThinkingMode::Off)
+            .with_provider(ProviderKind::Anthropic);
+        assert!(cfg.validated().is_err());
+    }
+
+    /// An empty base URL means "use this provider's default", not "error".
+    #[test]
+    fn an_empty_base_url_resolves_to_the_provider_default() {
+        let cfg = ModelConfig::new("", "claude-x", ThinkingMode::Off)
+            .with_provider(ProviderKind::Anthropic);
+        let cfg = cfg.validated().unwrap();
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+    }
+
+    /// A `models.yaml` written before `provider` existed must still load, and
+    /// must keep meaning "local OpenAI-compatible".
+    #[test]
+    fn a_config_without_a_provider_loads_as_openai_compatible() {
+        let dir = std::env::temp_dir().join(format!("ravyra-models-prov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MODELS_FILE),
+            "base_url: http://127.0.0.1:8080/v1\nmodel: qwen-local\n",
+        )
+        .unwrap();
+        let loaded = ModelConfig::load(&dir).unwrap().expect("loads");
+        assert_eq!(loaded.provider, ProviderKind::OpenAiCompatible);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The provider round-trips through YAML so a choice survives a restart.
+    #[test]
+    fn the_provider_round_trips_through_yaml() {
+        let dir = std::env::temp_dir().join(format!("ravyra-models-provrt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ModelConfig::new("", "claude-x", ThinkingMode::Off)
+            .with_provider(ProviderKind::OpenRouter);
+        cfg.save(&dir).unwrap();
+        let loaded = ModelConfig::load(&dir).unwrap().unwrap();
+        assert_eq!(loaded.provider, ProviderKind::OpenRouter);
+        assert_eq!(loaded.base_url, "https://openrouter.ai/api/v1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An unknown provider name is a typo, not a silent fallback to local.
+    #[test]
+    fn an_unknown_provider_name_is_rejected_at_load() {
+        let dir =
+            std::env::temp_dir().join(format!("ravyra-models-provbad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MODELS_FILE),
+            "base_url: http://127.0.0.1:8080/v1\nmodel: qwen-local\nprovider: vibes\n",
+        )
+        .unwrap();
+        assert!(ModelConfig::load(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn provider_name_parsing_is_lenient_about_separators() {
+        assert_eq!(
+            ProviderKind::from_name("GitHub-Copilot"),
+            Some(ProviderKind::Copilot)
+        );
+        assert_eq!(
+            ProviderKind::from_name("open router"),
+            Some(ProviderKind::OpenRouter)
+        );
+        assert_eq!(
+            ProviderKind::from_name("claude"),
+            Some(ProviderKind::Anthropic)
+        );
+        assert_eq!(ProviderKind::from_name("vibes"), None);
     }
 
     #[test]
@@ -393,9 +686,9 @@ mod tests {
     }
 
     #[test]
-    fn validated_local_rejects_the_userinfo_bypass() {
+    fn validated_rejects_the_userinfo_bypass() {
         let cfg = ModelConfig::new("http://127.0.0.1@evil.com/v1", "m", ThinkingMode::Off);
-        assert!(cfg.validated_local().is_err());
+        assert!(cfg.validated().is_err());
     }
 
     #[test]
