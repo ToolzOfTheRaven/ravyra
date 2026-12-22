@@ -1,8 +1,8 @@
 //! Warm-gothic color palette and shared styles for the TUI (design notes §8).
 //!
-//! Default theme is Cherry (warm candlelit plum). Users can switch via
-//! `/theme` (persisted in settings.yaml) among Cherry|Dracula|Forest|Ocean|
-//! Orange. Every theme owns a symbol (🍒 🦇 🌲 🐟 🍊) that acts as the
+//! Default theme is Ravyra (warm-gothic amethyst). Users can switch via
+//! `/theme` (persisted in settings.yaml) among Ravyra|Cherry|Forest|Ocean|
+//! Orange. Every theme owns a symbol (🐦‍⬛ 🍒 🌲 🐟 🍊) that acts as the
 //! identity mark in the header, status bar and transcript labels.
 //! `RAVYRA_THEME=light` flips to light variants, `NO_COLOR` strips every color
 //! (bold/underline still carry meaning), and terminals without truecolor
@@ -18,8 +18,8 @@ use ratatui::style::{Color, Modifier, Style};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeName {
     #[default]
+    Ravyra,
     Cherry,
-    Dracula,
     Forest,
     Ocean,
     Orange,
@@ -27,8 +27,8 @@ pub enum ThemeName {
 
 impl ThemeName {
     pub const ALL: [ThemeName; 5] = [
+        ThemeName::Ravyra,
         ThemeName::Cherry,
-        ThemeName::Dracula,
         ThemeName::Forest,
         ThemeName::Ocean,
         ThemeName::Orange,
@@ -36,8 +36,8 @@ impl ThemeName {
 
     pub fn label(self) -> &'static str {
         match self {
+            ThemeName::Ravyra => "Ravyra",
             ThemeName::Cherry => "Cherry",
-            ThemeName::Dracula => "Dracula",
             ThemeName::Forest => "Forest",
             ThemeName::Ocean => "Ocean",
             ThemeName::Orange => "Orange",
@@ -51,8 +51,8 @@ impl ThemeName {
     /// `chars().count()`.
     pub fn symbol(self) -> &'static str {
         match self {
+            ThemeName::Ravyra => "🐦‍⬛",
             ThemeName::Cherry => "🍒",
-            ThemeName::Dracula => "🦇",
             ThemeName::Forest => "🌲",
             ThemeName::Ocean => "🐟",
             ThemeName::Orange => "🍊",
@@ -62,8 +62,8 @@ impl ThemeName {
     /// Plain-ASCII stand-in for terminals without emoji (see `glyphs`).
     pub fn symbol_ascii(self) -> &'static str {
         match self {
+            ThemeName::Ravyra => "[ravyra]",
             ThemeName::Cherry => "[cherry]",
-            ThemeName::Dracula => "[dracula]",
             ThemeName::Forest => "[forest]",
             ThemeName::Ocean => "[ocean]",
             ThemeName::Orange => "[orange]",
@@ -74,8 +74,8 @@ impl ThemeName {
         match name.trim().to_lowercase().as_str() {
             // The pre-rename names stay as aliases: a `settings.yaml` written
             // by an older build must not silently fall back to the default.
-            "cherry" | "default" | "red" | "pink" => Some(ThemeName::Cherry),
-            "dracula" | "purple" | "violet" => Some(ThemeName::Dracula),
+            "ravyra" | "dracula" | "default" | "purple" | "violet" => Some(ThemeName::Ravyra),
+            "cherry" | "red" | "pink" => Some(ThemeName::Cherry),
             "forest" | "green" | "sage" => Some(ThemeName::Forest),
             "ocean" | "blue" | "cyan" => Some(ThemeName::Ocean),
             "orange" | "amber" => Some(ThemeName::Orange),
@@ -85,8 +85,8 @@ impl ThemeName {
 
     fn as_u8(self) -> u8 {
         match self {
-            ThemeName::Cherry => 0,
-            ThemeName::Dracula => 1,
+            ThemeName::Ravyra => 0,
+            ThemeName::Cherry => 1,
             ThemeName::Forest => 2,
             ThemeName::Ocean => 3,
             ThemeName::Orange => 4,
@@ -95,11 +95,11 @@ impl ThemeName {
 
     fn from_u8(v: u8) -> Self {
         match v {
-            1 => ThemeName::Dracula,
+            1 => ThemeName::Cherry,
             2 => ThemeName::Forest,
             3 => ThemeName::Ocean,
             4 => ThemeName::Orange,
-            _ => ThemeName::Cherry,
+            _ => ThemeName::Ravyra,
         }
     }
 }
@@ -166,7 +166,7 @@ const DARK_CHERRY: Palette = p(
     (43, 27, 37),
     (56, 36, 48),
 );
-const DARK_DRACULA: Palette = p(
+const DARK_RAVYRA: Palette = p(
     (22, 16, 30),
     (196, 140, 255),
     (170, 110, 235),
@@ -245,7 +245,7 @@ const LIGHT_CHERRY: Palette = p(
     (243, 229, 222),
     (239, 223, 216),
 );
-const LIGHT_DRACULA: Palette = p(
+const LIGHT_RAVYRA: Palette = p(
     (246, 243, 252),
     (126, 72, 190),
     (100, 46, 160),
@@ -414,16 +414,16 @@ fn palette() -> Palette {
             // is only 2.44:1 on black, so Blue borrows cyan (14). Orange takes
             // olive (3) — the only warm hue left that is legible; it differs
             // from gold(11) by brightness.
+            (false, ThemeName::Ravyra) => basic16_dark(13),
             (false, ThemeName::Cherry) => basic16_dark(13),
-            (false, ThemeName::Dracula) => basic16_dark(13),
             (false, ThemeName::Forest) => basic16_dark(14),
             (false, ThemeName::Ocean) => basic16_dark(14),
             (false, ThemeName::Orange) => basic16_dark(3),
             // Light: only four hues are both AA-passing and free of red(1)/
             // ok(2)/text(0)/gold(3)/dim(8). Green takes teal (6) and Orange
             // magenta (5), since neither green nor orange survives both tests.
+            (true, ThemeName::Ravyra) => basic16_light(5),
             (true, ThemeName::Cherry) => basic16_light(5),
-            (true, ThemeName::Dracula) => basic16_light(5),
             (true, ThemeName::Forest) => basic16_light(6),
             (true, ThemeName::Ocean) => basic16_light(12),
             (true, ThemeName::Orange) => basic16_light(5),
@@ -431,13 +431,13 @@ fn palette() -> Palette {
     }
     let name = ThemeName::from_u8(THEME.load(Ordering::Relaxed));
     match (LIGHT.load(Ordering::Relaxed), name) {
+        (false, ThemeName::Ravyra) => DARK_RAVYRA,
         (false, ThemeName::Cherry) => DARK_CHERRY,
-        (false, ThemeName::Dracula) => DARK_DRACULA,
         (false, ThemeName::Forest) => DARK_FOREST,
         (false, ThemeName::Ocean) => DARK_OCEAN,
         (false, ThemeName::Orange) => DARK_ORANGE,
+        (true, ThemeName::Ravyra) => LIGHT_RAVYRA,
         (true, ThemeName::Cherry) => LIGHT_CHERRY,
-        (true, ThemeName::Dracula) => LIGHT_DRACULA,
         (true, ThemeName::Forest) => LIGHT_FOREST,
         (true, ThemeName::Ocean) => LIGHT_OCEAN,
         (true, ThemeName::Orange) => LIGHT_ORANGE,
@@ -702,12 +702,34 @@ mod tests {
     #[test]
     fn all_names_lists_every_theme() {
         let names = all_names();
-        assert_eq!(names, "Cherry, Dracula, Forest, Ocean, Orange");
+        assert_eq!(names, "Ravyra, Cherry, Forest, Ocean, Orange");
         // Every canonical name must resolve back, so the list is not a lie.
         for name in names.split(", ") {
             assert!(
                 ThemeName::from_name(name).is_some(),
                 "{name} is listed but does not resolve"
+            );
+        }
+    }
+
+    /// Every identity mark must occupy exactly two display columns.
+    ///
+    /// The header, status bar and transcript labels lay lines out with
+    /// `UnicodeWidthStr`, so a symbol measuring anything other than 2 shifts
+    /// every column after it. A live risk for Ravyra: its bird is a
+    /// three-codepoint ZWJ sequence (bird + ZWJ + black square), and width
+    /// tables do not all collapse that to a single grapheme.
+    #[test]
+    fn every_symbol_is_two_columns_wide() {
+        use unicode_width::UnicodeWidthStr;
+        for theme in ThemeName::ALL {
+            let symbol = theme.symbol();
+            assert_eq!(
+                symbol.width(),
+                2,
+                "{}'s symbol {symbol:?} measures {} columns, not 2",
+                theme.label(),
+                symbol.width()
             );
         }
     }

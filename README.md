@@ -271,11 +271,11 @@ Everything persists under `~/.ravyra/`:
 | `RAVYRA_PRICE_PER_M` | $/1M tokens for the cost readout |
 | `RAVYRA_CONTEXT_WINDOW` | explicit override for auto-discovery |
 
-Five themes, persisted in `settings.yaml`: **Cherry** *(default)*, **Dracula**,
+Five themes, persisted in `settings.yaml`: **Ravyra** *(default)*, **Cherry**,
 **Forest**, **Ocean**, **Orange**. Every color flows through one `tint()` so
 light variants and the ANSI-16 fallback stay in sync.
 
-Each theme also owns its own **identity mark** — 🍒 🦇 🌲 🐟 🍊 — drawn in the
+Each theme also owns its own **identity mark** — 🐦‍⬛ 🍒 🌲 🐟 🍊 — drawn in the
 header, the status bar and every one of my transcript labels, so switching theme
 changes the mark everywhere at once. `/themes` previews each row with its own
 symbol, and terminals without emoji get plain-ASCII stand-ins.

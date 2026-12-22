@@ -18,7 +18,7 @@ impl App {
                 && matches!(key.code, KeyCode::Char('c' | 'C')))
         {
             if let Some(settings::SettingsDialog::Themes(_)) = self.dialog {
-                theme::set_theme(self.opening_theme.unwrap_or(theme::ThemeName::Cherry));
+                theme::set_theme(self.opening_theme.unwrap_or_default());
             }
             self.dialog = None;
             return InputAction::None;
@@ -33,7 +33,7 @@ impl App {
             }
             settings::DialogAction::Cancelled => {
                 if let settings::SettingsDialog::Themes(_) = dialog {
-                    theme::set_theme(self.opening_theme.unwrap_or(theme::ThemeName::Cherry));
+                    theme::set_theme(self.opening_theme.unwrap_or_default());
                 }
                 InputAction::None
             }
@@ -269,7 +269,7 @@ mod tests {
             app.handle_key(key(KeyCode::Right)),
             InputAction::None
         ));
-        assert_eq!(theme::current_theme(), theme::ThemeName::Dracula);
+        assert_eq!(theme::current_theme(), theme::ThemeName::Forest);
         assert!(matches!(
             app.handle_key(key(KeyCode::Right)),
             InputAction::None
@@ -283,7 +283,7 @@ mod tests {
         let settings = crate::settings::Settings::load(&home).expect("saved settings");
         assert_eq!(
             settings.theme.as_deref(),
-            Some(theme::ThemeName::Forest.label())
+            Some(theme::ThemeName::Ocean.label())
         );
         theme::set_theme(previous);
     }
@@ -307,7 +307,7 @@ mod tests {
 
         type_command(&mut app, "/themes");
         app.handle_key(key(KeyCode::Right));
-        assert_eq!(theme::current_theme(), theme::ThemeName::Dracula);
+        assert_eq!(theme::current_theme(), theme::ThemeName::Forest);
         assert!(matches!(
             app.handle_key(key(KeyCode::Esc)),
             InputAction::None
