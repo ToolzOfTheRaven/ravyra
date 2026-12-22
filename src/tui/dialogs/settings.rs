@@ -16,7 +16,7 @@ use ratatui::{
 };
 
 use crate::models::{
-    is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode,
+    normalize_base_url, ModelConfig, ProviderKind, ThinkingMode, ThinkingStyle, VisionMode,
 };
 use crate::persona::Persona;
 use crate::session::SessionInfo;
@@ -87,17 +87,24 @@ fn text_field(value: &str, max_len: usize) -> FieldValue {
     }
 }
 
-/// Local-model settings: inference URL, model id, thinking and vision mode.
+/// Model settings: provider, inference URL, model id, thinking and vision mode.
 #[derive(Debug)]
 pub struct ModelDialog {
     fields: Vec<Field>,
     focus: usize,
     error: Option<String>,
+    /// Carried through untouched. The form has no field for a secret, so it is
+    /// neither shown nor edited here — but saving must not drop it.
+    api_key: Option<String>,
 }
 
 impl ModelDialog {
     /// Prefill from the currently active configuration.
     pub fn new(cfg: &ModelConfig) -> Self {
+        let provider_selected = ProviderKind::all()
+            .iter()
+            .position(|kind| *kind == cfg.provider)
+            .unwrap_or(0);
         let selected = THINKING_OPTIONS
             .iter()
             .position(|label| ThinkingMode::from_name(label) == Some(cfg.thinking))
@@ -115,6 +122,19 @@ impl ModelDialog {
             .position(|label| TokenProfile::from_name(label) == Some(cfg.token_profile))
             .unwrap_or(0);
         let fields = vec![
+            // First, because it decides the URL policy the rest of the form is
+            // checked against.
+            Field {
+                label: "provider",
+                placeholder: "",
+                value: FieldValue::Choice {
+                    options: ProviderKind::all()
+                        .iter()
+                        .map(|kind| kind.label().to_string())
+                        .collect(),
+                    selected: provider_selected,
+                },
+            },
             Field {
                 label: "url",
                 placeholder: "http://127.0.0.1:8080/v1",
@@ -165,6 +185,7 @@ impl ModelDialog {
             fields,
             focus: 0,
             error: None,
+            api_key: cfg.api_key.clone(),
         }
     }
 
@@ -280,76 +301,83 @@ impl ModelDialog {
         }
     }
 
-    /// Assemble the config, rejecting non-local URLs and blank model names.
+    /// Assemble the config, rejecting a URL that breaks the selected provider's
+    /// policy and a blank model name.
+    ///
+    /// Every field is addressed by *label*. Positional indexing is how the vision
+    /// selector once read the thinking-style field instead of its own: inserting
+    /// a field shifted the numbers, and nothing noticed until two separate
+    /// controls turned out to be the same control.
     fn build_config(&self) -> Result<ModelConfig, String> {
-        let field_text = |i: usize| match &self.fields[i].value {
-            FieldValue::Text { buffer, .. } => buffer.trim().to_string(),
-            FieldValue::Choice { .. } => String::new(),
+        let text = |label: &str| -> Result<String, String> {
+            self.fields
+                .iter()
+                .find(|field| field.label == label)
+                .ok_or_else(|| format!("model dialog lost its {label} field"))
+                .map(|field| match &field.value {
+                    FieldValue::Text { buffer, .. } => buffer.trim().to_string(),
+                    FieldValue::Choice { .. } => String::new(),
+                })
         };
-        let base_url = normalize_base_url(&field_text(0));
-        if !is_local_base_url(&base_url) {
-            return Err(format!(
-                "local models only: '{base_url}' is not a loopback URL (use http://127.0.0.1:PORT/v1)"
-            ));
-        }
-        let model = field_text(1);
+        let choice = |label: &str| -> Result<usize, String> {
+            self.fields
+                .iter()
+                .find(|field| field.label == label)
+                .ok_or_else(|| format!("model dialog lost its {label} field"))
+                .map(|field| match &field.value {
+                    FieldValue::Choice { selected, .. } => *selected,
+                    FieldValue::Text { .. } => 0,
+                })
+        };
+
+        let provider = ProviderKind::all()
+            .get(choice("provider")?)
+            .copied()
+            .unwrap_or_default();
+        let base_url = normalize_base_url(&text("url")?);
+        // The policy belongs to the provider, not to this dialog: the local kind
+        // stays loopback-only, a hosted kind needs HTTPS or a loopback proxy.
+        provider
+            .validate_base_url(&base_url)
+            .map_err(|err| err.to_string())?;
+        let model = text("model")?;
         if model.is_empty() {
             return Err("model id is required".to_string());
         }
-        let selected = match &self.fields[2].value {
-            FieldValue::Choice { selected, .. } => *selected,
-            FieldValue::Text { .. } => 0,
-        };
-        let thinking = THINKING_OPTIONS[selected.min(THINKING_OPTIONS.len() - 1)];
-        // The backend's request shape is its own field now (M10): one shape per
+        let thinking = THINKING_OPTIONS[choice("thinking")?.min(THINKING_OPTIONS.len() - 1)];
+        // The backend's request shape is its own field (M10): one shape per
         // request, chosen explicitly instead of sending all three at once.
-        let style_field = self
-            .fields
-            .iter()
-            .position(|field| field.label == "thinking style")
-            .ok_or_else(|| "model dialog lost its thinking-style field".to_string())?;
-        let style_selected = match &self.fields[style_field].value {
-            FieldValue::Choice { selected, .. } => *selected,
-            FieldValue::Text { .. } => 0,
-        };
         let style = THINKING_STYLE_OPTIONS
-            .get(style_selected)
+            .get(choice("thinking style")?)
             .copied()
             .unwrap_or("none");
         let thinking_style = ThinkingStyle::from_name(style).unwrap_or(ThinkingStyle::None);
-        let vision_selected = match &self.fields[3].value {
-            FieldValue::Choice { selected, .. } => *selected,
-            FieldValue::Text { .. } => 0,
-        };
-        let vision = VISION_OPTIONS[vision_selected.min(VISION_OPTIONS.len() - 1)];
+        let vision = VISION_OPTIONS[choice("vision")?.min(VISION_OPTIONS.len() - 1)];
         // M11: priced by label, not by position, so reordering the option list
         // cannot silently change which weights a saved config means.
-        let profile_field = self
-            .fields
-            .iter()
-            .position(|field| field.label == "tokenizer")
-            .ok_or_else(|| "model dialog lost its tokenizer field".to_string())?;
-        let profile_selected = match &self.fields[profile_field].value {
-            FieldValue::Choice { selected, .. } => *selected,
-            FieldValue::Text { .. } => 0,
-        };
         let token_profile = TokenProfile::from_name(
             TokenProfile::NAMES
-                .get(profile_selected)
+                .get(choice("tokenizer")?)
                 .copied()
                 .unwrap_or(TokenProfile::Generic.label()),
         )
         .unwrap_or_default();
-        Ok(ModelConfig {
-            thinking_style,
-            token_profile,
-            ..ModelConfig::new_with_vision(
-                base_url,
-                model,
-                ThinkingMode::from_name(thinking).unwrap_or(ThinkingMode::Off),
-                VisionMode::from_name(vision).unwrap_or(VisionMode::Auto),
-            )
-        })
+
+        let mut config = ModelConfig::new_with_vision(
+            base_url,
+            model,
+            ThinkingMode::from_name(thinking).unwrap_or(ThinkingMode::Off),
+            VisionMode::from_name(vision).unwrap_or(VisionMode::Auto),
+        );
+        config.thinking_style = thinking_style;
+        config.token_profile = token_profile;
+        // Provider and key belong to the config, not to the form. A struct
+        // update suffix would have reset the provider to the local default and
+        // dropped the key, so saving from `/model` silently moved a hosted
+        // endpoint back to 127.0.0.1 and lost the credential with it.
+        config.provider = provider;
+        config.api_key = self.api_key.clone();
+        Ok(config)
     }
 }
 
@@ -553,7 +581,7 @@ impl SettingsDialog {
             Self::Model(form) => draw_modal(
                 frame,
                 area,
-                " local model settings ",
+                " model settings ",
                 form.rows(),
                 " Tab/↓ next · ↑/BackTab back · ←/→ move/choose · Enter save · Esc cancel ",
             ),
@@ -602,7 +630,7 @@ impl ModelDialog {
         );
         rows.push(Line::from(""));
         rows.push(Line::from(Span::styled(
-            " local models only · saved to ~/.ravyra/models.yaml ",
+            " saved to ~/.ravyra/models.yaml · the URL policy follows the provider ",
             theme::reasoning_gutter(),
         )));
         rows
@@ -808,12 +836,17 @@ mod tests {
         for _ in 0..fields {
             dialog.handle_key(KeyCode::Enter);
         }
-        assert!(dialog.error.as_ref().unwrap().contains("local models only"));
+        assert!(dialog
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("refusing non-local"));
     }
 
     #[test]
     fn model_dialog_edits_at_cursor_and_cycles_thinking() {
         let mut dialog = ModelDialog::new(&cfg());
+        walk_to(&mut dialog, "url");
         dialog.handle_key(KeyCode::Left); // move cursor back one char in the URL
         dialog.handle_key(KeyCode::Char('X'));
         // Walk to the thinking field by label, not by a hand-counted number of
@@ -979,6 +1012,76 @@ mod tests {
         assert!(matches!(
             picker.handle_key(KeyCode::Enter),
             DialogAction::Restore(first) if first.id == "session-0"
+        ));
+    }
+
+    /// The provider and its key must survive the form. A struct-update suffix
+    /// would have reset the provider to the local default and dropped the key,
+    /// so saving from `/model` moved a hosted endpoint back to 127.0.0.1.
+    #[test]
+    fn model_dialog_keeps_the_provider_and_its_key() {
+        let mut current = cfg();
+        current.provider = ProviderKind::OpenRouter;
+        current.base_url = "https://openrouter.ai/api/v1".to_string();
+        current.api_key = Some("sk-test".to_string());
+        let mut dialog = ModelDialog::new(&current);
+        let fields = dialog.fields.len();
+        for _ in 0..fields - 1 {
+            dialog.handle_key(KeyCode::Enter);
+        }
+        assert!(matches!(
+            dialog.handle_key(KeyCode::Enter),
+            DialogAction::Model(saved)
+                if saved.provider == ProviderKind::OpenRouter
+                    && saved.base_url == "https://openrouter.ai/api/v1"
+                    && saved.api_key.as_deref() == Some("sk-test")
+        ));
+    }
+
+    /// The vision selector reads its own field. It used to read the
+    /// thinking-style field by position, so the style choice decided vision.
+    #[test]
+    fn model_dialog_reads_vision_from_the_vision_field() {
+        let mut dialog = ModelDialog::new(&cfg());
+        walk_to(&mut dialog, "vision");
+        // Two steps right from `auto` lands on `off`.
+        dialog.handle_key(KeyCode::Right);
+        dialog.handle_key(KeyCode::Right);
+        let remaining = dialog.field_count() - dialog.focus - 1;
+        for _ in 0..remaining {
+            dialog.handle_key(KeyCode::Tab);
+        }
+        assert!(matches!(
+            dialog.handle_key(KeyCode::Enter),
+            DialogAction::Model(saved)
+                if saved.vision == VisionMode::Off
+                    && saved.thinking_style == ThinkingStyle::None
+        ));
+    }
+
+    /// Choosing a hosted provider is accepted, and the URL is checked against
+    /// that provider's policy rather than the form's old loopback-only rule.
+    #[test]
+    fn choosing_a_hosted_provider_accepts_its_https_endpoint() {
+        let mut dialog = ModelDialog::new(&cfg());
+        walk_to(&mut dialog, "provider");
+        dialog.handle_key(KeyCode::Right); // openai_compatible -> anthropic
+        walk_to(&mut dialog, "url");
+        for _ in 0..200 {
+            dialog.handle_key(KeyCode::Backspace);
+        }
+        for c in "https://api.anthropic.com".chars() {
+            dialog.handle_key(KeyCode::Char(c));
+        }
+        let remaining = dialog.field_count() - dialog.focus - 1;
+        for _ in 0..remaining {
+            dialog.handle_key(KeyCode::Tab);
+        }
+        assert!(matches!(
+            dialog.handle_key(KeyCode::Enter),
+            DialogAction::Model(saved)
+                if saved.provider == ProviderKind::Anthropic
+                    && saved.base_url == "https://api.anthropic.com"
         ));
     }
 }
