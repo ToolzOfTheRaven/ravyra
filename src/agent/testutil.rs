@@ -13,7 +13,7 @@ static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
 /// A Config over a unique temp dir (same pattern as the tool-layer tests).
 pub(crate) fn temp_config() -> (Config, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
-        "pixy-agent-test-{}-{}",
+        "ravyra-agent-test-{}-{}",
         std::process::id(),
         DIR_SEQ.fetch_add(1, Ordering::SeqCst)
     ));

@@ -1,4 +1,4 @@
-//! Local model configuration persisted as `models.yaml` in the pixy home dir.
+//! Local model configuration persisted as `models.yaml` in the ravyra home dir.
 //!
 //! This stores the inference endpoint and model selection used by the harness.
 //! Only local/OpenAI-compatible endpoints are supported by the harness.
@@ -15,7 +15,7 @@ use url::Url;
 // `crate::tokens`.
 use crate::tokens::TokenProfile;
 
-/// Name of the models config file inside the pixy home dir.
+/// Name of the models config file inside the ravyra home dir.
 pub const MODELS_FILE: &str = "models.yaml";
 
 /// Vision/image-input mode for multimodal models.
@@ -79,7 +79,7 @@ pub fn warn_if_vision_unknown(vision: VisionMode, probe: Option<bool>) {
         // m2: reported through the sink. In the TUI this fires while the first
         // frame is being drawn, so stderr would smudge the transcript.
         crate::notify::note(
-            "pixy: vision auto-detect found no capability metadata for this model — image input is off. Set `vision: on` in models.yaml to force it.",
+            "ravyra: vision auto-detect found no capability metadata for this model — image input is off. Set `vision: on` in models.yaml to force it.",
         );
     }
 }
@@ -245,7 +245,7 @@ impl ModelConfig {
         home.join(MODELS_FILE)
     }
 
-    /// Load from `~/.pixy/models.yaml`. Missing file returns `None`.
+    /// Load from `~/.ravyra/models.yaml`. Missing file returns `None`.
     /// Loaded configs are normalized and validated against the local-only policy.
     pub fn load(home: &Path) -> Result<Option<Self>> {
         let path = Self::path(home);
@@ -259,7 +259,7 @@ impl ModelConfig {
         Ok(Some(cfg.validated_local()?))
     }
 
-    /// Save to `~/.pixy/models.yaml`.
+    /// Save to `~/.ravyra/models.yaml`.
     pub fn save(&self, home: &Path) -> Result<()> {
         let cfg = self.validated_local()?;
         let path = Self::path(home);
@@ -273,7 +273,7 @@ impl ModelConfig {
         let base_url = normalize_base_url(&self.base_url);
         anyhow::ensure!(
             is_local_base_url(&base_url),
-            "refusing non-local model base URL '{}'. pixy supports local OpenAI-compatible endpoints only (http://127.0.0.1/..., http://localhost/..., http://[::1]/...).",
+            "refusing non-local model base URL '{}'. ravyra supports local OpenAI-compatible endpoints only (http://127.0.0.1/..., http://localhost/..., http://[::1]/...).",
             base_url
         );
         let model = self.model.trim().to_string();
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn missing_file_returns_none() {
-        let dir = std::env::temp_dir().join(format!("pixy-models-miss-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-models-miss-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(ModelConfig::load(&dir).unwrap().is_none());
@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        let dir = std::env::temp_dir().join(format!("pixy-models-rt-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-models-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = ModelConfig::new_with_vision(
@@ -445,7 +445,7 @@ mod tests {
     /// the default fills it in rather than rejecting the whole file.
     #[test]
     fn a_config_without_a_token_profile_loads_as_the_default() {
-        let dir = std::env::temp_dir().join(format!("pixy-models-tok-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-models-tok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -461,7 +461,7 @@ mod tests {
     /// The profile round-trips through YAML, so a user's choice survives a restart.
     #[test]
     fn the_token_profile_round_trips_through_yaml() {
-        let dir = std::env::temp_dir().join(format!("pixy-models-tokrt-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-models-tokrt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = ModelConfig::new("http://localhost:8080/v1", "qwen-local", ThinkingMode::Off);
@@ -476,7 +476,7 @@ mod tests {
     /// it at load time is better than estimating with weights nobody chose.
     #[test]
     fn an_unknown_token_profile_name_is_rejected_at_load() {
-        let dir = std::env::temp_dir().join(format!("pixy-models-tokbad-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-models-tokbad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

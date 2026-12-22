@@ -4,11 +4,11 @@ use crate::tui::chrome::glyphs;
 use crate::tui::chrome::theme;
 use ratatui::text::Span;
 use serde_json::Value;
-/// "[Pixy] <theme symbol> > " transcript label spans — themed identity for my
+/// "[Ravyra] <theme symbol> > " transcript label spans — themed identity for my
 /// messages. The symbol is the active theme's mark, so it matches the header.
-pub(super) fn pixy_label_spans() -> Vec<Span<'static>> {
+pub(super) fn ravyra_label_spans() -> Vec<Span<'static>> {
     vec![
-        Span::styled(format!("[Pixy] {}", glyphs::mark()), theme::pixy_label()),
+        Span::styled(format!("[Ravyra] {}", glyphs::mark()), theme::ravyra_label()),
         Span::styled(" > ", theme::tool_text()),
     ]
 }

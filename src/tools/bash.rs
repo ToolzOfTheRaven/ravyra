@@ -268,7 +268,7 @@ fn own_process_group_tokio(_command: &mut tokio::process::Command) {}
 /// by a concurrent invocation is never deleted out from under the model.
 const FULL_OUTPUT_GRACE_SECS: u64 = 60;
 
-/// Delete `pixy-full-*.out` files left by earlier truncated commands.
+/// Delete `ravyra-full-*.out` files left by earlier truncated commands.
 ///
 /// `jobs prune` only removes *job* output files; the full-output files written
 /// for truncated foreground commands accumulated in `/tmp` forever (Review,
@@ -289,7 +289,7 @@ fn prune_full_output_files_in(dir: &std::path::Path) {
         .saturating_add(std::time::Duration::from_secs(FULL_OUTPUT_GRACE_SECS));
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("pixy-full-") || !name.ends_with(".out") {
+        if !name.starts_with("ravyra-full-") || !name.ends_with(".out") {
             continue;
         }
         // Age is *how long ago the file was modified*, not its epoch mtime. The
@@ -301,7 +301,7 @@ fn prune_full_output_files_in(dir: &std::path::Path) {
     }
 }
 
-/// How long a `pixy-full-*.out` file has been sitting untouched.
+/// How long a `ravyra-full-*.out` file has been sitting untouched.
 ///
 /// `None` when the mtime is unreadable or lies in the future — an unageable
 /// file is kept, never deleted, because a stale read must not destroy output
@@ -317,7 +317,7 @@ fn full_output_path() -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    std::env::temp_dir().join(format!("pixy-full-{nonce}.out"))
+    std::env::temp_dir().join(format!("ravyra-full-{nonce}.out"))
 }
 
 /// Fresh temp-file paths for this invocation's output and final-cwd capture.
@@ -327,8 +327,8 @@ fn temp_paths() -> (std::path::PathBuf, std::path::PathBuf) {
         .unwrap_or_default()
         .as_nanos();
     (
-        std::env::temp_dir().join(format!("pixy-bash-{nonce}.out")),
-        std::env::temp_dir().join(format!("pixy-bash-{nonce}.pwd")),
+        std::env::temp_dir().join(format!("ravyra-bash-{nonce}.out")),
+        std::env::temp_dir().join(format!("ravyra-bash-{nonce}.pwd")),
     )
 }
 
@@ -364,7 +364,7 @@ mod tests {
     #[cfg(unix)]
     fn fresh_full_output_file_survives_pruning() {
         let dir = std::env::temp_dir().join(format!(
-            "pixy-m5-prune-{}-{:x}",
+            "ravyra-m5-prune-{}-{:x}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -373,16 +373,16 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let fresh = dir.join("pixy-full-fresh.out");
+        let fresh = dir.join("ravyra-full-fresh.out");
         std::fs::write(&fresh, "the truncated middle lives here\n").unwrap();
-        let stale = dir.join("pixy-full-stale.out");
+        let stale = dir.join("ravyra-full-stale.out");
         std::fs::write(&stale, "abandoned long ago\n").unwrap();
         set_mtime_ago(
             &stale,
             std::time::Duration::from_secs(FULL_OUTPUT_TTL_SECS + 600),
         );
         // A file inside the grace window is still someone else's business.
-        let grace = dir.join("pixy-full-grace.out");
+        let grace = dir.join("ravyra-full-grace.out");
         std::fs::write(&grace, "written moments ago\n").unwrap();
         set_mtime_ago(
             &grace,

@@ -9,7 +9,7 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 
 use super::model::{DisplayRole, TranscriptItem};
-use super::text::{first_line_preview, pixy_label_spans, split_thinking};
+use super::text::{first_line_preview, ravyra_label_spans, split_thinking};
 use super::App;
 
 /// A folded thinking box is never shorter than `MIN_THINKING_ROWS` and never
@@ -142,7 +142,7 @@ impl App {
                     if !visible.trim().is_empty() {
                         let mut rendered = markdown::render(&visible);
                         if let Some(first) = rendered.first_mut() {
-                            first.line.spans.splice(0..0, pixy_label_spans());
+                            first.line.spans.splice(0..0, ravyra_label_spans());
                         }
                         if *cancelled {
                             if let Some(last) = rendered.last_mut() {
@@ -236,7 +236,7 @@ impl App {
                 if !prose.trim().is_empty() {
                     let mut rendered = markdown::render_live(&prose);
                     if let Some(first) = rendered.first_mut() {
-                        first.line.spans.splice(0..0, pixy_label_spans());
+                        first.line.spans.splice(0..0, ravyra_label_spans());
                     }
                     rows.extend(rendered.into_iter().map(TranscriptRow::from_rendered));
                 }

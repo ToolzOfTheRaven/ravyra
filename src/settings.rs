@@ -1,5 +1,5 @@
-//! Persistent settings, stored as `settings.yaml` in the pixy home dir
-//! (default `~/.pixy`). Pure appearance config only — the personas live in
+//! Persistent settings, stored as `settings.yaml` in the ravyra home dir
+//! (default `~/.ravyra`). Pure appearance config only — the personas live in
 //! `persona.yaml` (see `persona.rs`).
 
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Name of the settings file inside the pixy home dir.
+/// Name of the settings file inside the ravyra home dir.
 pub const SETTINGS_FILE: &str = "settings.yaml";
 
 /// Durable appearance preferences, persisted across sessions. Every field is
@@ -20,13 +20,13 @@ pub struct Settings {
     pub theme: Option<String>,
 }
 
-/// Absolute path of the settings file for a given pixy home dir.
+/// Absolute path of the settings file for a given ravyra home dir.
 pub fn settings_path(home: &Path) -> PathBuf {
     home.join(SETTINGS_FILE)
 }
 
 impl Settings {
-    /// Load settings from the pixy home dir. A missing file is not an error —
+    /// Load settings from the ravyra home dir. A missing file is not an error —
     /// it simply yields defaults.
     pub fn load(home: &Path) -> Result<Self> {
         let path = settings_path(home);
@@ -40,7 +40,7 @@ impl Settings {
         Ok(settings)
     }
 
-    /// Write settings to the pixy home dir as YAML (parents are created by
+    /// Write settings to the ravyra home dir as YAML (parents are created by
     /// `Config::from_cli`, so we assume the dir exists).
     pub fn save(&self, home: &Path) -> Result<()> {
         let path = settings_path(home);
@@ -55,7 +55,7 @@ mod tests {
     use super::*;
 
     fn temp_home(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pixy-settings-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-settings-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -97,7 +97,7 @@ mod tests {
         Settings::default().save(&dir).unwrap();
         let text = std::fs::read_to_string(settings_path(&dir)).unwrap();
         assert!(!text.contains("user_name"));
-        assert!(!text.contains("pixy"));
+        assert!(!text.contains("ravyra"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

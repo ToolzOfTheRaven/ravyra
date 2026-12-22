@@ -77,7 +77,7 @@ pub struct App {
     pub model: String,
     pub base_url: Option<String>,
     pub thinking: Option<String>,
-    /// Pixy home dir (`~/.pixy`), where settings.yaml + models.yaml live.
+    /// Ravyra home dir (`~/.ravyra`), where settings.yaml + models.yaml live.
     home: PathBuf,
     /// Name the user goes by, from `persona.yaml`. Labels the user's messages
     /// and the input prompt, so the transcript reads as a conversation with a
@@ -124,9 +124,9 @@ pub struct App {
     workdir: PathBuf,
     /// Git branch of the workdir, refreshed at turn start.
     git_branch: Option<String>,
-    /// Model price per 1M tokens (USD), from PIXY_PRICE_PER_M.
+    /// Model price per 1M tokens (USD), from RAVYRA_PRICE_PER_M.
     price_per_m: Option<f64>,
-    /// Model context window in tokens: PIXY_CONTEXT_WINDOW override, else
+    /// Model context window in tokens: RAVYRA_CONTEXT_WINDOW override, else
     /// the server-reported value, else 32K fallback.
     context_window: usize,
     /// Geometry of the chat viewport, refreshed on every render so mouse

@@ -20,20 +20,20 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser};
 use std::path::PathBuf;
 
-/// Pixy's own agent harness — run independently of pi-agent.
+/// Ravyra's own agent harness — run independently of pi-agent.
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Cli {
     /// Base URL of the OpenAI-compatible LLM server
     #[arg(
         long,
-        env = "PIXY_BASE_URL",
+        env = "RAVYRA_BASE_URL",
         default_value = "http://127.0.0.1:8080/v1"
     )]
     base_url: String,
 
     /// Model id served by the backend
-    #[arg(long, env = "PIXY_MODEL", default_value = "qwen4-35b-a3b-ud-iq4_xs")]
+    #[arg(long, env = "RAVYRA_MODEL", default_value = "qwen4-35b-a3b-ud-iq4_xs")]
     model: String,
 
     /// Working directory the agent operates in
@@ -41,16 +41,16 @@ struct Cli {
     workdir: PathBuf,
 
     /// Directory for sessions and memory
-    #[arg(long, env = "PIXY_HOME", default_value = "~/.pixy")]
+    #[arg(long, env = "RAVYRA_HOME", default_value = "~/.ravyra")]
     home: PathBuf,
 
     /// Skip the internet probe and Tor entirely (Offline Mode)
     #[arg(
         long,
-        env = "PIXY_OFFLINE",
+        env = "RAVYRA_OFFLINE",
         // A flag, not a valued option: `--no-internet` needs no argument and
         // must not swallow the next token (the message), while
-        // `PIXY_OFFLINE=true` (and `=false`) still work for scripting.
+        // `RAVYRA_OFFLINE=true` (and `=false`) still work for scripting.
         // `require_equals` is what makes `--no-internet "hi"` parse: the flag
         // takes no positional value unless written `--no-internet=true`.
         num_args = 0..=1,

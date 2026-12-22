@@ -243,7 +243,7 @@ impl Worker {
         // The window is a property of the active model/endpoint, not of the
         // worker: refetch it after the client has been switched and rebuild the
         // compaction policy before the next turn. `resolve_context_window`
-        // re-applies any PIXY_CONTEXT_WINDOW override.
+        // re-applies any RAVYRA_CONTEXT_WINDOW override.
         let context_window =
             compaction::resolve_context_window(self.client.fetch_context_window().await);
         self.policy = CompactionPolicy::for_window(context_window);

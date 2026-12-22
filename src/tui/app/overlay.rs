@@ -61,7 +61,7 @@ impl App {
         }
     }
 
-    /// Persist a submitted persona form to `~/.pixy/persona.yaml`.
+    /// Persist a submitted persona form to `~/.ravyra/persona.yaml`.
     fn save_persona(&mut self, persona: &Persona) -> InputAction {
         match persona.save(&self.home) {
             Ok(()) => {
@@ -69,7 +69,7 @@ impl App {
                 // takes effect here rather than waiting for the next session.
                 self.user_name = persona.display_name().to_string();
                 self.transcript.push(TranscriptItem::Note(format!(
-                    "persona saved to ~/.pixy/persona.yaml (talking to {} from now on)",
+                    "persona saved to ~/.ravyra/persona.yaml (talking to {} from now on)",
                     self.user_name
                 )));
             }
@@ -80,7 +80,7 @@ impl App {
         InputAction::None
     }
 
-    /// Apply a theme immediately and persist it to ~/.pixy/settings.yaml.
+    /// Apply a theme immediately and persist it to ~/.ravyra/settings.yaml.
     pub(super) fn apply_theme(&mut self, name: theme::ThemeName) {
         theme::set_theme(name);
         self.opening_theme = Some(name);
@@ -88,7 +88,7 @@ impl App {
         settings.theme = Some(name.label().to_string());
         match settings.save(&self.home) {
             Ok(()) => self.transcript.push(TranscriptItem::Note(format!(
-                "theme set to {} (saved to ~/.pixy/settings.yaml)",
+                "theme set to {} (saved to ~/.ravyra/settings.yaml)",
                 name.label()
             ))),
             Err(error) => self.transcript.push(TranscriptItem::Error(format!(

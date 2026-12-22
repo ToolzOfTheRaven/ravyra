@@ -35,7 +35,7 @@ pub(crate) fn classify_internet_start(
         Ok(()) => InternetOutcome::Ready,
         Err(error) => InternetOutcome::Offline(format!(
             "Offline Mode — Tor unavailable: {error}. The `internet` tool is disabled; \
-             restart pixy to retry."
+             restart ravyra to retry."
         )),
     }
 }
@@ -62,7 +62,7 @@ pub(crate) async fn setup_internet(config: &Config, ctx: &mut ToolContext) {
         InternetOutcome::Ready => {}
         InternetOutcome::Offline(reason) => {
             tools::internet::set_offline_reason(reason.clone());
-            notify::note(format!("pixy: {reason}"));
+            notify::note(format!("ravyra: {reason}"));
         }
     }
 }
@@ -86,7 +86,7 @@ mod tests {
         };
         assert!(reason.contains("Offline Mode"), "{reason}");
         assert!(reason.contains("consensus blocked"), "{reason}");
-        assert!(reason.contains("restart pixy"), "{reason}");
+        assert!(reason.contains("restart ravyra"), "{reason}");
     }
 
     /// Reachability is fine and Tor comes up: the `internet` tool works.
@@ -107,7 +107,7 @@ mod tests {
         assert!(reason.contains("no internet connection"), "{reason}");
     }
 
-    /// `--no-internet` / `PIXY_OFFLINE` wins over everything, with no probe.
+    /// `--no-internet` / `RAVYRA_OFFLINE` wins over everything, with no probe.
     #[test]
     fn the_offline_override_skips_the_probe_and_reports_itself() {
         let InternetOutcome::Offline(reason) = classify_internet_start(true, true, Ok(())) else {

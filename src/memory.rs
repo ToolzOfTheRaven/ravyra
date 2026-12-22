@@ -28,7 +28,7 @@ const MAX_EPISODE_CHARS: usize = 280;
 /// An episode of shared history.
 ///
 /// Facts describe the user; episodes describe *us*. A fact like "the user is a
-/// 45-year-old scientist somewhere" is true of a person this Pixy has never
+/// 45-year-old scientist somewhere" is true of a person this Ravyra has never
 /// met. A remembered argument, a fix we squabbled over, a joke that only landed
 /// because of context from three weeks ago — those are what make a new session
 /// a continuation instead of a reintroduction.
@@ -128,7 +128,7 @@ mod tests {
 
     fn temp_home(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pixy-memory-test-{tag}-{}-{}",
+            "ravyra-memory-test-{tag}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::SeqCst)
         ));

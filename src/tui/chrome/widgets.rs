@@ -32,7 +32,7 @@ pub struct HeaderInfo<'a> {
     pub workdir: &'a str,
 }
 
-/// Draw the top header bar: Pixy identity left, workdir/context hint right.
+/// Draw the top header bar: Ravyra identity left, workdir/context hint right.
 /// Model/context/Tor details live in the side panel.
 pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     if area.width < 10 || area.height < 3 {
@@ -56,9 +56,9 @@ pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     // Display width, not char count: the identity mark is an emoji and
     // occupies two cells, so `chars().count()` would under-measure the line
     // and let the workdir hint slide underneath it.
-    let identity = format!(" {} PIXY v{} ", glyphs::mark(), env!("CARGO_PKG_VERSION"));
+    let identity = format!(" {} RAVYRA v{} ", glyphs::mark(), env!("CARGO_PKG_VERSION"));
     let id_width = UnicodeWidthStr::width(identity.as_str()).min(row_width);
-    let left = Line::from(Span::styled(identity, theme::pixy_label()));
+    let left = Line::from(Span::styled(identity, theme::ravyra_label()));
 
     let left_rect = Rect {
         width: id_width as u16,
@@ -122,7 +122,7 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
         .border_type(BorderType::Rounded)
         .border_style(theme::chat_border())
         .title(format!(" {} info ", glyphs::gear()))
-        .title_style(theme::pixy_label())
+        .title_style(theme::ravyra_label())
         .style(Style::default().bg(theme::surface()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -339,7 +339,7 @@ pub fn draw_chat(
         .border_style(theme::chat_border())
         .padding(Padding::horizontal(CHAT_INSET))
         .title(title)
-        .title_style(theme::pixy_label());
+        .title_style(theme::ravyra_label());
     // `Paragraph` composes every line it is handed before it writes the first
     // visible row, so passing the whole transcript makes a frame cost
     // O(scrollback): 20 ms per frame on a long session, against 1 ms for the
@@ -699,7 +699,7 @@ pub fn draw_command_palette(
             glyphs::up(),
             glyphs::down(),
         ))
-        .title_style(theme::pixy_label())
+        .title_style(theme::ravyra_label())
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme::chat_border())

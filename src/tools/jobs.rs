@@ -189,7 +189,7 @@ mod tests {
 
     #[test]
     fn tail_output_omits_earlier_lines() {
-        let path = std::env::temp_dir().join("pixy-jobs-test-output.txt");
+        let path = std::env::temp_dir().join("ravyra-jobs-test-output.txt");
         let content: String = (1..=150)
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn tail_output_passes_short_content_through() {
-        let path = std::env::temp_dir().join("pixy-jobs-test-short.txt");
+        let path = std::env::temp_dir().join("ravyra-jobs-test-short.txt");
         std::fs::write(&path, "a\nb").unwrap();
         let out = tail_output(&path);
         std::fs::remove_file(&path).unwrap();
@@ -221,7 +221,7 @@ mod tests {
     fn jobs_poll_uses_bounded_output() {
         use std::io::Write;
         let path =
-            std::env::temp_dir().join(format!("pixy-jobs-bounded-{}.out", std::process::id()));
+            std::env::temp_dir().join(format!("ravyra-jobs-bounded-{}.out", std::process::id()));
         // 12 MiB of single-line output: over the 8 MiB ceiling, and the line
         // window cannot save it because it is one enormous line.
         let line = "x".repeat(1024);

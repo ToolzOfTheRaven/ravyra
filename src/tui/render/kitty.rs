@@ -74,7 +74,7 @@ pub struct ImageAnchor {
 
 /// Whether this terminal can show inline images, resolved once per process
 /// from the environment (never via stdin queries — protocol responses would
-/// contaminate the TUI's input stream). `PIXY_INLINE_IMAGES=off|0|no` forces
+/// contaminate the TUI's input stream). `RAVYRA_INLINE_IMAGES=off|0|no` forces
 /// off; tmux is excluded because it does not pass APC through by default.
 pub fn inline_images_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
@@ -88,7 +88,7 @@ fn detect_inline_images() -> bool {
 /// Pure core of detection so tests can drive it without touching the process
 /// environment: `get` returns a variable's value if set.
 fn inline_images_from_env(get: impl Fn(&str) -> Option<String>) -> bool {
-    if let Some(v) = get("PIXY_INLINE_IMAGES") {
+    if let Some(v) = get("RAVYRA_INLINE_IMAGES") {
         return !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "no");
     }
     if get("TMUX").is_some() {
@@ -253,7 +253,7 @@ impl Graphics {
             // A dead stdout must never take the TUI down; degrade to text.
             // m2: routed through the sink — this runs from the render loop, so
             // stderr would write into the frame being drawn.
-            crate::notify::note(format!("pixy: inline image write failed: {e}"));
+            crate::notify::note(format!("ravyra: inline image write failed: {e}"));
             self.enabled = false;
         }
     }
@@ -416,12 +416,12 @@ mod tests {
         // Override on a non-kitty terminal: still on.
         assert!(inline_images_from_env(env_with(&[
             ("TERM_PROGRAM", "apple_terminal"),
-            ("PIXY_INLINE_IMAGES", "on"),
+            ("RAVYRA_INLINE_IMAGES", "on"),
         ])));
         // Override off on kitty: off.
         assert!(!inline_images_from_env(env_with(&[
             ("TERM_PROGRAM", "kitty"),
-            ("PIXY_INLINE_IMAGES", "off"),
+            ("RAVYRA_INLINE_IMAGES", "off"),
         ])));
     }
 

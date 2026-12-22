@@ -1,4 +1,4 @@
-//! The `internet` tool — pixy's only network-facing capability.
+//! The `internet` tool — ravyra's only network-facing capability.
 //!
 //! Every outgoing request goes through the embedded Arti Tor client in
 //! [`tor`]; nothing else in the harness touches the network. The tool takes
@@ -183,7 +183,7 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
         if tor_status().offline {
             let error = anyhow::anyhow!(
                 "Offline Mode — Tor is disabled for this run ({}), so video cannot be \
-                 downloaded; restart pixy to retry the connection",
+                 downloaded; restart ravyra to retry the connection",
                 offline_reason()
             );
             note_result(&Err(anyhow::anyhow!(error.to_string())));
@@ -273,7 +273,7 @@ fn note_rotation(kind: http::FailureKind, attempt: u64) {
     // m2: through the sink. A retry happens inside a running tool call, so
     // stderr would land in the middle of the frame being drawn.
     crate::notify::note(format!(
-        "pixy: internet {kind:?} — retrying on a fresh Tor circuit ({attempt}/{MAX_CIRCUIT_RETRIES})"
+        "ravyra: internet {kind:?} — retrying on a fresh Tor circuit ({attempt}/{MAX_CIRCUIT_RETRIES})"
     ));
 }
 
@@ -449,7 +449,7 @@ fn tor_smoke_home(tag: &str) -> SmokeHome {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let turn = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "pixy-tor-smoke-{tag}-{}-{turn}",
+        "ravyra-tor-smoke-{tag}-{}-{turn}",
         std::process::id()
     ));
     std::fs::create_dir_all(&path).expect("creating the Tor smoke home");

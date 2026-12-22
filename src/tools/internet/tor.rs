@@ -1,6 +1,6 @@
 //! The embedded Tor client behind the `internet` tool.
 //!
-//! pixy runs Arti in-process: the agent establishes one shared `TorClient`
+//! ravyra runs Arti in-process: the agent establishes one shared `TorClient`
 //! at startup, hands it to the tool context, and drops it at shutdown. Every
 //! `internet` call reuses that client — no external tor service, no SOCKS
 //! proxy — which is what makes `internet` the only tool that can touch the
@@ -130,7 +130,7 @@ pub async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> 
     super::set_bootstrap_state("bootstrapping (downloading consensus)…", false);
     // m2: through the sink. Pre-TUI this is stderr as before; if a run ever
     // bootstraps later, it becomes a transcript note instead of frame garbage.
-    crate::notify::note("pixy: establishing Tor connection (first run can take ~1 minute)…");
+    crate::notify::note("ravyra: establishing Tor connection (first run can take ~1 minute)…");
     let state_dir = home.join("tor-state");
     let cache_dir = home.join("tor-cache");
     std::fs::create_dir_all(&state_dir).context("creating the Tor state directory")?;
@@ -155,7 +155,7 @@ pub async fn bootstrap(home: &Path) -> Result<Arc<TorClient<PreferredRuntime>>> 
     // not own one. The owner installs it via `ToolContext::set_tor`, which is
     // what makes the side panel sample it.
     super::set_bootstrap_state("bootstrapped (embedded Arti)", true);
-    crate::notify::note("pixy: Tor connection established");
+    crate::notify::note("ravyra: Tor connection established");
     Ok(client)
 }
 
@@ -188,7 +188,7 @@ pub fn isolated(client: &Arc<TorClient<PreferredRuntime>>) -> Arc<TorClient<Pref
     CIRCUIT_ROTATIONS.fetch_add(1, Ordering::Relaxed);
     // m2: rotations happen mid-turn, from inside a retry — exactly when the UI
     // is drawing. stderr here would smudge the transcript.
-    crate::notify::note("pixy: rotating Tor circuit — new isolation, fresh path");
+    crate::notify::note("ravyra: rotating Tor circuit — new isolation, fresh path");
     rotated
 }
 
@@ -225,7 +225,7 @@ mod cache_tests {
     /// Real Arti structure, zero network traffic.
     fn client(tag: &str) -> Arc<TorClient<tor_rtcompat::PreferredRuntime>> {
         let home =
-            std::env::temp_dir().join(format!("pixy-tor-cache-{tag}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("ravyra-tor-cache-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let client = TorClient::builder()
             .config(tor_config_for_test(&home))

@@ -306,7 +306,7 @@ mod tests {
             "http://127.0.0.1:8080/v1".to_string(),
             crate::models::ThinkingMode::Off,
             PathBuf::from("/tmp"),
-            PathBuf::from("/tmp/.pixy"),
+            PathBuf::from("/tmp/.ravyra"),
             None,
         );
         app.apply_event(UiEvent::Delta("hey there".to_string()));
@@ -373,7 +373,7 @@ mod tests {
             "http://127.0.0.1:8080/v1".to_string(),
             crate::models::ThinkingMode::Off,
             PathBuf::from("/tmp"),
-            PathBuf::from("/tmp/.pixy"),
+            PathBuf::from("/tmp/.ravyra"),
             None,
         );
         app.begin_turn();
@@ -436,7 +436,7 @@ mod tests {
                 "http://127.0.0.1:8080/v1".to_string(),
                 crate::models::ThinkingMode::Off,
                 PathBuf::from("/tmp"),
-                PathBuf::from("/tmp/.pixy"),
+                PathBuf::from("/tmp/.ravyra"),
                 None,
             );
             app.begin_turn();

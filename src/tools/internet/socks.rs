@@ -1,7 +1,7 @@
 //! A loopback SOCKS5 relay in front of the embedded Tor client.
 //!
 //! yt-dlp (and anything else that speaks SOCKS) cannot drive an in-process
-//! Arti client, and arti-client 0.49 exports no proxy listener. So pixy runs
+//! Arti client, and arti-client 0.49 exports no proxy listener. So ravyra runs
 //! the thinnest possible one here: bind 127.0.0.1, accept SOCKS5 CONNECTs,
 //! and hand every requested `host:port` to [`TorClient::connect`].
 //!
@@ -9,7 +9,7 @@
 //!
 //! * **The bind address is hard-coded to loopback.** The relay is not a
 //!   general-purpose proxy and must never be reachable from the LAN — a
-//!   neighbour's machine would otherwise get pixy's Tor exit for free.
+//!   neighbour's machine would otherwise get ravyra's Tor exit for free.
 //! * **Hostnames are never resolved locally.** `TorClient::connect` takes the
 //!   name as a string precisely so DNS happens on the far side of the circuit;
 //!   resolving here would leak the hostname (and the timing) to the local
@@ -170,7 +170,7 @@ async fn accept_loop(relay: Arc<Relay>, listener: TcpListener) {
             Err(error) => {
                 // m2: through the sink. The relay task outlives the turn that
                 // started it, so this fires while the TUI is drawing.
-                crate::notify::note(format!("pixy: SOCKS5 relay accept loop ended: {error}"));
+                crate::notify::note(format!("ravyra: SOCKS5 relay accept loop ended: {error}"));
                 return;
             }
         }
@@ -218,7 +218,7 @@ async fn serve_connection(
 ///
 /// No-auth is the only method because the authentication itself is the Tor
 /// circuit — a username/password field would be decoration, and offering it
-/// would invite clients to send credentials pixy has no use for.
+/// would invite clients to send credentials ravyra has no use for.
 async fn negotiate<S>(stream: &mut S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -244,7 +244,7 @@ where
     stream.flush().await?;
     if !no_auth {
         bail!(
-            "the SOCKS5 client offered methods {methods:?} but pixy only accepts 'no authentication'"
+            "the SOCKS5 client offered methods {methods:?} but ravyra only accepts 'no authentication'"
         );
     }
     Ok(())
@@ -351,7 +351,7 @@ where
 {
     // m2: a refusal happens inside a running tool call; stderr would land in
     // the middle of the frame.
-    crate::notify::note(format!("pixy: SOCKS5 relay refusing {target}: {reason}"));
+    crate::notify::note(format!("ravyra: SOCKS5 relay refusing {target}: {reason}"));
     let response = reply_bytes(reply::HOST_UNREACHABLE);
     let _ = stream.write_all(&response).await;
     let _ = stream.flush().await;
@@ -435,7 +435,7 @@ mod tests {
     async fn a_client_offering_only_password_auth_is_refused() {
         let (mut relay, mut client) = duplex_pair();
         let task = tokio::spawn(async move {
-            // Method 0x02 (username/password) is not offered by pixy.
+            // Method 0x02 (username/password) is not offered by ravyra.
             client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
             // `negotiate` owns the whole greeting: it reads the header *and* the
             // method list, and answers the refusal even though it fails — a

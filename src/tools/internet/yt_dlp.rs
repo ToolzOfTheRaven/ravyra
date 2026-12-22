@@ -1,7 +1,7 @@
 //! The `video` action: yt-dlp, routed through the embedded Tor client.
 //!
 //! yt-dlp is a Python program with no way to drive an in-process Arti client,
-//! so pixy does the one thing it *can*: start a loopback SOCKS5 relay in front
+//! so ravyra does the one thing it *can*: start a loopback SOCKS5 relay in front
 //! of the shared Tor client ([`super::socks`]) and hand yt-dlp its address via
 //! `--proxy`. That keeps the promise the internet tool makes — every byte goes
 //! over Tor — while still getting a mature extractor instead of a hand-rolled
@@ -36,7 +36,7 @@ pub const MAX_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Cap on retained yt-dlp output, so a chatty extractor cannot materialize
 /// gigabytes in the harness before truncation.
 const MAX_OUTPUT_BYTES: u64 = 256 * 1024;
-/// Optional Netscape-format cookie jar, picked up from the pixy home directory.
+/// Optional Netscape-format cookie jar, picked up from the ravyra home directory.
 ///
 /// Sites that gate anonymous traffic behind a login (YouTube among them) cannot
 /// be satisfied from a Tor exit no matter how the request is shaped, so the only
@@ -105,7 +105,7 @@ pub async fn run(
         // m2: through the sink. A retry happens inside the running `video` tool
         // call, so stderr would land in the middle of the frame being drawn.
         crate::notify::note(format!(
-            "pixy: yt-dlp hit a network failure — retrying on a fresh Tor circuit ({}/{})",
+            "ravyra: yt-dlp hit a network failure — retrying on a fresh Tor circuit ({}/{})",
             attempt + 1,
             MAX_CIRCUIT_RETRIES
         ));
@@ -288,7 +288,7 @@ async fn execute(
 /// Deliberately not configurable per call — see [`COOKIES_FILENAME`].
 fn cookies_file() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
-    let candidate = Path::new(&home).join(".pixy").join(COOKIES_FILENAME);
+    let candidate = Path::new(&home).join(".ravyra").join(COOKIES_FILENAME);
     candidate.is_file().then_some(candidate)
 }
 
@@ -312,7 +312,7 @@ async fn ensure_relay(ctx: &mut ToolContext) -> Result<SocketAddr> {
     let handle = socks::Relay::start(client).await?;
     // m2: the relay starts on first use, inside a tool call.
     crate::notify::note(format!(
-        "pixy: SOCKS5 Tor relay listening on {}",
+        "ravyra: SOCKS5 Tor relay listening on {}",
         handle.addr
     ));
     let addr = handle.addr;
@@ -423,7 +423,7 @@ fn remedy_for(output: &str, max_bytes: u64) -> String {
         return "YouTube is refusing this request because it comes from a Tor exit node, and no \
                 amount of retrying or reshaping gets past that. yt-dlp asked for browser cookies. \
                 Either place a Netscape-format cookie jar at \
-                `~/.pixy/yt-dlp-cookies.txt` (export it from a logged-in browser) and retry, or \
+                `~/.ravyra/yt-dlp-cookies.txt` (export it from a logged-in browser) and retry, or \
                 use a source that does not gate anonymous traffic — archive.org, a peerTube \
                 instance, or a direct media URL via action=download."
             .to_string();
@@ -516,8 +516,8 @@ mod tests {
     #[test]
     fn the_cookie_jar_is_only_used_when_the_user_installed_one() {
         // No HOME, or a HOME without the jar: no flag, and no invented path.
-        let absent = Path::new("/nonexistent-pixy-home")
-            .join(".pixy")
+        let absent = Path::new("/nonexistent-ravyra-home")
+            .join(".ravyra")
             .join(COOKIES_FILENAME);
         assert!(!absent.is_file());
     }
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn new_files_ignores_what_was_already_there() {
-        let dir = std::env::temp_dir().join(format!("pixy-ytdlp-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-ytdlp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("old.mp4"), b"pre-existing").unwrap();
         let before = snapshot(&dir);

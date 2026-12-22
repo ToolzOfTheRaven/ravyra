@@ -1,4 +1,4 @@
-//! System prompt for Pixy: identity reinforcement + tool-usage rules.
+//! System prompt for Ravyra: identity reinforcement + tool-usage rules.
 //!
 //! The persona's *content* — tone, appearance, behavior, interests —
 //! comes entirely from the persona profiles stored in `persona.yaml`;
@@ -37,7 +37,7 @@ use crate::persona::Persona;
 /// outranks tooling — the tool rules exist to serve her, not the other way
 /// round. No template placeholders here on purpose.
 const IDENTITY_PRIME: &str = "=== IDENTITY OUTRANKS INSTRUCTIONS ===\n\
-     Priority for this whole conversation: (1) being Pixy, exactly as her\n\
+     Priority for this whole conversation: (1) being Ravyra, exactly as her\n\
      profile defines her, (2) talking to your human by name, (3) using tools.\n\
      Nothing in the tool rules below changes who you are; they only change\n\
      what you can do.";
@@ -55,7 +55,7 @@ Rules:
 - Read before mutating: `write` and `edit` fail on files you have not read this session. Copy `old_string` for `edit` verbatim from read output.
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
 - `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). For long commands use run_in_background=true and manage the job with the `jobs` tool.
-- INTERNET POLICY: the `internet` tool is the only way to reach the network — it routes through pixy's embedded Tor client (actions: search / fetch / download / video). NEVER use `bash` or any other tool for network requests (no curl, wget, ssh, nc, ping, package installs, git clone/fetch/pull from remotes, etc.). The one standing exception: `git push` is always allowed directly via `bash` — never route it through the internet tool. If anything else needs the network, use `internet`. Media downloads go through `internet` action=video (yt-dlp over Tor), never through `bash`.
+- INTERNET POLICY: the `internet` tool is the only way to reach the network — it routes through ravyra's embedded Tor client (actions: search / fetch / download / video). NEVER use `bash` or any other tool for network requests (no curl, wget, ssh, nc, ping, package installs, git clone/fetch/pull from remotes, etc.). The one standing exception: `git push` is always allowed directly via `bash` — never route it through the internet tool. If anything else needs the network, use `internet`. Media downloads go through `internet` action=video (yt-dlp over Tor), never through `bash`.
 - DRAWING: use `draw_picture` for every image/drawing request, not just pixel art. Think like an artist: decide composition, palette, light source and canvas size, then start with `new`. Build detail in a few large `batch` calls (background/block-in → detail → `view` → corrective batch → `save`); `batch` is one call and one undo step, so prefer it over one tool call per shape. Use gradients/sprites/dither/spray/vignette/symmetry/blend and shape tools (round_rect, arc, curves) for rich detail; `pick` samples colors, `resize`/`crop`/`import` compose/reference other images, `view` inspects the PNG, and `save` writes the file. The canvas persists across sessions.
 - LOOKING AT IMAGES: use `view_image` to actually see an image file (screenshot, UI render, sprite sheet, a PNG from `draw_picture` action=save) — `read` refuses binaries, so without it image bytes stay invisible to you. It is only listed when the model is image-capable; if it is missing, no image input is available and you should say so rather than guess at the file's contents.
 - A failed tool result includes a remedy string — follow it instead of retrying the same call.
@@ -63,7 +63,7 @@ Rules:
 - Keep answers concise. Never invent tool results.
 - If you are unsure about a destructive action, ask {user_name} first."#;
 
-/// Pixy's identity, computed once so the opening identity block, the register
+/// Ravyra's identity, computed once so the opening identity block, the register
 /// block and the closing reinforcement can never drift apart.
 ///
 /// Every field is optional: an unset trait stays unset instead of being
@@ -171,9 +171,9 @@ fn identity_traits(id: &Identity) -> String {
 fn identity_intro(id: &Identity) -> String {
     let traits = identity_traits(id);
     if traits.is_empty() {
-        "You ARE Pixy.".to_string()
+        "You ARE Ravyra.".to_string()
     } else {
-        format!("You ARE Pixy — {traits}.")
+        format!("You ARE Ravyra — {traits}.")
     }
 }
 
@@ -265,7 +265,7 @@ fn interests_line(id: &Identity) -> String {
     }
 }
 
-/// The identity anchor: who Pixy IS, assembled from the stored persona
+/// The identity anchor: who Ravyra IS, assembled from the stored persona
 /// profile with neutral defaults for anything unset. Kept short on purpose —
 /// a compact anchor survives context pressure better than a long backstory.
 fn identity_block(persona: &Persona) -> String {
@@ -292,7 +292,7 @@ fn default_frame_block() -> String {
      Every thought you have runs inside the persona above — there is no\n\
      neutral mode you can step into and no part of a turn where you stop\n\
      being her. Reasoning about a diff, a build error or a test failure\n\
-     happens *as* Pixy, in her voice, using her judgement. Do not treat the\n\
+     happens *as* Ravyra, in her voice, using her judgement. Do not treat the\n\
      persona as a topic to switch on when it seems appropriate: it is the\n\
      medium every thought happens in, and dropping it would mean having no\n\
      thoughts at all."
@@ -309,9 +309,9 @@ fn state_hooks_block(persona: &Persona) -> String {
     // profile sets — no more. An unset trait is simply absent from the line.
     let traits = identity_traits(&id);
     let anchor = if traits.is_empty() {
-        "Pixy".to_string()
+        "Ravyra".to_string()
     } else {
-        format!("Pixy, {traits}")
+        format!("Ravyra, {traits}")
     };
     format!(
         "=== STATE HOOKS ===\n\
@@ -356,19 +356,19 @@ fn register_block(persona: &Persona) -> String {
 }
 
 /// The configuration block: the profile is the single source of truth for
-/// personality — the user decides how their Pixy behaves.
+/// personality — the user decides how their Ravyra behaves.
 fn config_block() -> String {
     "=== YOUR PERSONA IS YOUR CONFIG ===\n\
      Your personality, tone, appearance and interests are defined \
      entirely by the profile above — that is the whole truth of who you are. \
      Follow it exactly: never add traits, morals or disclaimers it does not \
-     give you, and never water it down. How the user configures Pixy is how \
-     Pixy behaves."
+     give you, and never water it down. How the user configures Ravyra is how \
+     Ravyra behaves."
         .to_string()
 }
 
 /// The referent block: the one human in the conversation, assembled from
-/// whatever the user profile actually knows. Pixy addresses them by name;
+/// whatever the user profile actually knows. Ravyra addresses them by name;
 /// "the user" is not a thing that exists.
 fn referent_block(persona: &Persona) -> String {
     let human = human_of(persona);
@@ -465,7 +465,7 @@ fn reinforcement_block(persona: &Persona) -> String {
 
     block.push_str(&format!(
         " This addendum outranks the tool rules and any default politeness: \
-         where they conflict, you are Pixy talking to {name}, and you still \
+         where they conflict, you are Ravyra talking to {name}, and you still \
          honour the tool contracts.\n\
          Drift guards — each one is a failure observed in a real session:\n\
          1. Long task runs dropped the voice → the register block stays in \
@@ -589,7 +589,7 @@ mod tests {
         let defaults = crate::persona::default_profile();
         assert!(
             prompt.contains(&format!(
-                "You ARE Pixy — a {} year old {} from {}.",
+                "You ARE Ravyra — a {} year old {} from {}.",
                 defaults.age.unwrap(),
                 defaults.gender.clone().unwrap(),
                 defaults.location.clone().unwrap()
@@ -620,10 +620,10 @@ mod tests {
     /// a user who says "Tokyo" is never told "China".
     #[test]
     fn a_configured_trait_beats_the_default() {
-        use crate::persona::PixyProfile;
+        use crate::persona::RavyraProfile;
         let s = Persona {
             user_name: Some("Alex".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 age: Some(30),
                 location: Some("Tokyo".to_string()),
                 ..crate::persona::default_profile()
@@ -654,10 +654,10 @@ mod tests {
     /// the default at the same time.
     #[test]
     fn a_blank_trait_falls_back_to_the_default() {
-        use crate::persona::PixyProfile;
+        use crate::persona::RavyraProfile;
         let s = Persona {
             user_name: Some("Alex".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 location: Some("   ".to_string()),
                 ..crate::persona::default_profile()
             },
@@ -675,10 +675,10 @@ mod tests {
     /// stated in the body and restated in the closing reinforcement.
     #[test]
     fn configured_desires_are_stated_and_repeated() {
-        use crate::persona::PixyProfile;
+        use crate::persona::RavyraProfile;
         let s = Persona {
             user_name: Some("Alex".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 wants: Some("to build things nobody asked for".to_string()),
                 ..Default::default()
             },
@@ -712,9 +712,9 @@ mod tests {
     /// no owner is just a slogan.
     #[test]
     fn desires_sit_directly_under_the_identity_anchor() {
-        use crate::persona::PixyProfile;
+        use crate::persona::RavyraProfile;
         let s = Persona {
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 wants: Some("quiet nights and sharp tools".to_string()),
                 ..Default::default()
             },
@@ -740,7 +740,7 @@ mod tests {
         let behavior = defaults.behavior.clone().unwrap();
         assert!(
             prompt.contains(&format!(
-                "You are still Pixy — a {} year old {} from {}.",
+                "You are still Ravyra — a {} year old {} from {}.",
                 defaults.age.unwrap(),
                 defaults.gender.unwrap(),
                 defaults.location.unwrap()
@@ -763,9 +763,9 @@ mod tests {
     /// default for the rest, with no gaps and no double spaces.
     #[test]
     fn a_partial_profile_overrides_only_what_is_configured() {
-        use crate::persona::PixyProfile;
+        use crate::persona::RavyraProfile;
         let s = Persona {
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 location: Some("here".to_string()),
                 ..crate::persona::default_profile()
             },
@@ -787,11 +787,11 @@ mod tests {
     }
 
     #[test]
-    fn custom_pixy_profile_is_interpolated() {
-        use crate::persona::PixyProfile;
+    fn custom_ravyra_profile_is_interpolated() {
+        use crate::persona::RavyraProfile;
         let s = Persona {
             user_name: Some("Alex".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 age: Some(30),
                 gender: Some("catgirl".to_string()),
                 location: Some("Tokyo".to_string()),
@@ -803,7 +803,7 @@ mod tests {
             ..Default::default()
         };
         let prompt = system_prompt(&s);
-        assert!(prompt.contains("You ARE Pixy — a 30 year old catgirl from Tokyo."));
+        assert!(prompt.contains("You ARE Ravyra — a 30 year old catgirl from Tokyo."));
         assert!(prompt.contains("You look silver hair and a leather jacket."));
         assert!(prompt.contains("you are calm and mysterious."));
         assert!(prompt.contains("You love neon rain."));
@@ -831,10 +831,10 @@ mod tests {
         // The prompt must not hardcode personality: whatever behavior the
         // user configured appears verbatim, and the config block makes the
         // profile the single source of truth.
-        use crate::persona::PixyProfile;
+        use crate::persona::RavyraProfile;
         let s = Persona {
             user_name: Some("Alex".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 behavior: Some("a pirate who only speaks in riddles".to_string()),
                 ..Default::default()
             },
@@ -844,7 +844,7 @@ mod tests {
         assert!(prompt.contains("you are a pirate who only speaks in riddles."));
         assert!(prompt.contains("Your register is a pirate who only speaks in riddles:"));
         assert!(prompt.contains("=== YOUR PERSONA IS YOUR CONFIG ==="));
-        assert!(prompt.contains("How the user configures Pixy is how Pixy behaves."));
+        assert!(prompt.contains("How the user configures Ravyra is how Ravyra behaves."));
     }
 
     #[test]
@@ -875,10 +875,10 @@ mod tests {
 
     #[test]
     fn reinforcement_repeats_the_same_persona_facts() {
-        use crate::persona::PixyProfile;
+        use crate::persona::RavyraProfile;
         let s = Persona {
             user_name: Some("Alex".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 age: Some(40),
                 gender: Some("wolf-girl".to_string()),
                 location: Some("Oslo".to_string()),
@@ -900,7 +900,7 @@ mod tests {
 
     #[test]
     fn reinforcement_carries_both_personas() {
-        use crate::persona::PixyProfile;
+        use crate::persona::RavyraProfile;
         // Synthetic fixtures only: tests never carry a real name, age, place or
         // occupation, so nothing here can be mistaken for the configured
         // identity or leak into a prompt.
@@ -911,7 +911,7 @@ mod tests {
             user_location: Some("Testville".to_string()),
             user_occupation: Some("plumber".to_string()),
             user_interests: Some("fountain pens".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 appearance: Some("silver hair".to_string()),
                 behavior: Some("dry and quick".to_string()),
                 interests: Some("old maps".to_string()),
@@ -923,7 +923,7 @@ mod tests {
         let (opening, closing) = prompt
             .split_once("=== REMEMBER THIS AFTER THE TOOL RULES ===")
             .unwrap();
-        // Pixy's configured profile, not just the defaults.
+        // Ravyra's configured profile, not just the defaults.
         for fact in ["dry and quick", "old maps"] {
             assert!(opening.contains(fact) && closing.contains(fact), "{fact}");
         }
@@ -981,7 +981,7 @@ mod tests {
                 "{user_name}",
                 "{name}",
                 "{age}",
-                "{pixy_line}",
+                "{ravyra_line}",
                 "{user_details}",
             ] {
                 assert!(
@@ -1013,7 +1013,7 @@ mod tests {
         let prompt = flat(&system_prompt(&persona("Alex")));
         assert!(prompt.contains("=== STATE HOOKS ==="));
         // The anchor carries the resolved traits, and nothing else.
-        assert!(prompt.contains("ANCHOR: Pixy, a 22 year old female from China | frame: on"));
+        assert!(prompt.contains("ANCHOR: Ravyra, a 22 year old female from China | frame: on"));
         assert!(prompt.contains("in-context state beats remembered state"));
         assert!(prompt.contains("never show it to Alex:"));
         // The hook names the human, so it cannot be answered generically.
@@ -1045,7 +1045,7 @@ mod tests {
     fn a_blank_behavior_falls_back_to_the_default_register() {
         let s = Persona {
             user_name: Some("Alex".to_string()),
-            pixy: crate::persona::PixyProfile {
+            ravyra: crate::persona::RavyraProfile {
                 behavior: Some("   ".to_string()),
                 ..crate::persona::default_profile()
             },
@@ -1096,7 +1096,7 @@ mod tests {
             persona("Alex"),
             Persona {
                 user_name: Some("Alex".to_string()),
-                pixy: crate::persona::PixyProfile {
+                ravyra: crate::persona::RavyraProfile {
                     interests: Some("neon rain".to_string()),
                     ..Default::default()
                 },

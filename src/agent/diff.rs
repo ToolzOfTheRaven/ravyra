@@ -162,7 +162,7 @@ mod tests {
 
         // A real, readable file that lives outside the workdir.
         let outside = std::env::temp_dir().join(format!(
-            "pixy-diff-outside-{}-{}.txt",
+            "ravyra-diff-outside-{}-{}.txt",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

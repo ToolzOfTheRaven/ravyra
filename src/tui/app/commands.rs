@@ -16,7 +16,7 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show the key & command help"),
     ("/clear", "wipe the transcript"),
     ("/model", "open the local model settings dialog"),
-    ("/persona", "edit your profile and pixy's persona"),
+    ("/persona", "edit your profile and ravyra's persona"),
     ("/plan", "PLAN.md planning mode: on | off | status"),
     ("/sessions", "restore a session for this folder"),
     ("/themes", "open the color theme picker dialog"),
@@ -33,13 +33,13 @@ plan:    /plan on|off toggles planning mode; while on, PLAN.md in the\n\
          /plan (or /plan status) shows the current progress\n\
 dialogs:  /model opens the local-model form (url, name, thinking, style)\n\
           · /themes opens the theme picker\n\
-          /persona opens the two-page profile form (your profile + pixy's persona,\n\
-          saved to ~/.pixy/persona.yaml) · /sessions lists saved conversations\n\
+          /persona opens the two-page profile form (your profile + ravyra's persona,\n\
+          saved to ~/.ravyra/persona.yaml) · /sessions lists saved conversations\n\
           for this folder; Enter resumes the highlighted one\n\
           Enter saves · Esc cancels · arrows/Tab navigate; all show the current values\n\
 shortcut: /model list · /model set <name> · /model url <local-url> · /themes <color>\n\
           /sessions list prints the sessions for this folder\n\
-          saved to ~/.pixy/models.yaml and ~/.pixy/settings.yaml\n\
+          saved to ~/.ravyra/models.yaml and ~/.ravyra/settings.yaml\n\
 editing: Alt+Enter newline · Tab completes /commands and @paths\n\
          Ctrl+W kill word · Ctrl+A/E line start/end · Ctrl+P/N move lines\n\
          Ctrl+U clear · Ctrl+K cancel last queued · Ctrl+R edit last queued\n\
@@ -47,7 +47,7 @@ editing: Alt+Enter newline · Tab completes /commands and @paths\n\
          thinking: each turn keeps its own box · Ctrl+O opens the newest\n\
          preview: Ctrl+D opens the full write/edit preview (line numbers\n\
          + syntax highlighting) of the latest file change; Esc closes\n\
-sessions: transcripts live in ~/.pixy/sessions/, each tagged with its working_dir";
+sessions: transcripts live in ~/.ravyra/sessions/, each tagged with its working_dir";
 
 /// Case-insensitive subsequence match for the palette (§7 fuzzy match).
 pub(super) fn fuzzy_match(query: &str, candidate: &str) -> bool {

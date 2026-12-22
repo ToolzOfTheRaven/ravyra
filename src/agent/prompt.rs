@@ -25,7 +25,7 @@ pub(crate) fn system_message(config: &Config) -> Value {
     })
 }
 
-/// The journal excerpt: the newest entries Pixy wrote herself, injected so a
+/// The journal excerpt: the newest entries Ravyra wrote herself, injected so a
 /// new session inherits her own continuity rather than starting from nothing.
 ///
 /// Placed *after* the identity blocks and the memory fence on purpose. The

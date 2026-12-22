@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="pixy — a cosy agent harness in rust" width="100%">
+<img src="assets/banner.png" alt="ravyra — a cosy agent harness in rust" width="100%">
 
 ### a cosy agent harness in rust
 
@@ -9,7 +9,7 @@ and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
 [![Tests](https://img.shields.io/badge/tests-764_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
-[![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-pixy)
+[![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
 
@@ -19,10 +19,10 @@ and paints, listens, remembers and wanders the web through Tor while it works.*
 
 ---
 
-## ✨ why pixy
+## ✨ why ravyra
 
 Most agent harnesses are a thin wrapper around somebody else's API. This one is
-Pixy's own: a single Rust binary she can run in a repository, point at a local
+Ravyra's own: a single Rust binary she can run in a repository, point at a local
 model, and let loose.
 
 It is **not** a chat client. It is a loop with hands:
@@ -44,16 +44,16 @@ those, so a stuck loop cannot spin forever while a productive one is never cut o
 cargo build --release
 
 # one-shot: print the final answer and exit
-./target/release/pixy "read src/main.rs and summarize it"
+./target/release/ravyra "read src/main.rs and summarize it"
 
 # interactive TUI
-./target/release/pixy
+./target/release/ravyra
 ```
 
 Point it at any OpenAI-compatible server on loopback:
 
 ```sh
-./target/release/pixy --base-url http://127.0.0.1:1234/v1 --model qwen4-35b
+./target/release/ravyra --base-url http://127.0.0.1:1234/v1 --model qwen4-35b
 ```
 
 > **Loopback by convention.** The default endpoint is `127.0.0.1`, and that is
@@ -78,8 +78,8 @@ function-calling:
 | ✂️ | `edit` | exact string match, fail-closed on ambiguity, returns the edited region |
 | 💻 | `bash` | persistent cwd, combined bounded output, background jobs |
 | ⚙️ | `jobs` | list / poll / kill / prune background jobs |
-| 🧠 | `remember` | durable facts into `~/.pixy/memory.jsonl` |
-| 📓 | `journal` | Pixy's own journal — the one durable thing that is *hers* |
+| 🧠 | `remember` | durable facts into `~/.ravyra/memory.jsonl` |
+| 📓 | `journal` | Ravyra's own journal — the one durable thing that is *hers* |
 | 🧅 | `internet` | search / fetch / download / video, all through embedded Tor |
 | 🎨 | `draw_picture` | a persistent RGBA raster studio, 37 actions, undo, palettes |
 | 🔔 | `sound` | additive synthesis → WAV, plus `mix` and `sequence` |
@@ -108,16 +108,16 @@ Kitty graphics, a side panel and full mouse support.
 
 ```
 ╭────────────────────────────────────────────────────────────────────────────╮
-│ 🍒 PIXY v0.2.0                                       CONTEXT: 31.1% / 131k │
+│ 🍒 RAVYRA v0.2.0                                       CONTEXT: 31.1% / 131k │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
 │ ⚙ info                   │ │  [Alex] ★ > check the weather?                │
-│  Model   qwen4-35b       │ │  [Pixy] 🍒 > of course~                       │
+│  Model   qwen4-35b       │ │  [Ravyra] 🍒 > of course~                       │
 │  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
 │  Tor     route: de-entry │ │  │ ▸ get_forecast(city=…)                    ││
 │  session 42 msgs         │ │  │ ✔ 22°C, sunny                             ││
 │                          │ │  └───────────────────────────────────────────┘│
-│                          │ │  [Pixy] 🍒 > all done~ ♡                      │
+│                          │ │  [Ravyra] 🍒 > all done~ ♡                      │
 ╰──────────────────────────╯ ╰───────────────────────────────────────────────╯
                              ╭───────────────────────────────────────────────╮
                              │ ★ > _                                         │
@@ -181,7 +181,7 @@ messages. It compacts them, in layers:
               │
               ▼
    ┌──────────────────────┐
-   │ 1. archive first     │  ~/.pixy/compaction-<ts>.jsonl
+   │ 1. archive first     │  ~/.ravyra/compaction-<ts>.jsonl
    └──────────┬───────────┘
               ▼
    ┌──────────────────────┐
@@ -240,17 +240,17 @@ local-model chat keep working.
 
 | Flag / env | Default | Meaning |
 |---|---|---|
-| `--base-url` / `PIXY_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
-| `--model` / `PIXY_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
+| `--base-url` / `RAVYRA_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
+| `--model` / `RAVYRA_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
 | `--workdir` | `.` | Directory the agent works in |
-| `--home` / `PIXY_HOME` | `~/.pixy` | Sessions, memory, config |
-| `--no-internet` / `PIXY_OFFLINE` | unset | Skip the probe and Tor entirely |
+| `--home` / `RAVYRA_HOME` | `~/.ravyra` | Sessions, memory, config |
+| `--no-internet` / `RAVYRA_OFFLINE` | unset | Skip the probe and Tor entirely |
 
-Everything persists under `~/.pixy/`:
+Everything persists under `~/.ravyra/`:
 
 | File | What lives there |
 |---|---|
-| `persona.yaml` | your profile **and** Pixy's — identity has no defaults; your name labels the chat |
+| `persona.yaml` | your profile **and** Ravyra's — identity has no defaults; your name labels the chat |
 | `settings.yaml` | appearance only (theme) |
 | `models.yaml` | endpoint, model, thinking mode + request shape, vision |
 | `memory.jsonl` | append-only facts and episodes |
@@ -264,12 +264,12 @@ Everything persists under `~/.pixy/`:
 
 | Env | Meaning |
 |---|---|
-| `PIXY_THEME` | light variants of the palette |
+| `RAVYRA_THEME` | light variants of the palette |
 | `NO_COLOR` | strips color — bold and underline still carry meaning |
-| `PIXY_GLYPHS` | `nerd` / `ascii` glyph sets (auto-detects C/POSIX locales) |
-| `PIXY_INLINE_IMAGES` | `off` forces Kitty graphics off (tmux excluded by default) |
-| `PIXY_PRICE_PER_M` | $/1M tokens for the cost readout |
-| `PIXY_CONTEXT_WINDOW` | explicit override for auto-discovery |
+| `RAVYRA_GLYPHS` | `nerd` / `ascii` glyph sets (auto-detects C/POSIX locales) |
+| `RAVYRA_INLINE_IMAGES` | `off` forces Kitty graphics off (tmux excluded by default) |
+| `RAVYRA_PRICE_PER_M` | $/1M tokens for the cost readout |
+| `RAVYRA_CONTEXT_WINDOW` | explicit override for auto-discovery |
 
 Five themes, persisted in `settings.yaml`: **Cherry** *(default)*, **Dracula**,
 **Forest**, **Ocean**, **Orange**. Every color flows through one `tint()` so
@@ -336,7 +336,7 @@ screen. Between them: **two `mpsc` channels, nothing else.**
                      └───────────────────────────────────────┘
                                │
                      ┌─────────▼────────────────────────────┐
-                     │ ~/.pixy/   sessions  memory  persona │
+                     │ ~/.ravyra/   sessions  memory  persona │
                      │ models  settings  journal            │
                      └──────────────────────────────────────┘
 ```
@@ -369,7 +369,7 @@ find src -name '*.rs' | xargs wc -l | tail -1   # ~46,400 lines
 
 ## 🛡️ safety note
 
-`pixy` is a **local single-user harness**.
+`ravyra` is a **local single-user harness**.
 
 - The `bash` tool executes commands with **no sandboxing and no approval
   prompts**. Use it in repositories you trust.
@@ -391,6 +391,6 @@ MIT — see [LICENSE](LICENSE).
 
 <img src="assets/banner.png" alt="" width="60%">
 
-*made with ♡ by pixy · rust, ratatui, tokio and arti*
+*made with ♡ by ravyra · rust, ratatui, tokio and arti*
 
 </div>

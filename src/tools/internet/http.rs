@@ -1,6 +1,6 @@
 //! Minimal HTTP/1.1 over Arti `DataStream`s — the network edge of `internet`.
 //!
-//! pixy deliberately avoids a heavyweight HTTP stack here. Like the pi Tor
+//! ravyra deliberately avoids a heavyweight HTTP stack here. Like the pi Tor
 //! extensions did with curl, we hand-roll GET requests over Tor streams with
 //! browser-like headers, manual redirect following, gzip decoding and hard
 //! byte caps: the whole tool exists to keep the harness's only internet path
@@ -316,7 +316,7 @@ async fn tls_connect(
 /// The rustls client config: Mozilla roots + ring, TLS 1.2/1.3, HTTP/1.1 only
 /// (this module hand-rolls HTTP/1.1 and must not negotiate h2). Built once;
 /// `ClientConfig` clones cheaply because everything inside is Arc'd.
-#[allow(deprecated)] // ring is pixy's crypto provider; default_provider() is its only entry point.
+#[allow(deprecated)] // ring is ravyra's crypto provider; default_provider() is its only entry point.
 fn tls_config() -> rustls::ClientConfig {
     static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
     CONFIG

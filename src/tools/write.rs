@@ -101,7 +101,7 @@ mod tests {
     /// Fresh ToolContext over a unique temp workdir (no tempfile crate needed).
     fn ctx() -> (ToolContext, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "pixy-write-test-{}-{}",
+            "ravyra-write-test-{}-{}",
             std::process::id(),
             DIR_SEQ.fetch_add(1, Ordering::SeqCst)
         ));

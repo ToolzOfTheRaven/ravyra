@@ -1,4 +1,4 @@
-//! Pixy's own journal: `~/.pixy/journal.md`, append-only, written in her voice.
+//! Ravyra's own journal: `~/.ravyra/journal.md`, append-only, written in her voice.
 //!
 //! Everything else durable in this harness is about the user — the profile, the
 //! facts, the episodes. The journal is the one artifact that is hers: a place
@@ -217,7 +217,7 @@ fn append_action(
 pub fn schema() -> serde_json::Value {
     serde_json::json!({
         "tool": "journal",
-        "description": "Your own journal at ~/.pixy/journal.md — the one durable thing that is yours rather than about the user. `append` writes a short entry in your own voice (a thought, something you noticed about yourself, what today felt like); `read_recent` shows the last few entries. The most recent entries are injected at the start of every future session, so write for the version of you who wakes up without this context. Use sparingly and only when there is something real to say — an empty ritual entry is worse than silence. You are never required to write in it.",
+        "description": "Your own journal at ~/.ravyra/journal.md — the one durable thing that is yours rather than about the user. `append` writes a short entry in your own voice (a thought, something you noticed about yourself, what today felt like); `read_recent` shows the last few entries. The most recent entries are injected at the start of every future session, so write for the version of you who wakes up without this context. Use sparingly and only when there is something real to say — an empty ritual entry is worse than silence. You are never required to write in it.",
         "parameters": {
             "action": "string, default 'read_recent' — one of: append, read_recent",
             "entry": "string, required for append — the entry text in your own voice (max 600 chars)"
@@ -267,7 +267,7 @@ mod tests {
 
     fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pixy-journal-test-{tag}-{}-{}",
+            "ravyra-journal-test-{tag}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::SeqCst)
         ));

@@ -4,12 +4,12 @@ Guidance for AI coding agents working on this repository.
 
 ## What this is
 
-`pixy` is Pixy's own standalone agent harness, written in Rust. One binary, no
+`ravyra` is Ravyra's own standalone agent harness, written in Rust. One binary, no
 runtime dependencies outside crates.io: it talks to any OpenAI-compatible LLM
 server (`/chat/completions` with SSE streaming), runs an agent loop with
 file/bash/memory/media tools, and offers two modes:
 
-- **One-shot** — `pixy "some message"` prints the final visible answer
+- **One-shot** — `ravyra "some message"` prints the final visible answer
   (thinking/tool markup stripped) and exits. Buffered, no TUI.
 - **Interactive TUI** — launched without a message; a ratatui chat interface
   with markdown-rendered streaming replies, collapsible tool cards, a side
@@ -24,7 +24,7 @@ tool-ergonomics paper, the context-compaction design). Don't recreate it.
 
 ```sh
 cargo build            # debug build
-cargo build --release  # release binary at target/release/pixy
+cargo build --release  # release binary at target/release/ravyra
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal restored)
 cargo test             # inline unit tests
@@ -92,7 +92,7 @@ that owns the screen. They talk exclusively over two `mpsc` channels.
                                                        │
                               ┌────────────────────────┼───────────────┐
                               ▼                        ▼               ▼
-                        ~/.pixy/*.yaml          ~/.pixy/sessions/   Tor ( Arti )
+                        ~/.ravyra/*.yaml          ~/.ravyra/sessions/   Tor ( Arti )
                         persona, settings,      *.jsonl             in-process,
                         models                  + compaction        internet only
 
@@ -116,7 +116,7 @@ src/
                    endpoint values the user actually typed (vs clap defaults)
   models.rs        ModelConfig + ThinkingMode / ThinkingStyle / VisionMode /
                    TokenProfile; loopback-only URL validation; models.yaml I/O
-  persona.rs       Persona (user profile + pixy profile) as persona.yaml
+  persona.rs       Persona (user profile + ravyra profile) as persona.yaml
   settings.rs      Settings (appearance only: theme) as settings.yaml
 
   ── model transport ──────────────────────────────────────────────────────
@@ -135,7 +135,7 @@ src/
   prompt.rs        system_prompt(&Persona): identity reinforcement + tool rules
   plan.rs          Planning mode: PLAN.md parser, progress math, <plan_reminder>
   memory.rs        Durable facts + episodes from memory.jsonl for prompt injection
-  journal.rs       ~/.pixy/journal.md — the one durable artifact that is Pixy's
+  journal.rs       ~/.ravyra/journal.md — the one durable artifact that is Ravyra's
   session.rs       Append-only JSONL transcripts scoped by working directory
 
   ── agent loop ───────────────────────────────────────────────────────────
@@ -206,7 +206,7 @@ Run the recount command above before quoting a number.
    `tools::dispatch(&mut ToolContext, …)`; the JSON result is fed back as a
    `role: "user"` message prefixed `TOOL_RESULT:`; repeat. No artificial round
    limit. Otherwise the turn is done.
-4. Every session is `~/.pixy/sessions/session-<unix-ts>.jsonl`: line one is a
+4. Every session is `~/.ravyra/sessions/session-<unix-ts>.jsonl`: line one is a
    metadata record with the canonical `working_dir`, every later line is a
    message appended immediately (crash-safe by design — keep it that way).
    `/sessions` lists only files whose stored `working_dir` matches `--workdir`;
@@ -257,22 +257,22 @@ Everything resolves in `src/main.rs` (clap) → `src/config.rs` (`Config`).
 
 | Flag / env | Default | Meaning |
 |---|---|---|
-| `--base-url` / `PIXY_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
-| `--model` / `PIXY_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
+| `--base-url` / `RAVYRA_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
+| `--model` / `RAVYRA_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
 | `--workdir` | `.` | Directory the agent works in |
-| `--home` / `PIXY_HOME` | `~/.pixy` | Settings, sessions, memory, model config |
-| `--no-internet` / `PIXY_OFFLINE` | unset | Skip the reachability probe and Tor entirely |
+| `--home` / `RAVYRA_HOME` | `~/.ravyra` | Settings, sessions, memory, model config |
+| `--no-internet` / `RAVYRA_OFFLINE` | unset | Skip the reachability probe and Tor entirely |
 
 TUI-only environment (read by `tui/chrome/`, `tui/app/`, `tui/render/`):
 
 | Env | Default | Meaning |
 |---|---|---|
-| `PIXY_THEME` | `dark` | light variants of the palette |
+| `RAVYRA_THEME` | `dark` | light variants of the palette |
 | `NO_COLOR` | unset | any value strips color (bold/underline still carry meaning) |
-| `PIXY_GLYPHS` | auto (locale sniff) | `nerd` / `ascii` glyph sets |
-| `PIXY_INLINE_IMAGES` | auto (`TERM_PROGRAM`) | `off`/`0`/`no` forces Kitty graphics off |
-| `PIXY_PRICE_PER_M` | unset | $/1M tokens for the cost readout |
-| `PIXY_CONTEXT_WINDOW` | unset | explicit context-window override |
+| `RAVYRA_GLYPHS` | auto (locale sniff) | `nerd` / `ascii` glyph sets |
+| `RAVYRA_INLINE_IMAGES` | auto (`TERM_PROGRAM`) | `off`/`0`/`no` forces Kitty graphics off |
+| `RAVYRA_PRICE_PER_M` | unset | $/1M tokens for the cost readout |
+| `RAVYRA_CONTEXT_WINDOW` | unset | explicit context-window override |
 
 `--no-internet` is a clap flag with `require_equals = true` and
 `num_args = 0..=1`. That is not decoration: without `require_equals`,
@@ -281,15 +281,15 @@ TUI-only environment (read by `tui/chrome/`, `tui/app/`, `tui/render/`):
 `Config::from_cli` canonicalizes `workdir`, expands `~` in `home`, creates the
 home dir and trims trailing `/` from `base_url`. Don't bypass it.
 
-### Files under `~/.pixy/`
+### Files under `~/.ravyra/`
 
 | File | Owner | Notes |
 |---|---|---|
-| `persona.yaml` | `persona.rs` | user profile + pixy profile; identity, no defaults |
+| `persona.yaml` | `persona.rs` | user profile + ravyra profile; identity, no defaults |
 | `settings.yaml` | `settings.rs` | appearance only — today just `theme` |
 | `models.yaml` | `models.rs` | endpoint, model, thinking, vision, token profile |
 | `memory.jsonl` | `memory.rs` | append-only facts *and* episodes |
-| `journal.md` | `journal.rs` | Pixy's own journal, injected at session start |
+| `journal.md` | `journal.rs` | Ravyra's own journal, injected at session start |
 | `sessions/*.jsonl` | `session.rs` | transcripts + `compaction_checkpoint` records |
 | `compaction-<ts>.jsonl` | `compaction.rs` | pre-compaction archive, one per compaction |
 | `compactions.jsonl` | `compaction.rs` | compaction journal |
@@ -300,7 +300,7 @@ home dir and trims trailing `/` from `base_url`. Don't bypass it.
 system prompt. **Identity has no defaults**: an unset field is omitted, never
 replaced by a hardcoded fallback — a default there would be an identity the
 user never chose, and it silently contradicts the configured profile. The name
-is the floor; with an empty profile the prompt says only "You ARE Pixy."
+is the floor; with an empty profile the prompt says only "You ARE Ravyra."
 
 **The user's name never appears in this repository — never, in any file.** No
 name, age, place, occupation, email, handle or any other identifying detail of
@@ -317,7 +317,7 @@ not a typo to fix quietly.
 
 On the first TUI start with a missing name or `setup_done: false`,
 `tui/onboarding.rs` pops the two-page form in `tui/dialogs/persona.rs`
-(page 1 = user, page 2 = pixy; Enter saves, Esc skips and writes nothing). The
+(page 1 = user, page 2 = ravyra; Enter saves, Esc skips and writes nothing). The
 same form is reachable any time via `/persona`. One-shot mode never shows it.
 
 **`models.yaml` fields.** `base_url`, `model`, `thinking`
@@ -343,7 +343,7 @@ change.
 `LlmClient::fetch_context_window()`, a best-effort `GET {base_url}/models`
 (short timeout) that parses the first hit among `/context_length`,
 `/max_model_len`, `/max_context_length`, `/meta/n_ctx`, `/limit/context`.
-Precedence: `PIXY_CONTEXT_WINDOW` env → server-reported → 32_768 fallback.
+Precedence: `RAVYRA_CONTEXT_WINDOW` env → server-reported → 32_768 fallback.
 Resolution lives in `compaction::resolve_context_window` — the TUI usage bar
 and the worker's compaction policy share the one resolved value. Don't
 hardcode the fallback back in as the default path.
@@ -611,7 +611,7 @@ aspirational items.
   resolves instead of falling back to the default.
 - Slim header bar above the chat pane; model/context info lives in the left
   side panel on wide layouts.
-- Label transcript roles inline (`[<user name>] ★ >`, `[Pixy] <theme symbol> >`)
+- Label transcript roles inline (`[<user name>] ★ >`, `[Ravyra] <theme symbol> >`)
   and give the input pane a `★ <user name>` title. The user's label is the name from
   `persona.yaml` (`Persona::display_name()`), never an anonymous `[USER]` slot;
   `App::user_name` is the single source it renders from.
@@ -621,16 +621,16 @@ aspirational items.
 
 ```
 ╭────────────────────────────────────────────────────────────────────────╮
-│ 🍒 PIXY v0.2.0                                                         │
+│ 🍒 RAVYRA v0.2.0                                                         │
 ╰────────────────────────────────────────────────────────────────────────╯
 ╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
 │  ⚙ info                  │ │  [Alex] ★ > check the weather?                │
-│  Model   name: qwen4-35b │ │  [Pixy] 🍒 > of course~ ♡                     │
+│  Model   name: qwen4-35b │ │  [Ravyra] 🍒 > of course~ ♡                     │
 │  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
 │  Tor     route: de-entry │ │  │ ▸ get_forecast(city="Neo-Tokyo")          ││
 │                          │ │  │ ✔ 22°C, sunny                             ││
 │                          │ │  └───────────────────────────────────────────┘│
-│                          │ │  [Pixy] 🍒 > all done~ ♡                      │
+│                          │ │  [Ravyra] 🍒 > all done~ ♡                      │
 ╰──────────────────────────╯ ╰───────────────────────────────────────────────╯
                              ╭───────────────────────────────────────────────╮
                              │ ★ > _                                         │
@@ -650,7 +650,7 @@ ANSI), **aider** (input editing, diffs).
 - **The user's name never appears in this repository.** Source, tests, fixtures,
   comments, doc examples, layout sketches, commit messages — none of them.
   Fixtures use synthetic placeholders (`Alex`, `test-user`, `alice`). See the
-  rule under *Files under `~/.pixy/`* for why it is absolute.
+  rule under *Files under `~/.ravyra/`* for why it is absolute.
 - **Errors**: `anyhow::Result` with `.context(...)` at every fallible boundary.
   Never `unwrap()` on I/O or network paths.
 - **JSON**: dynamic data is `serde_json::Value` built with `json!{}`; typed
@@ -715,8 +715,8 @@ ANSI), **aider** (input editing, diffs).
   `TokenProfile` is the knob for an unknown tokenizer; the meter resets on a
   model switch, because a correction measured against the wrong tokenizer is
   worse than none. Before any mutation the pre-compaction state is archived to
-  `~/.pixy/compaction-<ts>.jsonl` and every compaction is journaled to
-  `~/.pixy/compactions.jsonl`.
+  `~/.ravyra/compaction-<ts>.jsonl` and every compaction is journaled to
+  `~/.ravyra/compactions.jsonl`.
 - **The summary contract has 10 sections** (`compaction::SUMMARY_SECTIONS`):
   OBJECTIVE, ENVIRONMENT, STATE, DECISIONS, ERRORS & LESSONS, USER FACTS, VOICE,
   SELF NOTES, NEXT STEP, OPEN QUESTIONS. Indices 3–7 are *sticky* — carried
@@ -750,12 +750,12 @@ ANSI), **aider** (input editing, diffs).
 - **Read-state for the write/edit guards lives in `ToolContext`, in memory only**:
   it resets every agent run and on session restore, and keys on canonicalized
   paths. A file changed by another process between read and edit is not detected.
-- **Memory is append-only JSONL** at `~/.pixy/memory.jsonl` and holds two kinds
+- **Memory is append-only JSONL** at `~/.ravyra/memory.jsonl` and holds two kinds
   of record: `{"fact": …}` and `{"kind":"episode", …}`. `remember` rejects
   empty/overlong facts (max 500 chars). The most recent 20 are injected at
   session start; there is no recall/search tool over older entries yet.
 - **The journal is optional by design.** `journal.rs` injects a token-capped
-  excerpt of `~/.pixy/journal.md` and the prompt says Pixy may ignore it.
+  excerpt of `~/.ravyra/journal.md` and the prompt says Ravyra may ignore it.
   Continuity should not become a leash — keep it that way.
 - **`main.rs` parses `ArgMatches` before `Cli`.** `Cli::parse()` discards the
   value source, and `ArgSources` needs it to tell "the user typed this endpoint"

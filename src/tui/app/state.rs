@@ -24,7 +24,7 @@ impl App {
         server_context: Option<usize>,
         model_supports_images: bool,
     ) -> Self {
-        let price_per_m = env_number("PIXY_PRICE_PER_M");
+        let price_per_m = env_number("RAVYRA_PRICE_PER_M");
         let context_window = compaction::resolve_context_window(server_context);
         Self {
             model,

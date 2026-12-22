@@ -4,7 +4,7 @@
 //! `/theme` (persisted in settings.yaml) among Cherry|Dracula|Forest|Ocean|
 //! Orange. Every theme owns a symbol (🍒 🦇 🌲 🐟 🍊) that acts as the
 //! identity mark in the header, status bar and transcript labels.
-//! `PIXY_THEME=light` flips to light variants, `NO_COLOR` strips every color
+//! `RAVYRA_THEME=light` flips to light variants, `NO_COLOR` strips every color
 //! (bold/underline still carry meaning), and terminals without truecolor
 //! support get a hand-authored ANSI-16 palette (see `basic16_dark`/
 //! `basic16_light`). All colors must flow through `tint()` so those guarantees
@@ -314,7 +314,7 @@ pub fn configure() {
         Ordering::Relaxed,
     );
     LIGHT.store(
-        std::env::var("PIXY_THEME").is_ok_and(|v| v == "light"),
+        std::env::var("RAVYRA_THEME").is_ok_and(|v| v == "light"),
         Ordering::Relaxed,
     );
     let truecolor = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
@@ -495,7 +495,7 @@ pub fn tagline() -> Style {
     Style::default().fg(tint(palette().border_accent))
 }
 
-pub fn pixy_label() -> Style {
+pub fn ravyra_label() -> Style {
     Style::default()
         .fg(tint(palette().accent))
         .add_modifier(Modifier::BOLD)

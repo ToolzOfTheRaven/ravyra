@@ -86,15 +86,15 @@ const MIN_WINDOW: usize = 8_192;
 const FALLBACK_CONTEXT_WINDOW: usize = 32_768;
 
 /// Resolve the effective context window shared by the TUI and both agent
-/// loops: `PIXY_CONTEXT_WINDOW` override, else the server-reported value,
+/// loops: `RAVYRA_CONTEXT_WINDOW` override, else the server-reported value,
 /// else the conservative fallback. Garbage env values are ignored.
 pub fn resolve_context_window(server_reported: Option<usize>) -> usize {
-    parse_context_window_override(std::env::var("PIXY_CONTEXT_WINDOW").ok())
+    parse_context_window_override(std::env::var("RAVYRA_CONTEXT_WINDOW").ok())
         .or_else(|| server_reported.filter(|value| *value > 0))
         .unwrap_or(FALLBACK_CONTEXT_WINDOW)
 }
 
-/// Parse `PIXY_CONTEXT_WINDOW`. Negative, zero, fractional and overflowing
+/// Parse `RAVYRA_CONTEXT_WINDOW`. Negative, zero, fractional and overflowing
 /// values are garbage, not a 0/1-token window: `as usize` used to turn `-1`
 /// and `NaN` into 0, which silently disabled compaction and pinned the meter
 /// at 100%. Tested directly so no test has to mutate the process environment.
@@ -737,7 +737,7 @@ pub struct CompactionOutcome {
 /// Run the full layered pipeline on the session (doc §5):
 ///
 /// 1. **Archive first (R5):** copy the pre-compaction messages to
-///    `~/.pixy/compaction-<ts>.jsonl` BEFORE anything is mutated.
+///    `~/.ravyra/compaction-<ts>.jsonl` BEFORE anything is mutated.
 /// 2. **L1:** tombstone stale tool results (deterministic, no LLM).
 /// 3. **Tail (R2):** keep the verbatim recent messages up to `tail_budget`,
 ///    starting at a safe boundary (never an orphaned tool result).
@@ -1274,7 +1274,7 @@ mod tests {
     #[test]
     fn token_meter_without_calibration_matches_the_plain_count() {
         let messages = vec![
-            json!({"role": "system", "content": "you are pixy"}),
+            json!({"role": "system", "content": "you are ravyra"}),
             json!({"role": "user", "content": "hi"}),
         ];
         let meter = TokenMeter::new(TokenProfile::Generic);
@@ -1838,7 +1838,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("pixy-compact-{name}-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("ravyra-compact-{name}-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1846,7 +1846,7 @@ mod tests {
     /// A conversation whose body far exceeds any tail budget: each turn is
     /// ~1k tokens, so `pairs` pairs total ~2·pairs k tokens (60k for 30).
     fn padded_conversation(pairs: usize) -> Vec<Value> {
-        let mut messages = vec![json!({ "role": "system", "content": "you are pixy" })];
+        let mut messages = vec![json!({ "role": "system", "content": "you are ravyra" })];
         for i in 0..pairs {
             let pad = "x".repeat(4_000);
             messages.push(json!({ "role": "user", "content": format!("turn {i}: {pad}") }));

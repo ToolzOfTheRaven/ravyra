@@ -1,7 +1,7 @@
 //! Terminal glyph sets: Unicode by default, ASCII fallback (design notes §8).
 //!
 //! No terminal exposes a standard way to query installed fonts, so "Nerd
-//! Font detection" here is env-driven: `PIXY_GLYPHS=ascii|unicode` forces a
+//! Font detection" here is env-driven: `RAVYRA_GLYPHS=ascii|unicode` forces a
 //! set, and auto mode falls back to ASCII for C/POSIX locales — the honest
 //! signal that exotic glyphs usually render as tofu boxes.
 
@@ -14,7 +14,7 @@ static MODE: AtomicU8 = AtomicU8::new(AUTO);
 
 /// Resolve the glyph mode from the environment; call once at startup.
 pub fn configure() {
-    let mode = match std::env::var("PIXY_GLYPHS").ok().as_deref() {
+    let mode = match std::env::var("RAVYRA_GLYPHS").ok().as_deref() {
         Some("ascii") => ASCII,
         Some("unicode") | Some("nerd") => UNICODE,
         _ => AUTO,

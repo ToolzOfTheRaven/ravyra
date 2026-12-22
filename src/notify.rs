@@ -112,7 +112,7 @@ mod tests {
         set_sink(Some(tx));
         clear_sink();
 
-        note("pixy: Offline Mode — disabled by --no-internet");
+        note("ravyra: Offline Mode — disabled by --no-internet");
 
         assert!(
             rx.try_recv().is_err(),
@@ -129,7 +129,7 @@ mod tests {
         set_sink(Some(tx));
         drop(rx);
 
-        note("pixy: rotating Tor circuit — new isolation, fresh path");
+        note("ravyra: rotating Tor circuit — new isolation, fresh path");
         clear_sink();
     }
 
@@ -142,7 +142,7 @@ mod tests {
         set_sink(Some(tx));
         clear_sink();
 
-        note("pixy: Tor connection established");
+        note("ravyra: Tor connection established");
 
         assert!(rx.try_recv().is_err());
     }
@@ -155,7 +155,7 @@ mod tests {
         let (diag_tx, mut diag_rx) = mpsc::unbounded_channel();
         set_sink(Some(diag_tx));
 
-        note("pixy: model switched");
+        note("ravyra: model switched");
 
         // The diagnostic channel is separate, so dropping the worker's own
         // sender still disconnects the event channel.
@@ -165,7 +165,7 @@ mod tests {
             event_rx.try_recv().is_err(),
             "worker death stays detectable"
         );
-        assert_eq!(diag_rx.try_recv().unwrap(), "pixy: model switched");
+        assert_eq!(diag_rx.try_recv().unwrap(), "ravyra: model switched");
         clear_sink();
     }
 }

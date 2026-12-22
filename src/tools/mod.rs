@@ -110,7 +110,7 @@ pub struct ToolContext {
     /// use by the `internet` `video` action so yt-dlp can share the circuit.
     /// `None` for runs that never download video — nothing binds a port then.
     pub(crate) tor_proxy: Option<internet::socks::RelayHandle>,
-    /// The persistent painting studio, loaded from `~/.pixy` on first use.
+    /// The persistent painting studio, loaded from `~/.ravyra` on first use.
     /// Kept across session restores (its state lives on disk, not in a
     /// transcript) but reset with the rest of the process.
     pub(crate) drawing: Option<draw_picture::store::DrawingStore>,
@@ -174,13 +174,13 @@ impl ToolContext {
         if internet::tor_status().offline {
             anyhow::bail!(
                 "Offline Mode — Tor is disabled for this run ({}). \
-                 Restart pixy to retry the connection and use internet tools",
+                 Restart ravyra to retry the connection and use internet tools",
                 internet::offline_reason()
             );
         }
         self.tor.clone().context(
             "Tor connection is not established — it is created at agent startup; \
-             restart pixy to reconnect",
+             restart ravyra to reconnect",
         )
     }
 
@@ -620,7 +620,7 @@ pub fn tool_schemas(config: &Config) -> Value {
         },
         {
             "tool": "internet",
-            "description": "THE ONLY TOOL ALLOWED TO USE THE INTERNET. All network access goes through pixy's embedded Arti Tor client (no external Tor service). Other tools (especially bash) must NOT make network requests — the one standing exception is `git push`, which is always allowed directly via bash. Actions: (1) search — web search via a Tor engine cascade (DDG/brave/startpage/bing); args: query (string, required), crawl (bool, default false, fetches readable text from top 2 results). (2) fetch — grab a page over Tor and return readable markdown plus grouped asset links (images/video/audio/archives/documents/links); args: url (string, required), timeout (seconds, default 60), max_bytes (default 2000000), max_links_per_bucket (default 25). (3) download — download a file over Tor to the working directory; args: url (string, required), filename (optional plain name, default derived from URL), timeout (seconds, default 120), max_bytes (default 104857600). (4) video — download video/audio via yt-dlp, routed through Tor; args: url (string, required), format (optional yt-dlp format selector, e.g. `bestvideo[height<=720]+bestaudio/best`), filename (optional plain name or yt-dlp template like `%(title)s.%(ext)s`), playlist (bool, default false — false fetches only the single video), timeout (seconds, default 600, max 1800), max_bytes (default 500000000). Use `video` for media sites yt-dlp supports and `download` for plain files. On failure the error names the cause and a remedy; the Tor connection is established at agent startup, so internet tools are ready to use immediately.",
+            "description": "THE ONLY TOOL ALLOWED TO USE THE INTERNET. All network access goes through ravyra's embedded Arti Tor client (no external Tor service). Other tools (especially bash) must NOT make network requests — the one standing exception is `git push`, which is always allowed directly via bash. Actions: (1) search — web search via a Tor engine cascade (DDG/brave/startpage/bing); args: query (string, required), crawl (bool, default false, fetches readable text from top 2 results). (2) fetch — grab a page over Tor and return readable markdown plus grouped asset links (images/video/audio/archives/documents/links); args: url (string, required), timeout (seconds, default 60), max_bytes (default 2000000), max_links_per_bucket (default 25). (3) download — download a file over Tor to the working directory; args: url (string, required), filename (optional plain name, default derived from URL), timeout (seconds, default 120), max_bytes (default 104857600). (4) video — download video/audio via yt-dlp, routed through Tor; args: url (string, required), format (optional yt-dlp format selector, e.g. `bestvideo[height<=720]+bestaudio/best`), filename (optional plain name or yt-dlp template like `%(title)s.%(ext)s`), playlist (bool, default false — false fetches only the single video), timeout (seconds, default 600, max 1800), max_bytes (default 500000000). Use `video` for media sites yt-dlp supports and `download` for plain files. On failure the error names the cause and a remedy; the Tor connection is established at agent startup, so internet tools are ready to use immediately.",
             "parameters": {
                 "action": "string, required — one of: search, fetch, download, video",
                 "query": "string, for search — the search query",
@@ -785,7 +785,7 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static SEQ: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "pixy-test-{}-{}",
+        "ravyra-test-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)
     ));
@@ -845,7 +845,7 @@ mod tests {
         assert!(error.contains("Offline Mode"));
         // Case-insensitive: this asserts the remedy is present, not its casing.
         assert!(
-            error.to_lowercase().contains("restart pixy"),
+            error.to_lowercase().contains("restart ravyra"),
             "offline remedy must say how to retry: {error}"
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -868,7 +868,7 @@ mod tests {
         assert!(error.contains("Offline Mode"));
         assert!(error.contains("consensus blocked"), "{error}");
         assert!(
-            error.to_lowercase().contains("restart pixy"),
+            error.to_lowercase().contains("restart ravyra"),
             "offline remedy must say how to retry: {error}"
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -881,7 +881,7 @@ mod tests {
     fn offline_tor_client(
         tag: &str,
     ) -> Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>> {
-        let dir = std::env::temp_dir().join(format!("pixy-tor-slot-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-tor-slot-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = crate::tools::internet::tor::tor_config_for_test(&dir);
         let client = arti_client::TorClient::builder()
@@ -936,7 +936,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("pixy-aw-mode-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("ravyra-aw-mode-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let script = dir.join("script.sh");
@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn atomic_write_replaces_content_and_leaves_no_temp_files() {
         let dir = std::env::temp_dir().join(format!(
-            "pixy-atomic-write-test-{}-{:x}",
+            "ravyra-atomic-write-test-{}-{:x}",
             std::process::id(),
             nanos()
         ));
@@ -1161,15 +1161,15 @@ mod tests {
     fn symlinks_cannot_escape_the_workdir() {
         let (ctx, dir) = test_tool_context();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write("/tmp/pixy-outside-target.txt", "x").unwrap();
-        std::os::unix::fs::symlink("/tmp/pixy-outside-target.txt", dir.join("sub/link.txt"))
+        std::fs::write("/tmp/ravyra-outside-target.txt", "x").unwrap();
+        std::os::unix::fs::symlink("/tmp/ravyra-outside-target.txt", dir.join("sub/link.txt"))
             .unwrap();
         let err = ctx
             .resolve_file_path("sub/link.txt")
             .unwrap_err()
             .to_string();
         assert!(err.contains("outside the working directory"), "{err}");
-        std::fs::remove_file("/tmp/pixy-outside-target.txt").ok();
+        std::fs::remove_file("/tmp/ravyra-outside-target.txt").ok();
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1181,7 +1181,7 @@ mod tests {
     fn symlinked_parent_with_missing_leaf_is_rejected() {
         let (ctx, dir) = test_tool_context();
         let outside = std::env::temp_dir().join(format!(
-            "pixy-m6-outside-{}-{:x}",
+            "ravyra-m6-outside-{}-{:x}",
             std::process::id(),
             nanos()
         ));
@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn killing_a_process_group_reaches_grandchildren() {
         let dir = std::env::temp_dir().join(format!(
-            "pixy-group-kill-{}-{}",
+            "ravyra-group-kill-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

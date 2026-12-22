@@ -21,11 +21,11 @@ pub(super) fn seeded_app() -> App {
         "http://127.0.0.1:8080/v1".to_string(),
         crate::models::ThinkingMode::Off,
         PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/.pixy"),
+        PathBuf::from("/tmp/.ravyra"),
         None,
     );
     app.transcript
-        .push(TranscriptItem::User("hey pixy".to_string()));
+        .push(TranscriptItem::User("hey ravyra".to_string()));
     app.transcript.push(TranscriptItem::Assistant {
         content: "hey there, what's up?".to_string(),
         cancelled: false,
@@ -184,8 +184,8 @@ pub(super) fn temp_home(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock is after the epoch")
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("pixy-{tag}-{nanos}"));
-    std::fs::create_dir_all(&path).expect("create temp pixy home");
+    let path = std::env::temp_dir().join(format!("ravyra-{tag}-{nanos}"));
+    std::fs::create_dir_all(&path).expect("create temp ravyra home");
     path
 }
 

@@ -340,7 +340,7 @@ mod tests {
             "http://127.0.0.1:8080/v1".to_string(),
             crate::models::ThinkingMode::Off,
             PathBuf::from("/tmp"),
-            PathBuf::from("/tmp/.pixy"),
+            PathBuf::from("/tmp/.ravyra"),
             None,
         );
         app.apply_event(UiEvent::Message {
