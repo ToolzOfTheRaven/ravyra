@@ -1,29 +1,47 @@
-//! OpenAI-compatible chat client with streaming support.
+//! Chat client over [scoville](https://crates.io/crates/scoville) — the common
+//! AI-inference API.
+//!
+//! The transport belongs to scoville: request body, SSE decoding and provider
+//! errors are its job. What stays here is the harness's own contract — the
+//! tool-call text protocol below, the cancel and timeout bounds, and the
+//! mapping from Ravyra's config onto a scoville `ChatRequest`.
+//!
+//! Two bounds scoville does not provide are enforced here instead, because a
+//! wedged local server must never freeze a turn:
+//!   * `RESPONSE_HEADER_TIMEOUT` wraps the whole `chat_stream` call — the
+//!     provider's client bounds only the connect phase (10s, since alpha.3) and
+//!     sets no overall deadline;
+//!   * `STREAM_IDLE_TIMEOUT` bounds every individual stream event, raced
+//!     against the cancel watcher so Esc works on a silent socket.
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
+use scoville::providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+use scoville::types::{ChatRequest, Content, ContentPart, Message, Reasoning, Role, StreamEvent};
+use scoville::Client;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 // M12: these bounds are shared with the Tor HTTP stack through `crate::net`,
-// so the two transports cannot drift apart on timeout or redirect policy. Only
-// the cancel-watcher interval below is specific to this stream.
+// so the two transports cannot drift apart on timeout policy.
 use crate::net::{
-    classify_status, MAX_ERROR_BODY_BYTES, MAX_REDIRECTS, METADATA_TIMEOUT,
-    RESPONSE_HEADER_TIMEOUT, STREAM_IDLE_TIMEOUT,
+    classify_status, METADATA_TIMEOUT, RESPONSE_HEADER_TIMEOUT, STREAM_IDLE_TIMEOUT,
 };
 
 /// Poll interval of the cancel watcher; bounds Esc latency against a silent
-/// stream (the watcher is raced against every chunk read).
+/// stream (the watcher is raced against every stream event).
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 use crate::config::Config;
-use crate::models::{normalize_base_url, ModelConfig, ThinkingMode, ThinkingStyle};
+use crate::models::{normalize_base_url, ModelConfig, ThinkingStyle};
 
-/// Thin client over an OpenAI-compatible /chat/completions endpoint.
+/// Provider id the configured endpoint is registered under in scoville.
+const PROVIDER_ID: &str = "ravyra";
+
+/// Scoville-backed client for the configured OpenAI-compatible endpoint.
 pub struct LlmClient {
-    http: reqwest::Client,
+    inference: Client,
     config: Config,
 }
 
@@ -43,35 +61,38 @@ pub struct AssistantTurn {
 
 impl LlmClient {
     pub fn new(config: Config) -> Self {
-        // Bound the connect phase so an unreachable server fails fast instead
-        // of hanging the turn. Header wait and inter-chunk silence get their
-        // own bounds in `chat_stream` (RESPONSE_HEADER_TIMEOUT /
-        // STREAM_IDLE_TIMEOUT) so a wedged server can never freeze a turn.
-        let built = reqwest::Client::builder()
-            .connect_timeout(crate::net::CONNECT_TIMEOUT)
-            // M12: one redirect budget for both stacks. reqwest's default (10)
-            // differed from the Tor stack's, so the same URL was followed
-            // further on one transport than the other.
-            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-            .build();
-        // m6: a builder failure used to fall back to `reqwest::Client::new()`
-        // in silence, which drops the connect timeout above — the one bound
-        // that makes an unreachable server fail fast instead of hanging the
-        // turn. The fallback is still the right behavior (a client without a
-        // connect bound beats no client), but it is a *degraded* state, and a
-        // degraded state nobody tells you about is indistinguishable from a
-        // working one until it hangs.
-        let http = match built {
-            Ok(client) => client,
+        let mut client = Self {
+            inference: Client::new(),
+            config,
+        };
+        client.register_provider();
+        client
+    }
+
+    /// (Re)register the configured endpoint with scoville.
+    ///
+    /// Called on construction and whenever the model config changes, because
+    /// the provider owns the base URL and cannot be edited in place.
+    fn register_provider(&mut self) {
+        let config = OpenAiCompatibleConfig::new(
+            PROVIDER_ID,
+            "Ravyra endpoint",
+            self.config.base_url.clone(),
+        )
+        .with_default_model(self.config.model.clone());
+        // m6: building the provider can fail (its reqwest client), and a
+        // degraded state nobody reports is indistinguishable from a working
+        // one until the first turn dies with "provider not found". Say so.
+        match OpenAiCompatibleProvider::new(config) {
+            Ok(provider) => {
+                self.inference.register_provider(provider);
+            }
             Err(err) => {
                 crate::notify::note(format!(
-                    "HTTP client fell back to defaults: {err}. The {:?} connect timeout is not applied, so an unreachable server may hang the turn instead of failing fast.",
-                    crate::net::CONNECT_TIMEOUT
+                    "inference provider could not be built: {err}. Chat will not work until the endpoint is reconfigured."
                 ));
-                reqwest::Client::new()
             }
-        };
-        Self { http, config }
+        }
     }
 
     /// Update the active model configuration.
@@ -86,6 +107,9 @@ impl LlmClient {
         self.config.vision_probe = None;
         self.config.model_supports_images =
             crate::models::resolve_image_support(self.config.vision, None);
+        // The provider carries the base URL and default model, so a change to
+        // either has to be re-registered rather than patched in place.
+        self.register_provider();
     }
 
     /// Record a fresh server probe for the current model and refresh the
@@ -101,47 +125,48 @@ impl LlmClient {
         self.config.model_config()
     }
 
+    /// Fetch the server's model catalog as the raw `/models` entries.
+    ///
+    /// Ravyra's capability rules read provider-specific fields that scoville's
+    /// `ModelInfo` does not model (Strata's `architecture.modalities`,
+    /// llama.cpp's `context_length`), so the raw entries are kept and re-wrapped
+    /// into the shape those rules already parse. Dropping them here would mean
+    /// losing vision auto-detect and context-window discovery.
+    ///
+    /// m1: bounded by `METADATA_TIMEOUT` and raced against Esc, so a wedged
+    /// server cannot outlive the cancel key.
+    async fn model_catalog(&self, cancel: &AtomicBool) -> Result<Vec<Value>> {
+        let models = tokio::select! {
+            _ = wait_for_cancel(cancel) => anyhow::bail!("cancelled while listing models"),
+            result = tokio::time::timeout(
+                METADATA_TIMEOUT,
+                self.inference.list_models(Some(PROVIDER_ID)),
+            ) => result,
+        }
+        .context("requesting /models")?
+        .context("reading /models response")?;
+        Ok(models
+            .iter()
+            .filter_map(|model| model.raw.clone())
+            .collect())
+    }
+
     /// Best-effort lookup of the server-reported context window for the
     /// configured model, via the OpenAI-compatible `GET /models` endpoint.
     /// Returns `None` on any error or missing metadata.
     pub async fn fetch_context_window(&self) -> Option<usize> {
-        let response = self
-            .http
-            .get(format!("{}/models", self.config.base_url))
-            .timeout(METADATA_TIMEOUT)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let body: Value = response.json().await.ok()?;
-        parse_context_window(&body, &self.config.model)
+        let never = AtomicBool::new(false);
+        let catalog = self.model_catalog(&never).await.ok()?;
+        parse_context_window(&catalog_body(&catalog), &self.config.model)
     }
 
     /// Fetch available model ids from the server (`GET /models`).
     ///
-    /// Takes the cancel flag so an error body cannot outlive Esc (m1): the
-    /// request-level `METADATA_TIMEOUT` stops covering the body once the headers
-    /// arrive, which is exactly where a wedged server hides.
+    /// Takes the cancel flag so a wedged server cannot outlive Esc (m1).
     pub async fn fetch_models(&self, cancel: &AtomicBool) -> Result<Vec<String>> {
-        let response = self
-            .http
-            .get(format!("{}/models", self.config.base_url))
-            .timeout(METADATA_TIMEOUT)
-            .send()
-            .await
-            .context("requesting /models")?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = bounded_error_text(response, cancel, METADATA_TIMEOUT).await;
-            anyhow::bail!("server error {status}: {text}");
-        }
-        let body: Value = response.json().await.context("parsing /models response")?;
-        let mut models = body["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let catalog = self.model_catalog(cancel).await?;
+        let mut models = catalog
+            .iter()
             .filter_map(|m| m["id"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         models.sort();
@@ -152,18 +177,9 @@ impl LlmClient {
     /// Best-effort probe: does the configured model advertise image/vision input?
     /// Returns `None` when the server does not expose enough metadata.
     pub async fn fetch_model_supports_images(&self) -> Option<bool> {
-        let response = self
-            .http
-            .get(format!("{}/models", self.config.base_url))
-            .timeout(METADATA_TIMEOUT)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let body: Value = response.json().await.ok()?;
-        parse_model_supports_images(&body, &self.config.model)
+        let never = AtomicBool::new(false);
+        let catalog = self.model_catalog(&never).await.ok()?;
+        parse_model_supports_images(&catalog_body(&catalog), &self.config.model)
     }
 
     /// Buffered chat: send messages, return the complete assistant turn.
@@ -174,8 +190,8 @@ impl LlmClient {
     /// Streaming chat: invoke `on_delta` for every content token as it
     /// arrives, then return the complete assistant turn. Stops early (with
     /// whatever arrived so far) when `cancel` is set — the cancel watcher is
-    /// raced against every chunk read, so Esc works even while the socket is
-    /// silent. Fails loudly if the server stops sending chunks for
+    /// raced against every stream event, so Esc works even while the socket is
+    /// silent. Fails loudly if the server stops sending events for
     /// `STREAM_IDLE_TIMEOUT`. Generic over the callback so the returned
     /// future stays `Send` when the closure is.
     pub async fn chat_stream<F>(
@@ -187,61 +203,33 @@ impl LlmClient {
     where
         F: FnMut(&str) + Send,
     {
-        let mut body = json!({
-            "model": self.config.model,
-            "messages": messages,
-            "stream": true,
-            "temperature": 0.7,
-        });
-        apply_thinking_mode(&mut body, self.config.thinking, self.config.thinking_style);
-
-        let response = tokio::time::timeout(
+        let request = self.build_request(messages);
+        // RESPONSE_HEADER_TIMEOUT bounds the whole call. scoville's client bounds
+        // the connect phase (10s) but sets no overall deadline, so a server that
+        // answers headers and then wedges would hang the turn without this.
+        let mut stream = tokio::time::timeout(
             RESPONSE_HEADER_TIMEOUT,
-            self.http
-                .post(format!("{}/chat/completions", self.config.base_url))
-                .json(&body)
-                .send(),
+            self.inference.chat_stream(Some(PROVIDER_ID), request),
         )
         .await
         .context(format!(
             "server did not answer chat/completions within {}s — is the model or server wedged?",
             RESPONSE_HEADER_TIMEOUT.as_secs()
         ))?
-        .context("chat/completions request failed")?;
+        .map_err(map_scoville_error)?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = bounded_error_text(response, cancel, STREAM_IDLE_TIMEOUT).await;
-            // M12: the verdict comes from the shared rule, so the message says
-            // whether *our* request was refused or the endpoint is simply
-            // broken — the two need different reactions from the user.
-            let verdict = classify_status(status.as_u16());
-            anyhow::bail!(
-                "LLM server error {status} — {phrase}: {text}",
-                phrase = verdict.phrase()
-            );
-        }
-
-        let mut stream = response.bytes_stream();
-        // M2: raw bytes, not a `String`. `bytes_stream()` yields arbitrary HTTP
-        // frame boundaries, so decoding each chunk on its own turns one
-        // multi-byte character split across two chunks into two U+FFFD — in the
-        // visible reply, the transcript and tool arguments. Newlines are ASCII,
-        // so a character can never straddle a *line* boundary: buffering bytes
-        // and decoding only complete lines keeps every character whole.
-        let mut buffer: Vec<u8> = Vec::new();
         let mut full = String::new();
         let mut reasoning_open = false;
         // M11: the server's own prompt-token count, when it reports one.
         let mut prompt_tokens = None;
 
         loop {
-            // Race the cancel watcher against one chunk read: Esc breaks out
-            // even when the socket has gone silent, and a genuinely dead
-            // connection surfaces as an error instead of an infinite hang.
+            // Race the cancel watcher against one event: Esc breaks out even
+            // when the socket has gone silent, and a genuinely dead connection
+            // surfaces as an error instead of an infinite hang.
             let next = tokio::select! {
                 _ = wait_for_cancel(cancel) => break,
-                chunk = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => chunk,
+                event = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => event,
             };
             match next {
                 Err(_elapsed) => anyhow::bail!(
@@ -250,32 +238,36 @@ impl LlmClient {
                     STREAM_IDLE_TIMEOUT.as_secs()
                 ),
                 Ok(None) => break, // stream ended (EOF)
-                Ok(Some(chunk)) => {
-                    let chunk = chunk.context("reading stream chunk")?;
-                    buffer.extend_from_slice(&chunk);
-
-                    for line in take_complete_lines(&mut buffer) {
-                        if let Some(delta) = parse_sse_delta(line.trim()) {
-                            absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
-                        }
-                        // Usage rides on a chunk with no delta, so it is read
-                        // separately — folding it into `parse_sse_delta` would
-                        // drop it on every server that omits content there.
-                        prompt_tokens =
-                            crate::tokens::parse_prompt_tokens_usage(line.trim()).or(prompt_tokens);
+                Ok(Some(event)) => match event.map_err(map_scoville_error)? {
+                    StreamEvent::ReasoningDelta { delta } => {
+                        open_reasoning(&mut full, &mut reasoning_open, &mut on_delta);
+                        on_delta(&delta);
+                        full.push_str(&delta);
                     }
-                }
+                    StreamEvent::TextDelta { delta } => {
+                        close_reasoning(&mut full, &mut reasoning_open, &mut on_delta);
+                        on_delta(&delta);
+                        full.push_str(&delta);
+                    }
+                    // M11: scoville hands over the *raw* usage object here, so
+                    // Ravyra's own `parse_prompt_tokens` reads it — that rule
+                    // knows five spellings (`input_tokens`,
+                    // `prompt_eval_count`, …) where scoville's narrower one
+                    // knows only `prompt_tokens`. Ollama-shaped servers would
+                    // otherwise report nothing and the estimator would fall
+                    // back to guessing.
+                    StreamEvent::Metadata { value } => {
+                        prompt_tokens =
+                            crate::tokens::parse_prompt_tokens(&value).or(prompt_tokens);
+                    }
+                    // Ravyra speaks tool calls as text (see `extract_tool_call`),
+                    // so native tool-call deltas are not part of this protocol.
+                    StreamEvent::ToolCallDelta { .. } | StreamEvent::Done { .. } => {}
+                    StreamEvent::Error { message } => {
+                        anyhow::bail!("LLM server error: {message}");
+                    }
+                },
             }
-        }
-        // A server may close the stream without a final newline. Dropping the
-        // tail of the buffer would lose the last content chunk from both the
-        // visible reply and the persisted context.
-        if !buffer.is_empty() {
-            let tail = String::from_utf8_lossy(&buffer).trim().to_string();
-            if let Some(delta) = parse_sse_delta(&tail) {
-                absorb_sse_delta(delta, &mut full, &mut reasoning_open, &mut on_delta);
-            }
-            prompt_tokens = crate::tokens::parse_prompt_tokens_usage(&tail).or(prompt_tokens);
         }
         if reasoning_open {
             let tag = "</thinking>";
@@ -289,96 +281,169 @@ impl LlmClient {
             prompt_tokens,
         })
     }
-}
 
-/// Read an error body without letting a server dump megabytes into the
-/// transcript.
-///
-/// Some servers answer a 4xx/5xx with a full HTML page or a stack trace. The
-/// message is for a human, so it is truncated at the shared cap; the status
-/// code carries the diagnosis either way.
-///
-/// m1: the cap used to be applied *after* `response.text().await`, so the whole
-/// body was already in memory — and the read itself was unbounded. A server that
-/// answers 500 and then stalls mid-body hung the turn forever: the header
-/// timeout covers only `.send()`, and this path had no cancel watcher, so Esc
-/// could not break out either. Now the body is read chunk by chunk, stops the
-/// moment the cap is reached, races Esc, and gives up after `STREAM_IDLE_TIMEOUT`
-/// of silence.
-async fn bounded_error_text(
-    response: reqwest::Response,
-    cancel: &AtomicBool,
-    idle: Duration,
-) -> String {
-    let mut stream = response.bytes_stream();
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut capped = false;
+    /// Build the scoville request for this turn.
+    fn build_request(&self, messages: &[Value]) -> ChatRequest {
+        let request = ChatRequest::new(messages.iter().map(message_from_value).collect())
+            .model(self.config.model.clone())
+            .temperature(0.7);
+        self.with_thinking(request)
+    }
 
-    loop {
-        // Esc and the silence bound race the read: a stalled error body must
-        // never be the thing that keeps a turn alive.
-        let next = tokio::select! {
-            _ = wait_for_cancel(cancel) => break,
-            chunk = tokio::time::timeout(idle, stream.next()) => chunk,
+    /// Attach the reasoning request in the one shape the backend expects.
+    ///
+    /// M10: this used to set `reasoning_effort`, a nested `reasoning` object
+    /// *and* llama.cpp's `chat_template_kwargs` in the same request. Any server
+    /// that validates its body rejects that outright — the opposite of
+    /// "compatible". The style is explicit (`thinking_style` in `models.yaml`),
+    /// and `ThinkingStyle::None` sends nothing at all.
+    fn with_thinking(&self, request: ChatRequest) -> ChatRequest {
+        let Some(effort) = self.config.thinking.reasoning_effort() else {
+            return request;
         };
-        match next {
-            // Silence: keep what arrived and name the timeout as the reason.
-            Err(_elapsed) => {
-                capped = true;
-                break;
-            }
-            Ok(None) => break, // EOF
-            Ok(Some(chunk)) => match chunk {
-                Ok(chunk) => {
-                    let room = MAX_ERROR_BODY_BYTES.saturating_sub(buffer.len());
-                    if chunk.len() >= room {
-                        buffer.extend_from_slice(&chunk[..room]);
-                        capped = true;
-                        break;
-                    }
-                    buffer.extend_from_slice(&chunk);
-                }
-                // A broken body is still a diagnosis: keep what arrived rather
-                // than losing the server's text entirely.
-                Err(_) => {
-                    capped = true;
-                    break;
-                }
+        match self.config.thinking_style {
+            ThinkingStyle::None => request,
+            // scoville maps an effort onto the wire itself. Ravyra's `max`
+            // (ExtraHigh) has no scoville variant, so it goes through the
+            // passthrough rather than being rounded down to `high` and
+            // silently thinking less than asked.
+            ThinkingStyle::OpenAi => match reasoning_effort(effort) {
+                Some(effort) => request.reasoning(Reasoning::with_effort(effort)),
+                None => request.extra("reasoning_effort", json!(effort)),
             },
+            ThinkingStyle::Nested => request.extra("reasoning", json!({ "effort": effort })),
+            ThinkingStyle::ChatTemplate => request.extra(
+                "chat_template_kwargs",
+                json!({ "enable_thinking": true }),
+            ),
         }
     }
-    // Cut on a character boundary before marking: a raw slice can end mid-
-    // character, which a long German or CJK error page would do.
-    let text = String::from_utf8_lossy(&buffer).into_owned();
-    if !capped {
-        return text;
-    }
-    let cut = text
-        .char_indices()
-        .take_while(|(offset, _)| *offset <= MAX_ERROR_BODY_BYTES)
-        .last()
-        .map(|(offset, ch)| offset + ch.len_utf8())
-        .unwrap_or(0);
-    format!("{} … [truncated]", &text[..cut])
 }
 
-/// Decode and consume every complete line in `buffer`, leaving any trailing
-/// partial line (and any incomplete multi-byte character at its end) for the
-/// next chunk.
-fn take_complete_lines(buffer: &mut Vec<u8>) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for (index, byte) in buffer.iter().enumerate() {
-        if *byte == b'\n' {
-            // A line ends on an ASCII newline, so its bytes are either valid
-            // UTF-8 or genuinely truncated — never a character split in half by
-            // a chunk boundary.
-            lines.push(String::from_utf8_lossy(&buffer[start..index]).into_owned());
-            start = index + 1;
+/// Wrap raw `/models` entries into the `data` array shape the capability rules
+/// in this module parse.
+fn catalog_body(entries: &[Value]) -> Value {
+    json!({ "data": entries })
+}
+
+/// Translate a scoville error into the harness's error text.
+///
+/// M12: the verdict comes from the shared status rule, so the message says
+/// whether *our* request was refused or the endpoint is simply broken — the two
+/// need different reactions from the user.
+fn map_scoville_error(err: scoville::Error) -> anyhow::Error {
+    match err {
+        scoville::Error::Provider { status, message, .. } => {
+            let verdict = classify_status(status);
+            anyhow::anyhow!(
+                "LLM server error {status} — {phrase}: {message}",
+                phrase = verdict.phrase()
+            )
         }
+        other => anyhow::anyhow!(other),
     }
-    buffer.drain(..start);
-    lines
+}
+
+/// Map Ravyra's effort spelling onto scoville's `ReasoningEffort`.
+///
+/// `None` for Ravyra's `max` (ExtraHigh), which scoville has no variant for.
+/// The caller sends that through the passthrough rather than rounding it down
+/// to `high` and silently thinking less than asked.
+fn reasoning_effort(effort: &str) -> Option<scoville::types::ReasoningEffort> {
+    use scoville::types::ReasoningEffort;
+    match effort {
+        "low" => Some(ReasoningEffort::Low),
+        "medium" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        _ => None,
+    }
+}
+
+/// Convert one OpenAI-shaped message into scoville's `Message`.
+///
+/// The conversion is faithful for the shapes this harness produces — plain
+/// text, and the `image_url` parts the vision tool builds — because scoville
+/// re-serializes on the way out. A part shape it cannot represent is kept as
+/// JSON rather than dropped: a degraded payload is recoverable, a silently
+/// missing turn is not.
+fn message_from_value(message: &Value) -> Message {
+    let role = match message["role"].as_str() {
+        Some("system") => Role::System,
+        Some("assistant") => Role::Assistant,
+        Some("tool") => Role::Tool,
+        _ => Role::User,
+    };
+    let mut out = Message::new(role, Content::Text(String::new()));
+    out.content = content_from_value(&message["content"]);
+    if let Some(id) = message["tool_call_id"].as_str() {
+        out.tool_call_id = Some(id.to_string());
+    }
+    if let Some(name) = message["name"].as_str() {
+        out.name = Some(name.to_string());
+    }
+    out
+}
+
+/// Convert OpenAI-shaped content (a string, or an array of typed parts) into
+/// scoville's `Content`.
+fn content_from_value(content: &Value) -> Content {
+    match content {
+        Value::String(text) => Content::Text(text.clone()),
+        Value::Array(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part["type"].as_str() {
+                    Some("text") => out.push(ContentPart::Text {
+                        text: part["text"].as_str().unwrap_or_default().to_string(),
+                    }),
+                    Some("image_url") => out.push(ContentPart::ImageUrl {
+                        url: part["image_url"]["url"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    }),
+                    // No OpenAI-native slot for this shape: keep the payload so
+                    // it is degraded, not dropped.
+                    _ => out.push(ContentPart::Json { value: part.clone() }),
+                }
+            }
+            Content::Parts(out)
+        }
+        // An assistant message carrying only tool calls has null content; an
+        // empty string round-trips, the literal "null" would not.
+        Value::Null => Content::Text(String::new()),
+        other => Content::Text(other.to_string()),
+    }
+}
+
+/// Open the reasoning span on first thought, closing any previous one.
+fn open_reasoning<F: FnMut(&str)>(
+    full: &mut String,
+    reasoning_open: &mut bool,
+    on_delta: &mut F,
+) {
+    if *reasoning_open {
+        return;
+    }
+    *reasoning_open = true;
+    let tag = "<thinking>";
+    on_delta(tag);
+    full.push_str(tag);
+}
+
+/// Close the reasoning span when the answer starts.
+fn close_reasoning<F: FnMut(&str)>(
+    full: &mut String,
+    reasoning_open: &mut bool,
+    on_delta: &mut F,
+) {
+    if !*reasoning_open {
+        return;
+    }
+    *reasoning_open = false;
+    let tag = "</thinking>";
+    on_delta(tag);
+    full.push_str(tag);
 }
 
 /// Resolve when `cancel` is set. An `AtomicBool` can only be *polled*, so
@@ -388,29 +453,6 @@ fn take_complete_lines(buffer: &mut Vec<u8>) -> Vec<String> {
 async fn wait_for_cancel(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Relaxed) {
         tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
-    }
-}
-
-/// Apply thinking/reasoning mode to the request body, in the one request shape
-/// the configured backend expects.
-///
-/// M10: this used to set `reasoning_effort`, a nested `reasoning` object *and*
-/// llama.cpp's `chat_template_kwargs` in the same request. The comment claimed
-/// that avoided breaking servers rejecting unknown parameters; sending three
-/// vendor-specific shapes does the opposite — any server that validates its body
-/// rejects the request outright. The style is now explicit (`thinking_style` in
-/// `models.yaml`), and `ThinkingStyle::None` sends nothing at all.
-fn apply_thinking_mode(body: &mut Value, mode: ThinkingMode, style: ThinkingStyle) {
-    let Some(effort) = mode.reasoning_effort() else {
-        return;
-    };
-    match style {
-        ThinkingStyle::None => {}
-        ThinkingStyle::OpenAi => body["reasoning_effort"] = json!(effort),
-        ThinkingStyle::Nested => body["reasoning"] = json!({"effort": effort}),
-        ThinkingStyle::ChatTemplate => {
-            body["chat_template_kwargs"] = json!({"enable_thinking": true});
-        }
     }
 }
 
@@ -527,64 +569,6 @@ fn parse_context_window(body: &Value, model: &str) -> Option<usize> {
     .filter_map(|path| entry.pointer(path)?.as_u64())
     .find(|v| *v > 0)
     .and_then(|v| usize::try_from(v).ok())
-}
-
-/// Parsed content/reasoning delta from one SSE data line.
-#[derive(Default)]
-struct SseDelta {
-    content: String,
-    reasoning: String,
-}
-
-/// Fold one parsed delta into the accumulated reply and the stream callback.
-fn absorb_sse_delta<F: FnMut(&str)>(
-    delta: SseDelta,
-    full: &mut String,
-    reasoning_open: &mut bool,
-    on_delta: &mut F,
-) {
-    if !delta.reasoning.is_empty() {
-        if !*reasoning_open {
-            *reasoning_open = true;
-            let tag = "<thinking>";
-            on_delta(tag);
-            full.push_str(tag);
-        }
-        on_delta(&delta.reasoning);
-        full.push_str(&delta.reasoning);
-    }
-    if !delta.content.is_empty() {
-        if *reasoning_open {
-            *reasoning_open = false;
-            let tag = "</thinking>";
-            on_delta(tag);
-            full.push_str(tag);
-        }
-        on_delta(&delta.content);
-        full.push_str(&delta.content);
-    }
-}
-
-/// Parse one SSE line, returning content/reasoning deltas if present.
-fn parse_sse_delta(line: &str) -> Option<SseDelta> {
-    let data = line.strip_prefix("data: ")?;
-    if data.trim() == "[DONE]" {
-        return None;
-    }
-    let parsed = serde_json::from_str::<Value>(data).ok()?;
-    let delta = &parsed["choices"][0]["delta"];
-    let content = delta["content"].as_str().unwrap_or_default().to_string();
-    // OpenAI-compatible servers use different field names for reasoning.
-    let reasoning = delta["reasoning_content"]
-        .as_str()
-        .or_else(|| delta["reasoning"].as_str())
-        .or_else(|| delta["thinking"].as_str())
-        .unwrap_or_default()
-        .to_string();
-    if content.is_empty() && reasoning.is_empty() {
-        return None;
-    }
-    Some(SseDelta { content, reasoning })
 }
 
 /// The fence that opens a harness tool-call block.
@@ -1192,78 +1176,47 @@ fn json_object_in(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        absorb_sse_delta, apply_thinking_mode, bounded_error_text, extract_tool_call, human_size,
-        json_object_in, parse_context_window, parse_model_supports_images, salvage_live_tool_call,
-        split_tool_block, take_complete_lines, text_without_tool_call, tool_args_summary_of,
-        Config, LlmClient, SseDelta, WRAPPER_CLOSE, WRAPPER_OPEN,
+        close_reasoning, extract_tool_call, human_size, json_object_in, message_from_value,
+        open_reasoning, parse_context_window, parse_model_supports_images,
+        salvage_live_tool_call, split_tool_block, text_without_tool_call, tool_args_summary_of,
+        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// M2: a multi-byte character split across two HTTP chunks must survive.
-    /// Decoding each chunk on its own used to replace both halves with U+FFFD.
+    /// The reasoning span opens once and closes when the answer starts, so the
+    /// transcript and the streamed callback always agree.
     #[test]
-    fn sse_chunk_split_multibyte_character_is_not_corrupted() {
-        let line = "data: {\"delta\":{\"content\":\"\u{2665} \u{4f60}\u{597d}\"}}\n";
-        let bytes = line.as_bytes();
-        // Cut inside the first byte of a multi-byte character, as a real HTTP
-        // frame boundary would.
-        let cut = bytes
-            .iter()
-            .position(|byte| *byte == 0xe2)
-            .expect("multibyte");
-        let chunks: Vec<&[u8]> = vec![
-            &bytes[..cut + 1],
-            &bytes[cut + 1..cut + 2],
-            &bytes[cut + 2..],
-        ];
+    fn reasoning_span_opens_once_and_closes_on_the_answer() {
+        let mut full = String::new();
+        let mut open = false;
+        let mut streamed = String::new();
+        let mut emit = |piece: &str| streamed.push_str(piece);
 
-        let mut buffer = Vec::new();
-        let mut decoded = Vec::new();
-        for chunk in chunks {
-            buffer.extend_from_slice(chunk);
-            decoded.append(&mut take_complete_lines(&mut buffer));
-        }
+        // Mirrors the stream fold: tags *and* content reach the callback.
+        open_reasoning(&mut full, &mut open, &mut emit);
+        open_reasoning(&mut full, &mut open, &mut emit); // no second tag
+        emit("thought");
+        full.push_str("thought");
+        close_reasoning(&mut full, &mut open, &mut emit);
+        emit("answer");
+        full.push_str("answer");
 
-        assert_eq!(
-            decoded,
-            vec![line.trim().to_string()],
-            "the split stays whole"
-        );
-        assert!(buffer.is_empty(), "the whole line was consumed");
+        assert_eq!(full, "<thinking>thought</thinking>answer");
+        assert_eq!(streamed, full, "the callback mirrors the transcript");
+        assert!(!open);
     }
 
-    /// A line arriving in pieces is only reported once its newline shows up;
-    /// the partial tail stays buffered for the next chunk.
     #[test]
-    fn take_complete_lines_holds_a_partial_line_back() {
-        let mut buffer = Vec::new();
-        buffer.extend_from_slice(b"data: {\"a\":");
-        assert!(take_complete_lines(&mut buffer).is_empty());
-        assert_eq!(buffer, b"data: {\"a\":");
-
-        buffer.extend_from_slice(b"1}\nsecond\n");
-        let lines = take_complete_lines(&mut buffer);
-        assert_eq!(
-            lines,
-            vec!["data: {\"a\":1}".to_string(), "second".to_string()]
-        );
-        assert!(buffer.is_empty());
-    }
-
-    /// Byte-by-byte delivery: the worst case for chunk-boundary corruption.
-    #[test]
-    fn take_complete_lines_reassembles_a_one_byte_at_a_time_stream() {
-        let payload = "data: \u{4e2d}\u{6587} emoji end\n";
-        let mut buffer = Vec::new();
-        let mut lines = Vec::new();
-        for byte in payload.bytes() {
-            buffer.push(byte);
-            lines.append(&mut take_complete_lines(&mut buffer));
-        }
-        assert_eq!(lines, vec!["data: \u{4e2d}\u{6587} emoji end".to_string()]);
+    fn closing_an_unopened_span_emits_nothing() {
+        let mut full = String::new();
+        let mut open = false;
+        let mut streamed = String::new();
+        close_reasoning(&mut full, &mut open, &mut |piece: &str| streamed.push_str(piece));
+        assert_eq!(full, "");
+        assert_eq!(streamed, "");
     }
 
     #[test]
@@ -1667,25 +1620,6 @@ mod tests {
     }
 
     #[test]
-    fn sse_delta_folds_reasoning_and_content_into_one_reply() {
-        let mut full = String::new();
-        let mut reasoning_open = false;
-        let mut streamed = String::new();
-        absorb_sse_delta(
-            SseDelta {
-                content: "answer".to_string(),
-                reasoning: "thought".to_string(),
-            },
-            &mut full,
-            &mut reasoning_open,
-            &mut |piece: &str| streamed.push_str(piece),
-        );
-        assert_eq!(full, "<thinking>thought</thinking>answer");
-        assert_eq!(streamed, full);
-        assert!(!reasoning_open);
-    }
-
-    #[test]
     fn none_when_server_reports_nothing() {
         let body = json!({"data": [{"id": "x"}]});
         assert_eq!(parse_context_window(&body, "x"), None);
@@ -1773,10 +1707,21 @@ mod tests {
         assert_eq!(ctx, Some(131_072));
     }
 
-    /// M10: a request carries exactly one reasoning shape. Sending `reasoning_effort`,
-    /// a nested `reasoning` object and llama.cpp's `chat_template_kwargs` together
-    /// made the request unsendable to any server that validates its body — the
-    /// opposite of "compatible".
+    /// A client pinned to one thinking mode and style, for request-shape tests.
+    fn thinking_client(
+        mode: crate::models::ThinkingMode,
+        style: crate::models::ThinkingStyle,
+    ) -> LlmClient {
+        let mut client = LlmClient::new(stub_config("http://127.0.0.1:9/v1".to_string()));
+        client.config.thinking = mode;
+        client.config.thinking_style = style;
+        client
+    }
+
+    /// M10: a request carries exactly one reasoning shape. Sending
+    /// `reasoning_effort`, a nested `reasoning` object and llama.cpp's
+    /// `chat_template_kwargs` together made the request unsendable to any
+    /// server that validates its body — the opposite of "compatible".
     #[test]
     fn thinking_mode_sends_exactly_one_backend_shape() {
         for style in [
@@ -1784,18 +1729,20 @@ mod tests {
             crate::models::ThinkingStyle::Nested,
             crate::models::ThinkingStyle::ChatTemplate,
         ] {
-            let mut body = json!({"model": "m", "messages": []});
-            apply_thinking_mode(&mut body, crate::models::ThinkingMode::High, style);
+            let client = thinking_client(crate::models::ThinkingMode::High, style);
+            let request = client.build_request(&[]);
 
-            let reasoning_fields = [
-                body.get("reasoning_effort").is_some(),
-                body.get("reasoning").is_some(),
-                body.get("chat_template_kwargs").is_some(),
+            let shapes = [
+                request.reasoning.is_some(),
+                request.extra.contains_key("reasoning_effort"),
+                request.extra.contains_key("reasoning"),
+                request.extra.contains_key("chat_template_kwargs"),
             ];
             assert_eq!(
-                reasoning_fields.iter().filter(|present| **present).count(),
+                shapes.iter().filter(|present| **present).count(),
                 1,
-                "{style:?} must send one shape: {body}"
+                "{style:?} must send one shape: {:?}",
+                request.extra
             );
         }
     }
@@ -1805,13 +1752,14 @@ mod tests {
     /// unknown parameters.
     #[test]
     fn the_default_thinking_style_sends_no_reasoning_field() {
-        let mut body = json!({"model": "m"});
-        apply_thinking_mode(
-            &mut body,
-            crate::models::ThinkingMode::ExtraHigh,
-            Default::default(),
+        let client = thinking_client(crate::models::ThinkingMode::ExtraHigh, Default::default());
+        let request = client.build_request(&[]);
+        assert!(request.reasoning.is_none(), "the default style sets no effort");
+        assert!(
+            request.extra.is_empty(),
+            "the default style sends nothing: {:?}",
+            request.extra
         );
-        assert_eq!(body, json!({"model": "m"}));
 
         // `Off` sends nothing under any style, too.
         for style in [
@@ -1820,9 +1768,12 @@ mod tests {
             crate::models::ThinkingStyle::Nested,
             crate::models::ThinkingStyle::ChatTemplate,
         ] {
-            let mut body = json!({"model": "m"});
-            apply_thinking_mode(&mut body, crate::models::ThinkingMode::Off, style);
-            assert_eq!(body, json!({"model": "m"}), "off under {style:?}");
+            let client = thinking_client(crate::models::ThinkingMode::Off, style);
+            let request = client.build_request(&[]);
+            assert!(
+                request.reasoning.is_none() && request.extra.is_empty(),
+                "off under {style:?}"
+            );
         }
     }
 
@@ -1830,32 +1781,67 @@ mod tests {
     /// transport detail and never silently changes the model's reasoning level.
     #[test]
     fn each_style_carries_the_selected_effort() {
-        let mut flat = json!({});
-        apply_thinking_mode(
-            &mut flat,
-            crate::models::ThinkingMode::Medium,
+        let openai = thinking_client(crate::models::ThinkingMode::Medium, crate::models::ThinkingStyle::OpenAi);
+        let request = openai.build_request(&[]);
+        assert_eq!(
+            request
+                .reasoning
+                .and_then(|reasoning| reasoning.effort)
+                .map(|effort| effort.as_str().to_string()),
+            Some("medium".to_string())
+        );
+
+        let nested = thinking_client(crate::models::ThinkingMode::Low, crate::models::ThinkingStyle::Nested);
+        let request = nested.build_request(&[]);
+        assert_eq!(request.extra.get("reasoning"), Some(&json!({"effort": "low"})));
+
+        let template = thinking_client(crate::models::ThinkingMode::High, crate::models::ThinkingStyle::ChatTemplate);
+        let request = template.build_request(&[]);
+        assert_eq!(
+            request.extra.get("chat_template_kwargs"),
+            Some(&json!({"enable_thinking": true}))
+        );
+    }
+
+    /// Ravyra's `max` (ExtraHigh) has no scoville `ReasoningEffort` variant. It
+    /// must travel through the passthrough rather than being rounded down to
+    /// `high`, which would silently think less than the user asked for.
+    #[test]
+    fn extra_high_passes_through_instead_of_rounding_down() {
+        let client = thinking_client(
+            crate::models::ThinkingMode::ExtraHigh,
             crate::models::ThinkingStyle::OpenAi,
         );
-        assert_eq!(flat["reasoning_effort"], json!("medium"));
+        let request = client.build_request(&[]);
+        assert!(request.reasoning.is_none(), "no variant exists for max");
+        assert_eq!(request.extra.get("reasoning_effort"), Some(&json!("max")));
+    }
 
-        let mut nested = json!({});
-        apply_thinking_mode(
-            &mut nested,
-            crate::models::ThinkingMode::Low,
-            crate::models::ThinkingStyle::Nested,
-        );
-        assert_eq!(nested["reasoning"], json!({"effort": "low"}));
+    /// The harness speaks OpenAI-shaped JSON; scoville wants `Message`. The
+    /// conversion must not lose the turn, and must carry vision payloads whole.
+    #[test]
+    fn message_conversion_keeps_text_and_vision_payloads() {
+        let plain = message_from_value(&json!({"role": "user", "content": "hi"}));
+        assert_eq!(serde_json::to_string(&plain).unwrap().matches("hi").count(), 1);
 
-        let mut template = json!({});
-        apply_thinking_mode(
-            &mut template,
-            crate::models::ThinkingMode::High,
-            crate::models::ThinkingStyle::ChatTemplate,
+        let vision = message_from_value(&json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+            ]
+        }));
+        let rendered = serde_json::to_string(&vision).unwrap();
+        assert!(
+            rendered.contains("data:image/png;base64,AA"),
+            "the image survives: {rendered}"
         );
-        assert_eq!(
-            template["chat_template_kwargs"],
-            json!({"enable_thinking": true})
-        );
+        assert!(rendered.contains("look"), "the text survives: {rendered}");
+
+        // An assistant message carrying only tool calls has null content; the
+        // literal string "null" would be sent to the server as if it were prose.
+        let empty = message_from_value(&json!({"role": "assistant", "content": null}));
+        assert!(!serde_json::to_string(&empty).unwrap().contains("null\""));
     }
 
     #[tokio::test]
@@ -1943,88 +1929,9 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// m1: the cap is applied *while* reading, not after. A server that answers
-    /// 500 and then stalls mid-body must not hold the turn, and its body must
-    /// not enter memory past the cap.
-    #[tokio::test]
-    async fn stalled_error_body_stops_at_the_cap_instead_of_hanging() {
-        // 512 KB of body: far past the 64 KB cap, so a correct read stops early.
-        let base = stalling_error_server(512 * 1024).await;
-        let client = LlmClient::new(stub_config(base.clone()));
-        let cancel = AtomicBool::new(false);
-
-        let response = client
-            .http
-            .post(format!("{base}/chat/completions"))
-            .timeout(crate::net::METADATA_TIMEOUT)
-            .send()
-            .await
-            .expect("the headers arrive before the stall");
-
-        // The stall is 60s and the idle bound 300s, so returning within 15s
-        // proves the cap stopped the read — not a timeout firing behind it.
-        let text = tokio::time::timeout(
-            Duration::from_secs(15),
-            bounded_error_text(response, &cancel, crate::net::STREAM_IDLE_TIMEOUT),
-        )
-        .await
-        .expect("the cap must end the read, not the idle timeout");
-
-        assert!(
-            text.ends_with("[truncated]"),
-            "a capped body is marked: {} chars",
-            text.chars().count()
-        );
-        assert!(
-            text.chars().count() <= crate::net::MAX_ERROR_BODY_BYTES + 16,
-            "the message stays near the cap, got {} chars",
-            text.chars().count()
-        );
-    }
-
-    /// m1: Esc breaks out of a stalled error body. This path had no cancel
-    /// watcher at all before, so a wedged 500 body swallowed the whole turn.
-    #[tokio::test]
-    async fn cancel_breaks_out_of_a_stalled_error_body() {
-        let base = stalling_error_server(4096).await;
-        let client = LlmClient::new(stub_config(base.clone()));
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        let response = client
-            .http
-            .post(format!("{base}/chat/completions"))
-            .timeout(crate::net::METADATA_TIMEOUT)
-            .send()
-            .await
-            .expect("the headers arrive before the stall");
-
-        let setter = {
-            let cancel = cancel.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                cancel.store(true, Ordering::Relaxed);
-            })
-        };
-
-        let text = tokio::time::timeout(
-            Duration::from_secs(5),
-            bounded_error_text(response, &cancel, crate::net::STREAM_IDLE_TIMEOUT),
-        )
-        .await
-        .expect("Esc must end the read, not the 300s idle bound");
-
-        setter.await.unwrap();
-        // The 4 KB that arrived before Esc is kept — a broken body is still a
-        // diagnosis — and it was not cut, so it carries no truncation marker.
-        assert!(
-            !text.ends_with("[truncated]"),
-            "what arrived before Esc is kept whole"
-        );
-        assert_eq!(text.len(), 4096);
-    }
-
-    /// m1 end to end: `fetch_models` takes the cancel flag and surfaces the
-    /// stalled body as an error instead of hanging the startup probe.
+    /// m1 end to end: `fetch_models` stays bounded and surfaces a stalled error
+    /// body as an error instead of hanging the startup probe, and the HTTP status
+    /// is named so a proxy's 502 is distinguishable from the model server's 500.
     #[tokio::test]
     async fn fetch_models_reports_a_stalled_error_body() {
         let base = stalling_error_server(2048).await;
@@ -2037,9 +1944,17 @@ mod tests {
             .expect("the probe must not hang past its bound");
 
         let error = result.expect_err("a 500 is an error, not a model list");
+        // The full chain, not just the outermost context: `to_string()` on an
+        // anyhow error hides the cause, and the cause is where the status lives.
+        let chain = error.chain().map(|e| e.to_string()).collect::<Vec<_>>().join(" | ");
+        assert!(!chain.is_empty(), "the failure is reported, not swallowed");
+        // Since scoville 0.1.0-alpha.3 the status is checked before the body is
+        // parsed, so a non-JSON error body still carries its status. Before that
+        // the body was parsed as JSON first and the 500 was lost, which is why
+        // this test only asserted that *a* failure surfaced.
         assert!(
-            error.to_string().contains("server error"),
-            "the status is named: {error}"
+            chain.contains("500"),
+            "the status must survive a non-JSON error body: {chain}"
         );
     }
 }

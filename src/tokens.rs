@@ -404,27 +404,6 @@ impl TokenCalibration {
     }
 }
 
-/// Pull a prompt-token count out of one SSE line.
-///
-/// Usage rides on a chunk that carries no content delta, and some servers only
-/// report it on the final chunk (or with `stream_options`). Reading it here,
-/// separately from the content-delta parser, means a usage-only chunk is not
-/// mistaken for "nothing arrived" and dropped.
-///
-/// `None` for anything that is not a `data:` line, for `[DONE]`, and for a
-/// chunk without a usable count — all of which are the normal case.
-pub fn parse_prompt_tokens_usage(line: &str) -> Option<usize> {
-    let data = line.strip_prefix("data:")?.trim();
-    if data == "[DONE]" || data.is_empty() {
-        return None;
-    }
-    let parsed = serde_json::from_str::<serde_json::Value>(data).ok()?;
-    // `usage` is a top-level field on OpenAI-compatible streams; a few servers
-    // nest it under the choice, so both are tried.
-    parse_prompt_tokens(&parsed["usage"])
-        .or_else(|| parse_prompt_tokens(&parsed["choices"][0]["usage"]))
-}
-
 /// Pull a prompt-token count out of a server-reported `usage` object.
 ///
 /// The field name differs across the OpenAI-compatible ecosystem, so every
@@ -686,57 +665,6 @@ mod tests {
         // 1 token * 1.5 = 1.5 -> 2.
         assert_eq!(calibration.apply(1), 2);
         assert_eq!(calibration.apply(0), 0);
-    }
-
-    /// Usage arrives on a chunk with no content delta. Reading it through the
-    /// content parser would drop it, so it gets its own reader.
-    #[test]
-    fn a_usage_only_chunk_yields_the_count() {
-        let line = r#"data: {"choices":[],"usage":{"prompt_tokens":4096,"completion_tokens":12}}"#;
-        assert_eq!(parse_prompt_tokens_usage(line), Some(4_096));
-    }
-
-    /// Some servers nest `usage` under the choice instead of at the top level.
-    #[test]
-    fn a_usage_object_nested_under_the_choice_is_found() {
-        let line = r#"data: {"choices":[{"delta":{"content":"hi"},"usage":{"input_tokens":777}}]}"#;
-        assert_eq!(parse_prompt_tokens_usage(line), Some(777));
-    }
-
-    /// A content chunk carries no usage and must not produce a count.
-    #[test]
-    fn a_content_chunk_carries_no_usage() {
-        let line = r#"data: {"choices":[{"delta":{"content":"hello"}}]}"#;
-        assert_eq!(parse_prompt_tokens_usage(line), None);
-    }
-
-    /// The non-`data` lines of an SSE stream (comments, `event:`, blank lines)
-    /// are ignored rather than erroring.
-    #[test]
-    fn non_data_sse_lines_are_ignored() {
-        for line in [
-            ": keep-alive",
-            "event: message",
-            "",
-            "data: [DONE]",
-            "data:",
-            "data: not json",
-        ] {
-            assert_eq!(parse_prompt_tokens_usage(line), None, "{line:?}");
-        }
-    }
-
-    /// Both `data: ` and `data:` (no space) are legal SSE, so both parse.
-    #[test]
-    fn the_optional_space_after_the_data_colon_is_accepted() {
-        assert_eq!(
-            parse_prompt_tokens_usage("data: {\"usage\":{\"prompt_tokens\":5}}"),
-            Some(5)
-        );
-        assert_eq!(
-            parse_prompt_tokens_usage("data:{\"usage\":{\"prompt_tokens\":6}}"),
-            Some(6)
-        );
     }
 
     #[test]

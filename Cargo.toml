@@ -9,9 +9,12 @@ description = "Ravyra's own standalone agent harness — a little Rust cottage o
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+# Scoville — the common AI-inference API we wrote together. `streaming` pulls in
+# `native-providers` (the reqwest-backed OpenAI-compatible provider) and the SSE
+# event stream, which is exactly the surface this harness consumes.
+scoville = { version = "0.1.0-alpha.3", features = ["streaming"] }
 ratatui = "0.29"
 crossterm = "0.28"
-reqwest = { version = "0.12", features = ["json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23"
