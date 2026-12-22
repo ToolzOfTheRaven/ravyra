@@ -526,14 +526,10 @@ impl Worker {
                 // instead of the next tool call or a real final answer. When we've
                 // already done tool work this turn, nudge the model to continue a
                 // few times so the user doesn't have to type "continue".
-                if tool_rounds > 0
-                    && looks_incomplete_reply(&visible)
-                    && self.nudge(&visible)?
-                {
+                if tool_rounds > 0 && looks_incomplete_reply(&visible) && self.nudge(&visible)? {
                     let _ = self.events.send(UiEvent::Note(format!(
                         "model paused mid-task; requesting continuation ({}/{})",
-                        self.nudge_count,
-                        MAX_MID_TASK_NUDGES
+                        self.nudge_count, MAX_MID_TASK_NUDGES
                     )));
                     continue;
                 }
@@ -1250,10 +1246,13 @@ mod tests {
             nudge_count: 0,
         };
 
-        tokio::time::timeout(std::time::Duration::from_secs(20), worker.run_turn("keep going"))
-            .await
-            .expect("the turn must end: an endless progress-update loop never returns")
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            worker.run_turn("keep going"),
+        )
+        .await
+        .expect("the turn must end: an endless progress-update loop never returns")
+        .unwrap();
 
         // Exactly the budget spent, then the progress update stands as the answer.
         assert_eq!(

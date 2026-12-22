@@ -317,10 +317,9 @@ impl LlmClient {
                 None => request.extra("reasoning_effort", json!(effort)),
             },
             ThinkingStyle::Nested => request.extra("reasoning", json!({ "effort": effort })),
-            ThinkingStyle::ChatTemplate => request.extra(
-                "chat_template_kwargs",
-                json!({ "enable_thinking": true }),
-            ),
+            ThinkingStyle::ChatTemplate => {
+                request.extra("chat_template_kwargs", json!({ "enable_thinking": true }))
+            }
         }
     }
 }
@@ -338,7 +337,9 @@ fn catalog_body(entries: &[Value]) -> Value {
 /// need different reactions from the user.
 fn map_scoville_error(err: scoville::Error) -> anyhow::Error {
     match err {
-        scoville::Error::Provider { status, message, .. } => {
+        scoville::Error::Provider {
+            status, message, ..
+        } => {
             let verdict = classify_status(status);
             anyhow::anyhow!(
                 "LLM server error {status} — {phrase}: {message}",
@@ -409,7 +410,9 @@ fn content_from_value(content: &Value) -> Content {
                     }),
                     // No OpenAI-native slot for this shape: keep the payload so
                     // it is degraded, not dropped.
-                    _ => out.push(ContentPart::Json { value: part.clone() }),
+                    _ => out.push(ContentPart::Json {
+                        value: part.clone(),
+                    }),
                 }
             }
             Content::Parts(out)
@@ -422,11 +425,7 @@ fn content_from_value(content: &Value) -> Content {
 }
 
 /// Open the reasoning span on first thought, closing any previous one.
-fn open_reasoning<F: FnMut(&str)>(
-    full: &mut String,
-    reasoning_open: &mut bool,
-    on_delta: &mut F,
-) {
+fn open_reasoning<F: FnMut(&str)>(full: &mut String, reasoning_open: &mut bool, on_delta: &mut F) {
     if *reasoning_open {
         return;
     }
@@ -437,11 +436,7 @@ fn open_reasoning<F: FnMut(&str)>(
 }
 
 /// Close the reasoning span when the answer starts.
-fn close_reasoning<F: FnMut(&str)>(
-    full: &mut String,
-    reasoning_open: &mut bool,
-    on_delta: &mut F,
-) {
+fn close_reasoning<F: FnMut(&str)>(full: &mut String, reasoning_open: &mut bool, on_delta: &mut F) {
     if !*reasoning_open {
         return;
     }
@@ -1180,13 +1175,13 @@ fn json_object_in(text: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use super::MAX_REDIRECTS;
     use super::{
         close_reasoning, extract_tool_call, human_size, json_object_in, message_from_value,
-        open_reasoning, parse_context_window, parse_model_supports_images,
-        salvage_live_tool_call, split_tool_block, text_without_tool_call, tool_args_summary_of,
-        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN,
+        open_reasoning, parse_context_window, parse_model_supports_images, salvage_live_tool_call,
+        split_tool_block, text_without_tool_call, tool_args_summary_of, Config, LlmClient,
+        WRAPPER_CLOSE, WRAPPER_OPEN,
     };
-    use super::MAX_REDIRECTS;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1220,7 +1215,9 @@ mod tests {
         let mut full = String::new();
         let mut open = false;
         let mut streamed = String::new();
-        close_reasoning(&mut full, &mut open, &mut |piece: &str| streamed.push_str(piece));
+        close_reasoning(&mut full, &mut open, &mut |piece: &str| {
+            streamed.push_str(piece)
+        });
         assert_eq!(full, "");
         assert_eq!(streamed, "");
     }
@@ -1760,7 +1757,10 @@ mod tests {
     fn the_default_thinking_style_sends_no_reasoning_field() {
         let client = thinking_client(crate::models::ThinkingMode::ExtraHigh, Default::default());
         let request = client.build_request(&[]);
-        assert!(request.reasoning.is_none(), "the default style sets no effort");
+        assert!(
+            request.reasoning.is_none(),
+            "the default style sets no effort"
+        );
         assert!(
             request.extra.is_empty(),
             "the default style sends nothing: {:?}",
@@ -1787,7 +1787,10 @@ mod tests {
     /// transport detail and never silently changes the model's reasoning level.
     #[test]
     fn each_style_carries_the_selected_effort() {
-        let openai = thinking_client(crate::models::ThinkingMode::Medium, crate::models::ThinkingStyle::OpenAi);
+        let openai = thinking_client(
+            crate::models::ThinkingMode::Medium,
+            crate::models::ThinkingStyle::OpenAi,
+        );
         let request = openai.build_request(&[]);
         assert_eq!(
             request
@@ -1797,11 +1800,20 @@ mod tests {
             Some("medium".to_string())
         );
 
-        let nested = thinking_client(crate::models::ThinkingMode::Low, crate::models::ThinkingStyle::Nested);
+        let nested = thinking_client(
+            crate::models::ThinkingMode::Low,
+            crate::models::ThinkingStyle::Nested,
+        );
         let request = nested.build_request(&[]);
-        assert_eq!(request.extra.get("reasoning"), Some(&json!({"effort": "low"})));
+        assert_eq!(
+            request.extra.get("reasoning"),
+            Some(&json!({"effort": "low"}))
+        );
 
-        let template = thinking_client(crate::models::ThinkingMode::High, crate::models::ThinkingStyle::ChatTemplate);
+        let template = thinking_client(
+            crate::models::ThinkingMode::High,
+            crate::models::ThinkingStyle::ChatTemplate,
+        );
         let request = template.build_request(&[]);
         assert_eq!(
             request.extra.get("chat_template_kwargs"),
@@ -1828,7 +1840,10 @@ mod tests {
     #[test]
     fn message_conversion_keeps_text_and_vision_payloads() {
         let plain = message_from_value(&json!({"role": "user", "content": "hi"}));
-        assert_eq!(serde_json::to_string(&plain).unwrap().matches("hi").count(), 1);
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap().matches("hi").count(),
+            1
+        );
 
         let vision = message_from_value(&json!({
             "role": "user",
@@ -1952,7 +1967,11 @@ mod tests {
         let error = result.expect_err("a 500 is an error, not a model list");
         // The full chain, not just the outermost context: `to_string()` on an
         // anyhow error hides the cause, and the cause is where the status lives.
-        let chain = error.chain().map(|e| e.to_string()).collect::<Vec<_>>().join(" | ");
+        let chain = error
+            .chain()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
         assert!(!chain.is_empty(), "the failure is reported, not swallowed");
         // Since scoville 0.1.0-alpha.3 the status is checked before the body is
         // parsed, so a non-JSON error body still carries its status. Before that
