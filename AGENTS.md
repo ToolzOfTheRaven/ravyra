@@ -154,6 +154,8 @@ src/
     internet.rs    Tor bootstrap + the online/offline decision
     diff.rs        Old/new edit previews (neutral `EditPreview`; resolves
                    paths through `ToolContext::resolve_file_path`)
+    auth.rs        Credential status + the vendor login flow (/auth /login /logout)
+    doctor.rs      Endpoint, local-backend and vendor-CLI probes (/doctor)
     attach.rs      @path parsing and image attachment resolution
     vision.rs      Image payloads, MIME sniffing, multimodal messages
     summarize.rs   Short human-readable tool result descriptions
@@ -371,9 +373,25 @@ and the worker's compaction policy share the one resolved value. Don't
 hardcode the fallback back in as the default path.
 
 **Slash commands** (`tui/app/commands.rs`): `/help`, `/clear`, `/model`,
-`/persona`, `/plan on|off|status`, `/sessions`, `/themes`, `/quit`.
-`/sessions` also answers to `/session` and `/resume`; `/themes` to `/theme`.
-Everything else typed with a leading `/` goes to the model.
+`/persona`, `/plan on|off|status`, `/sessions`, `/themes`, `/auth`, `/login`,
+`/logout`, `/doctor`, `/quit`.
+Aliases: `/sessions` → `/session` `/resume`; `/themes` → `/theme`; `/auth` →
+`/status` `/whoami`; `/login` → `/signin`; `/logout` → `/signout`; `/doctor` →
+`/health` `/diagnose`. Everything else typed with a leading `/` goes to the model.
+
+`/auth`, `/login`, `/logout` and `/doctor` forward to the worker instead of
+answering locally, because each blocks on something outside the process — a
+vendor CLI, a credential poll, a network probe. `/auth` reports the credential
+state and where it came from (api key, env var, the vendor CLI's own store), so
+an expired subscription stops reading like a broken endpoint. `/doctor` checks
+all three things a turn needs at once: the configured endpoint answering, the
+well-known local backends (llama.cpp, Ollama, LM Studio, vLLM, Strata) on their
+default ports, and the vendor CLI when the active provider shells out to one.
+A failed turn names one of those three and leaves the other two to be guessed
+at; this checks them together. The endpoint probe uses a fresh cancel flag — a
+flag left set by an interrupted turn would report the endpoint as unreachable
+without ever asking it, which is the one command you reach for when something
+is already broken.
 
 ## Tool ergonomics (core-tool design rules)
 
@@ -836,5 +854,6 @@ workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
 the `journal` tool, the `sound` tool (synthesis, mix, sequence, cochleagram
 analysis), the `internet` video action over a SOCKS relay, multi-provider
 inference (local OpenAI-compatible, Anthropic, OpenRouter, Copilot), the
-843-test inline suite, and the layered compaction pipeline with the 10-section
-anchored summary.
+provider auth commands (`/auth` `/login` `/logout`) and the `/doctor` probes,
+the 872-test inline suite, and the layered compaction pipeline with the
+10-section anchored summary.

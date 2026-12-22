@@ -19,11 +19,36 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/persona", "edit your profile and ravyra's persona"),
     ("/plan", "PLAN.md planning mode: on | off | status"),
     ("/sessions", "restore a session for this folder"),
+    ("/auth", "show the active provider's sign-in state"),
+    (
+        "/login",
+        "sign in to the active provider (CLI or device flow)",
+    ),
+    ("/logout", "clear the active provider's credentials"),
+    (
+        "/doctor",
+        "probe the endpoint, local backends and vendor CLI",
+    ),
     ("/themes", "open the color theme picker dialog"),
     ("/quit", "leave the harness"),
 ];
 
-const HELP_TEXT: &str = "commands: /help /clear /model /persona /plan /sessions /themes /quit\n\
+const HELP_TEXT: &str =
+    "commands: /help /clear /model /persona /plan /sessions /auth /login /logout /doctor /themes /quit\n\
+auth:    /auth shows the active provider's credential state (signed in, expired,\n\
+         logged out) and where the credential came from - api key, env var, or the\n\
+         vendor CLI's own store. An expired subscription stops looking like a\n\
+         broken endpoint.\n\
+         /login runs that provider's sign-in: it launches the vendor CLI (claude\n\
+         auth login, copilot) or prints a device-code URL to open in a browser.\n\
+         Esc abandons the flow. /logout clears the stored credentials.\n\
+         Both act on the provider selected in /model - switch provider first if\n\
+         you want to sign in somewhere else.\n\
+doctor:  /doctor probes all three things a turn needs, at once: the configured\n\
+         endpoint answering, the well-known local backends (llama.cpp, Ollama,\n\
+         LM Studio, vLLM, Strata) on their default ports, and the vendor CLI when\n\
+         the active provider shells out to one. A failed turn names one of these\n\
+         and leaves the other two to be guessed at; this checks them together.\n\
 model:   /model thinking <off|low|medium|high|extra_high> sets the reasoning level;\n\
          /model style <none|openai|nested|chat_template> sets the request shape the\n\
          endpoint expects. One shape per request - `none` sends no reasoning field,\n\
@@ -196,6 +221,30 @@ impl App {
                     crate::tui::dialogs::persona::PersonaForm::new(&stored),
                 ));
                 Some(InputAction::None)
+            }
+            "/auth" | "/status" | "/whoami" => {
+                self.transcript
+                    .push(TranscriptItem::Note("checking sign-in state…".to_string()));
+                Some(InputAction::AuthStatus)
+            }
+            "/login" | "/signin" => {
+                // No note here on purpose: the worker announces the flow with
+                // its own "Esc to abandon" line, and a second one would just
+                // duplicate it in the transcript.
+                Some(InputAction::Login)
+            }
+            "/logout" | "/signout" => {
+                self.transcript
+                    .push(TranscriptItem::Note("clearing credentials…".to_string()));
+                Some(InputAction::Logout)
+            }
+            "/doctor" | "/health" | "/diagnose" => {
+                // The worker's report is the answer; this line only says the
+                // probes are in flight, since they take a few seconds.
+                self.transcript.push(TranscriptItem::Note(
+                    "probing endpoint and local backends…".to_string(),
+                ));
+                Some(InputAction::Doctor)
             }
             "/themes" | "/theme" => {
                 if arg.is_empty() {
@@ -396,6 +445,7 @@ mod tests {
     use crate::tui::chrome::theme::THEME_TEST_LOCK;
     use std::path::PathBuf;
 
+    use super::{HELP_TEXT, SLASH_COMMANDS};
     use crate::tui::app::model::{InputAction, TranscriptItem};
     use crate::tui::chrome::theme;
     use crate::tui::dialogs::settings;
@@ -523,6 +573,120 @@ mod tests {
                 assert!(error.contains("usage: /plan"), "error: {error}");
             }
             _other => panic!("expected an error, got something else"),
+        }
+    }
+
+    /// A bare app for auth command-dispatch tests.
+    fn auth_app(name: &str) -> App {
+        App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home(name),
+            None,
+        )
+    }
+
+    #[test]
+    fn auth_commands_reach_the_worker() {
+        let mut app = auth_app("auth-dispatch");
+        assert!(matches!(
+            app.run_command("/auth"),
+            Some(InputAction::AuthStatus)
+        ));
+        assert!(matches!(
+            app.run_command("/login"),
+            Some(InputAction::Login)
+        ));
+        assert!(matches!(
+            app.run_command("/logout"),
+            Some(InputAction::Logout)
+        ));
+    }
+
+    #[test]
+    fn auth_aliases_reach_the_same_action() {
+        let mut app = auth_app("auth-aliases");
+        for alias in ["/status", "/whoami"] {
+            assert!(
+                matches!(app.run_command(alias), Some(InputAction::AuthStatus)),
+                "{alias} must report auth status"
+            );
+        }
+        assert!(matches!(
+            app.run_command("/signin"),
+            Some(InputAction::Login)
+        ));
+        assert!(matches!(
+            app.run_command("/signout"),
+            Some(InputAction::Logout)
+        ));
+    }
+
+    #[test]
+    fn auth_status_announces_itself_before_the_worker_answers() {
+        let mut app = auth_app("auth-note");
+        app.run_command("/auth");
+        match app.transcript.last() {
+            Some(TranscriptItem::Note(note)) => {
+                assert!(note.contains("checking sign-in"), "note: {note}");
+            }
+            _other => panic!("expected a note, got something else"),
+        }
+    }
+
+    #[test]
+    fn login_does_not_duplicate_the_workers_announcement() {
+        let mut app = auth_app("login-no-note");
+        app.run_command("/login");
+        // The worker sends "starting login — Esc to abandon"; a second line
+        // here would just repeat it in the transcript.
+        assert!(
+            !matches!(app.transcript.last(), Some(TranscriptItem::Note(_))),
+            "/login must not push its own note"
+        );
+    }
+
+    #[test]
+    fn auth_commands_are_discoverable_in_palette_and_help() {
+        for command in ["/auth", "/login", "/logout", "/doctor"] {
+            assert!(
+                SLASH_COMMANDS.iter().any(|(name, _)| *name == command),
+                "{command} must appear in the palette"
+            );
+            assert!(
+                HELP_TEXT.contains(command),
+                "{command} must appear in /help"
+            );
+        }
+    }
+
+    /// `/doctor` reaches the worker, and its aliases do the same: the probes are
+    /// network calls, so they cannot run on the TUI thread.
+    #[test]
+    fn doctor_command_and_aliases_reach_the_worker() {
+        let mut app = auth_app("doctor-dispatch");
+        for command in ["/doctor", "/health", "/diagnose"] {
+            assert!(
+                matches!(app.run_command(command), Some(InputAction::Doctor)),
+                "{command} must forward to the worker"
+            );
+        }
+    }
+
+    /// The probes take a few seconds, so the transcript says something started.
+    /// Unlike `/login`, which stays silent because the worker announces its own
+    /// flow.
+    #[test]
+    fn doctor_announces_itself_before_the_worker_answers() {
+        let mut app = auth_app("doctor-note");
+        app.run_command("/doctor");
+        match app.transcript.last() {
+            Some(TranscriptItem::Note(note)) => {
+                assert!(note.contains("probing"), "note: {note}");
+            }
+            _other => panic!("expected a note, got something else"),
         }
     }
 }

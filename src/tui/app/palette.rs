@@ -113,6 +113,22 @@ mod tests {
     use crate::tui::app::commands::SLASH_COMMANDS;
     use crate::tui::app::model::InputAction;
     use crate::tui::dialogs::settings;
+
+    /// Position of `name` in the palette's ordering.
+    ///
+    /// Derived rather than written down: with an empty query the palette sorts
+    /// purely alphabetically, so every added command shifts every index. A
+    /// literal here breaks on the next addition — which is exactly what /auth
+    /// did to both of these tests.
+    fn palette_index(name: &str) -> usize {
+        let mut names: Vec<&str> = SLASH_COMMANDS.iter().map(|(n, _)| *n).collect();
+        names.sort();
+        names
+            .iter()
+            .position(|n| *n == name)
+            .expect("command must be listed in the palette")
+    }
+
     #[test]
     fn slash_palette_enter_runs_highlighted_command() {
         let mut app = palette_app("palette-enter");
@@ -120,10 +136,11 @@ mod tests {
         app.cursor = 1;
         assert_eq!(app.palette_candidates().len(), SLASH_COMMANDS.len());
 
-        // Alphabetized: /clear → /help → /model
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Down));
-        assert_eq!(app.palette_sel, 2);
+        let target = palette_index("/model");
+        for _ in 0..target {
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(app.palette_sel, target);
 
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)),
@@ -169,11 +186,11 @@ mod tests {
         let mut app = palette_app("palette-tab");
         app.input = "/".to_string();
         app.cursor = 1;
-        // Alphabetized: /clear, /help, /model, /persona, /plan, /quit, /sessions, /themes.
-        for _ in 0..7 {
+        let target = palette_index("/themes");
+        for _ in 0..target {
             app.handle_key(key(KeyCode::Down));
         }
-        assert_eq!(app.palette_sel, 7); // /themes
+        assert_eq!(app.palette_sel, target);
 
         assert!(matches!(
             app.handle_key(key(KeyCode::Tab)),
