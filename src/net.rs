@@ -1,12 +1,19 @@
 //! Shared HTTP policy for the two transports the harness speaks.
 //!
-//! M12: ravyra keeps two HTTP stacks on purpose. `reqwest` serves the
-//! OpenAI-compatible model endpoint (`/models`, `/chat/completions`), while the
-//! `internet` tool hand-rolls HTTP/1.1 over Arti `DataStream`s — an Arti stream
-//! is not a reqwest transport, so the two cannot be merged into one client.
-//! What *can* be shared is the policy, and that is what this module is for:
-//! redirect budget, status verdicts, timeouts and body caps live here, so a
-//! change to one stack cannot silently leave the other behind.
+//! M12: ravyra keeps two HTTP stacks on purpose. The `internet` tool
+//! hand-rolls HTTP/1.1 over Arti `DataStream`s — an Arti stream is not a
+//! reqwest transport, so it cannot be merged into an ordinary client. What *can*
+//! be shared is the policy, and that is what this module is for: status
+//! verdicts, timeouts and body caps live here, so a change to one stack cannot
+//! silently leave the other behind.
+//!
+//! The model endpoint no longer belongs to this module — it is served by
+//! `scoville`, which builds its own reqwest client. Since scoville 0.1.0-alpha.3
+//! that client bounds the connect phase (10s), checks the HTTP status before
+//! parsing an error body, and caps that body at 64 KiB. What it does *not*
+//! apply is a redirect budget, so [`MAX_REDIRECTS`] stays the harness's rule
+//! for the Tor stack alone; the constants scoville now owns are removed from
+//! here rather than left behind as dead code implying otherwise.
 //!
 //! The TLS trust decisions deliberately stay separate: the model endpoint is
 //! usually plain HTTP to a local server, while `internet` verifies against the
@@ -17,17 +24,12 @@ use std::time::Duration;
 
 /// Hard cap on redirects followed before a request fails loudly.
 ///
-/// One number for both stacks. reqwest's own default is 10, which is a
-/// different budget from the Tor stack's — the same URL used to be followed
-/// further on one transport than the other, so a looping redirect looked like
-/// "works" or "gives up" depending on which stack happened to ask.
+/// This bounds the Tor stack only. The model endpoint goes through scoville,
+/// whose reqwest client sets no redirect policy at all, so it follows reqwest's
+/// default of 10. The two stacks therefore still disagree: the same looping URL
+/// is refused here as "gives up" and kept following there as "works". Closing
+/// that gap needs a redirect policy in scoville, which it does not expose.
 pub const MAX_REDIRECTS: usize = 5;
-
-/// Bound on the TCP/TLS connect phase to the model server.
-///
-/// An unreachable server must fail fast instead of hanging the turn; the
-/// header wait and inter-chunk silence get their own bounds below.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on waiting for response headers after the request is sent.
 ///
@@ -48,13 +50,6 @@ pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// These are advisory: a slow or absent server must not stall startup, so they
 /// get one short shared budget instead of a private constant per probe.
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Cap on an error body read from the model server.
-///
-/// Some servers answer a 4xx/5xx with a multi-megabyte HTML page or a stack
-/// trace. The message is for a human, so anything past this is truncated
-/// rather than pulled into the transcript.
-pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// A response head larger than this is hostile or broken — refuse to parse it.
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -199,12 +194,13 @@ mod tests {
         assert_eq!(MAX_REDIRECTS, 5);
     }
 
-    /// Timeouts must stay ordered: connect < headers < stream silence, or the
-    /// outer bound fires before the inner one and the message misattributes the
-    /// stall.
+    /// Timeouts must stay ordered: headers < stream silence, or the outer bound
+    /// fires before the inner one and the message misattributes the stall.
+    ///
+    /// The connect phase is no longer bounded here: scoville's provider sets its
+    /// own 10s connect timeout, tighter than every bound in this module.
     #[test]
-    fn the_timeouts_are_ordered_from_connect_to_stream_silence() {
-        assert!(CONNECT_TIMEOUT < RESPONSE_HEADER_TIMEOUT);
+    fn the_timeouts_are_ordered_from_headers_to_stream_silence() {
         assert!(RESPONSE_HEADER_TIMEOUT < STREAM_IDLE_TIMEOUT);
         assert!(METADATA_TIMEOUT < RESPONSE_HEADER_TIMEOUT);
     }
