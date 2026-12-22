@@ -2050,6 +2050,8 @@ mod tests {
             model_supports_images: false,
             vision_probe: None,
             token_profile: Default::default(),
+            provider: Default::default(),
+            api_key: None,
             workdir: std::env::temp_dir(),
             home: std::env::temp_dir(),
             initial_message: None,

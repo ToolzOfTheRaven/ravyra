@@ -24,17 +24,33 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Cli {
-    /// Base URL of the OpenAI-compatible LLM server
-    #[arg(
-        long,
-        env = "RAVYRA_BASE_URL",
-        default_value = "http://127.0.0.1:8080/v1"
-    )]
-    base_url: String,
+    /// Base URL of the inference endpoint.
+    ///
+    /// Omit it to use the default endpoint of the selected `--provider`
+    /// (`http://127.0.0.1:8080/v1` locally, the vendor URL when hosted).
+    // Optional, not defaulted: a `String` field without `default_value` is a
+    // *required* argument to clap, and an absent one has to stay distinguishable
+    // from "the user typed the default" so `models.yaml` can still win. The
+    // rationale is a comment, not doc text — this reaches `--help`, and a user
+    // reading it wants the behaviour, not the clap mechanics.
+    #[arg(long, env = "RAVYRA_BASE_URL", value_name = "URL")]
+    base_url: Option<String>,
 
     /// Model id served by the backend
     #[arg(long, env = "RAVYRA_MODEL", default_value = "qwen4-35b-a3b-ud-iq4_xs")]
     model: String,
+
+    /// Inference provider: openai_compatible | anthropic | openrouter | copilot
+    #[arg(long, env = "RAVYRA_PROVIDER", value_name = "PROVIDER")]
+    provider: Option<String>,
+
+    /// API key for a hosted provider.
+    ///
+    /// Prefer the vendor's own variable (`ANTHROPIC_API_KEY`,
+    /// `OPENROUTER_API_KEY`, `GH_TOKEN`) — those are read automatically, and
+    /// this flag would otherwise end up in your shell history.
+    #[arg(long, env = "RAVYRA_API_KEY", value_name = "KEY")]
+    api_key: Option<String>,
 
     /// Working directory the agent operates in
     #[arg(long, default_value = ".")]
