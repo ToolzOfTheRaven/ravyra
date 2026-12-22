@@ -1,9 +1,9 @@
 //! The `draw_picture` tool: a persistent raster studio the model can paint op by op.
 //!
-//! This is a Rust port of Pixy's pi-agent `draw_picture` extension. The raster
+//! This is a Rust port of Ravyra's pi-agent `draw_picture` extension. The raster
 //! engine lives in [`raster`], colors/palettes/font in [`color`], and the
 //! 37-action dispatcher plus undo/persistence in [`store`]. One canvas is kept
-//! per Pixy home directory and survives restarts; `batch` is the intended way
+//! per Ravyra home directory and survives restarts; `batch` is the intended way
 //! to build a detailed picture in a handful of tool calls.
 
 pub mod color;
@@ -39,7 +39,7 @@ Plants: one master axis curve first, then grow branches along it. Plants are asy
 
 /// Lazily load the drawing studio and run one draw action.
 ///
-/// The returned object follows Pixy's tool-result contract: `output` holds the
+/// The returned object follows Ravyra's tool-result contract: `output` holds the
 /// model-visible text, `details` holds compact structured facts, and `image`
 /// (when present) is a base64 PNG that the agent turns into an `image_url`
 /// part — it is deliberately never part of `output` so it cannot leak into the
@@ -235,7 +235,7 @@ pub fn schema() -> Value {
     json!({
         "tool": "draw_picture",
         "description": format!(
-            "Paint a persistent RGBA raster canvas op by op — shapes (incl. round_rect/arc), gradients, textures (incl. spray), sprites, text, effects (incl. vignette), transforms (incl. resize/crop/import), color picking, undo/redo and PNG export. Use it for ANY drawing or painting request, not just pixel art. Start with action=new and choose width/height yourself to fit the subject (32-64 icon, 64-128 sprite, 256-512 scene, up to 1024 for detail). Then build the picture in a few LARGE batch calls: background/block-in → detail → view → corrective batch → save. batch applies up to 500 actions in one call with one undo step; it is the cheapest way to get high detail. Coordinates: origin top-left, x right, y down. Colors: hex (#rgb/#rrggbb/#rrggbbaa), a name (red, skin, transparent...), or a palette key. view attaches a PNG when the model supports images; otherwise use save. status/inspect report layout and colors. Errors name the violated rule and the exact fix. The canvas persists across sessions in ~/.pixy.{ART_RULES}"
+            "Paint a persistent RGBA raster canvas op by op — shapes (incl. round_rect/arc), gradients, textures (incl. spray), sprites, text, effects (incl. vignette), transforms (incl. resize/crop/import), color picking, undo/redo and PNG export. Use it for ANY drawing or painting request, not just pixel art. Start with action=new and choose width/height yourself to fit the subject (32-64 icon, 64-128 sprite, 256-512 scene, up to 1024 for detail). Then build the picture in a few LARGE batch calls: background/block-in → detail → view → corrective batch → save. batch applies up to 500 actions in one call with one undo step; it is the cheapest way to get high detail. Coordinates: origin top-left, x right, y down. Colors: hex (#rgb/#rrggbb/#rrggbbaa), a name (red, skin, transparent...), or a palette key. view attaches a PNG when the model supports images; otherwise use save. status/inspect report layout and colors. Errors name the violated rule and the exact fix. The canvas persists across sessions in ~/.ravyra.{ART_RULES}"
         ),
         "parameters": parameters,
     })

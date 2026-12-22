@@ -1,5 +1,5 @@
-//! Persistent personas, stored as `persona.yaml` in the pixy home dir
-//! (default `~/.pixy`). Holds the user profile and Pixy's own persona; both
+//! Persistent personas, stored as `persona.yaml` in the ravyra home dir
+//! (default `~/.ravyra`). Holds the user profile and Ravyra's own persona; both
 //! are woven into the system prompt. Pure appearance config lives in
 //! `settings.yaml` instead — see `settings.rs`.
 
@@ -8,19 +8,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Name of the persona file inside the pixy home dir.
+/// Name of the persona file inside the ravyra home dir.
 pub const PERSONA_FILE: &str = "persona.yaml";
 
 /// Fallback user name when nothing is stored yet (one-shot mode never shows
 /// the first-run dialog, so it needs *something* to interpolate).
 pub const DEFAULT_USER_NAME: &str = "friend";
 
-/// The two personas that make up a Pixy installation. Every field is
+/// The two personas that make up a Ravyra installation. Every field is
 /// optional so older persona files keep loading; unset fields are omitted
 /// from the YAML and skipped in the system prompt.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Persona {
-    /// Name of the user Pixy talks to; interpolated into the system prompt.
+    /// Name of the user Ravyra talks to; interpolated into the system prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_name: Option<String>,
     /// Age of the user, if known.
@@ -35,44 +35,44 @@ pub struct Persona {
     /// What the user does (job / craft).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_occupation: Option<String>,
-    /// Things the user loves — fuel for Pixy's curiosity.
+    /// Things the user loves — fuel for Ravyra's curiosity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_interests: Option<String>,
-    /// Pixy's own configurable persona (age, gender, …). Unset fields fall
+    /// Ravyra's own configurable persona (age, gender, …). Unset fields fall
     /// back to [`default_profile`], filled by [`Persona::resolved_profile`].
     #[serde(default)]
-    pub pixy: PixyProfile,
+    pub ravyra: RavyraProfile,
     /// Set once the persona form has been completed, so it does not
     /// reappear on every start.
     #[serde(default, skip_serializing_if = "is_false")]
     pub setup_done: bool,
 }
 
-/// Pixy's configurable persona. Every field is optional; an unset or blank
+/// Ravyra's configurable persona. Every field is optional; an unset or blank
 /// trait falls back to [`default_profile`], so a partial configuration still
 /// renders a complete identity. A configured field always wins — the default
 /// is a fallback, never a second source of truth.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PixyProfile {
-    /// Pixy's age.
+pub struct RavyraProfile {
+    /// Ravyra's age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age: Option<u8>,
-    /// Pixy's gender (free-form label from the persona form).
+    /// Ravyra's gender (free-form label from the persona form).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gender: Option<String>,
-    /// Where Pixy is from.
+    /// Where Ravyra is from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
-    /// Things Pixy loves.
+    /// Things Ravyra loves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interests: Option<String>,
-    /// How Pixy behaves (free-form trait description).
+    /// How Ravyra behaves (free-form trait description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<String>,
-    /// How Pixy looks (free-form appearance description).
+    /// How Ravyra looks (free-form appearance description).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<String>,
-    /// What Pixy wants — her own desires, in her own words.
+    /// What Ravyra wants — her own desires, in her own words.
     ///
     /// Every other field describes *what she is*; this one says *what she
     /// reaches for*. Without it the prompt can only pin how she sounds and
@@ -92,8 +92,8 @@ pub struct PixyProfile {
 /// `Persona::default().save()` must keep writing an empty file, because a
 /// saved full profile would make "never configured" indistinguishable from
 /// "configured as this".
-pub fn default_profile() -> PixyProfile {
-    PixyProfile {
+pub fn default_profile() -> RavyraProfile {
+    RavyraProfile {
         age: Some(22),
         gender: Some("female".to_string()),
         location: Some("China".to_string()),
@@ -130,10 +130,10 @@ impl Persona {
     /// Filling gaps rather than replacing the profile is what keeps a partial
     /// configuration working — a user who sets only `age` still gets a complete
     /// identity instead of a half-specified one.
-    pub fn resolved_profile(&self) -> PixyProfile {
-        let configured = &self.pixy;
+    pub fn resolved_profile(&self) -> RavyraProfile {
+        let configured = &self.ravyra;
         let defaults = &default_profile();
-        PixyProfile {
+        RavyraProfile {
             age: configured.age.or(defaults.age),
             gender: or_default(configured.gender.as_deref(), defaults.gender.as_deref())
                 .map(str::to_string),
@@ -157,13 +157,13 @@ impl Persona {
     }
 }
 
-/// Absolute path of the persona file for a given pixy home dir.
+/// Absolute path of the persona file for a given ravyra home dir.
 pub fn persona_path(home: &Path) -> PathBuf {
     home.join(PERSONA_FILE)
 }
 
 impl Persona {
-    /// Load personas from the pixy home dir. A missing file is not an error —
+    /// Load personas from the ravyra home dir. A missing file is not an error —
     /// it simply yields defaults (first-run state).
     pub fn load(home: &Path) -> Result<Self> {
         let path = persona_path(home);
@@ -177,7 +177,7 @@ impl Persona {
         Ok(persona)
     }
 
-    /// Write personas to the pixy home dir as YAML (parents are created by
+    /// Write personas to the ravyra home dir as YAML (parents are created by
     /// `Config::from_cli`, so we assume the dir exists).
     pub fn save(&self, home: &Path) -> Result<()> {
         let path = persona_path(home);
@@ -202,7 +202,7 @@ mod tests {
     use super::*;
 
     fn temp_home(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pixy-persona-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-persona-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -267,11 +267,11 @@ mod tests {
     }
 
     #[test]
-    fn pixy_profile_roundtrips() {
-        let dir = temp_home("pixy");
+    fn ravyra_profile_roundtrips() {
+        let dir = temp_home("ravyra");
         let persona = Persona {
             user_name: Some("Alex".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 age: Some(22),
                 gender: Some("female".to_string()),
                 location: Some("Testville".to_string()),
@@ -285,7 +285,7 @@ mod tests {
         };
         persona.save(&dir).unwrap();
         let loaded = Persona::load(&dir).unwrap();
-        assert_eq!(loaded.pixy, persona.pixy);
+        assert_eq!(loaded.ravyra, persona.ravyra);
         assert!(loaded.setup_done);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -297,7 +297,7 @@ mod tests {
         let loaded = Persona::load(&dir).unwrap();
         assert_eq!(loaded.user_name.as_deref(), Some("Alex"));
         assert_eq!(loaded.user_age, None);
-        assert_eq!(loaded.pixy, PixyProfile::default());
+        assert_eq!(loaded.ravyra, RavyraProfile::default());
         assert!(!loaded.setup_done);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -311,12 +311,12 @@ mod tests {
         let dir = temp_home("removed-fields");
         std::fs::write(
             persona_path(&dir),
-            "user_name: Mike\npixy:\n  age: 22\n  behavior: flirty\n  voice_examples:\n    - \"old sample\"\nsetup_done: true\n",
+            "user_name: Mike\nravyra:\n  age: 22\n  behavior: flirty\n  voice_examples:\n    - \"old sample\"\nsetup_done: true\n",
         )
         .unwrap();
         let loaded = Persona::load(&dir).unwrap();
         assert_eq!(loaded.user_name.as_deref(), Some("Mike"));
-        assert_eq!(loaded.pixy.age, Some(22));
+        assert_eq!(loaded.ravyra.age, Some(22));
         assert!(loaded.setup_done, "the rest of the file survives");
         std::fs::remove_dir_all(&dir).unwrap();
     }

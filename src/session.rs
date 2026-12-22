@@ -1,6 +1,6 @@
 //! JSONL session persistence, scoped to a working directory.
 //!
-//! Every session lives in `<pixy-home>/sessions/session-<unix-ts>.jsonl`.
+//! Every session lives in `<ravyra-home>/sessions/session-<unix-ts>.jsonl`.
 //! The first line is a metadata record carrying the canonical working
 //! directory, so the `/sessions` picker can show only the conversations that
 //! belong to the folder the harness was launched from. Every following line
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 
-/// Subdirectory of the pixy home that holds *all* sessions.
+/// Subdirectory of the ravyra home that holds *all* sessions.
 pub const SESSIONS_DIR: &str = "sessions";
 
 /// Discriminator of the metadata record written as the first line.
@@ -388,7 +388,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("pixy-session-{tag}-{nanos}"));
+        let path = std::env::temp_dir().join(format!("ravyra-session-{tag}-{nanos}"));
         std::fs::create_dir_all(&path).unwrap();
         path
     }

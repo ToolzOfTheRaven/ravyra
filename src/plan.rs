@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn load_reports_missing_file_as_none() {
-        let dir = std::env::temp_dir().join(format!("pixy-plan-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-plan-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         assert!(load(&dir).expect("load missing").is_none());
         std::fs::write(dir.join(PLAN_FILE), "- [ ] x").expect("write plan");

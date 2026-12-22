@@ -32,7 +32,7 @@ pub struct Config {
     pub settings: Settings,
     /// Durable personas referenced in the system prompt (persona.yaml).
     pub persona: Persona,
-    /// Explicit offline override (`--no-internet` / `PIXY_OFFLINE`): skip the
+    /// Explicit offline override (`--no-internet` / `RAVYRA_OFFLINE`): skip the
     /// reachability probe and the Tor bootstrap entirely.
     pub offline: bool,
 }
@@ -42,7 +42,7 @@ pub struct Config {
 /// Comparing a parsed value against the built-in default cannot tell those two
 /// apart, so a user who explicitly passes the default endpoint would silently
 /// receive the saved `models.yaml` value instead. clap records the origin, so
-/// ask clap. This also folds away the manual `PIXY_BASE_URL`/`PIXY_MODEL`
+/// ask clap. This also folds away the manual `RAVYRA_BASE_URL`/`RAVYRA_MODEL`
 /// probes: an env var already arrives as clap's `EnvVariable` source.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ArgSources {
@@ -91,7 +91,7 @@ fn resolve_endpoint(
 impl Config {
     pub fn from_cli(cli: super::Cli, sources: ArgSources) -> Result<Self> {
         let home = expand_tilde(&cli.home).context("resolving home directory")?;
-        std::fs::create_dir_all(&home).context("creating pixy home directory")?;
+        std::fs::create_dir_all(&home).context("creating ravyra home directory")?;
         let workdir = std::fs::canonicalize(&cli.workdir).context("resolving workdir")?;
         let settings = Settings::load(&home).context("loading settings")?;
         let persona = Persona::load(&home).context("loading personas")?;
@@ -207,7 +207,7 @@ mod tests {
 
     #[test]
     fn apply_model_config_resets_the_probe_and_resolves_through_the_rule() {
-        let home = std::env::temp_dir().join(format!("pixy-cfg-m4-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("ravyra-cfg-m4-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let mut config = Config {
@@ -253,10 +253,10 @@ mod tests {
     #[test]
     fn explicit_default_cli_value_overrides_models_yaml() {
         // The env vars would otherwise be read as an explicit source.
-        for var in ["PIXY_BASE_URL", "PIXY_MODEL"] {
+        for var in ["RAVYRA_BASE_URL", "RAVYRA_MODEL"] {
             std::env::remove_var(var);
         }
-        let root = std::env::temp_dir().join(format!("pixy-cfg-m3-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("ravyra-cfg-m3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -266,10 +266,10 @@ mod tests {
         )
         .unwrap();
 
-        // `--home` points at the fixture, so a stray real `~/.pixy/models.yaml`
+        // `--home` points at the fixture, so a stray real `~/.ravyra/models.yaml`
         // cannot be what the assertions read.
         let resolve = |argv: &[&str]| {
-            let mut full: Vec<&str> = vec!["pixy", "--home", home.to_str().unwrap()];
+            let mut full: Vec<&str> = vec!["ravyra", "--home", home.to_str().unwrap()];
             full.extend_from_slice(argv);
             let matches = Cli::command().try_get_matches_from(full).unwrap();
             let cli = Cli::from_arg_matches(&matches).unwrap();

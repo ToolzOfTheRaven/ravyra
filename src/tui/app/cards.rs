@@ -182,7 +182,7 @@ impl App {
                 format!("{}{} ", box_.top_left, box_.horizontal),
                 theme::chat_border(),
             ),
-            Span::styled(title.to_string(), theme::pixy_label()),
+            Span::styled(title.to_string(), theme::ravyra_label()),
             Span::styled(box_.horizontal.repeat(fill), theme::chat_border()),
             Span::styled(status.to_string(), theme::tool_text()),
             Span::styled(box_.top_right.to_string(), theme::chat_border()),
@@ -206,7 +206,7 @@ impl App {
             &box_,
             width,
             vec![
-                Span::styled(format!("{} ", glyphs::user_marker()), theme::pixy_label()),
+                Span::styled(format!("{} ", glyphs::user_marker()), theme::ravyra_label()),
                 Span::styled(
                     truncate_chars(&live.args_preview, width.saturating_sub(6)),
                     theme::body_text(),
@@ -237,7 +237,7 @@ impl App {
     /// `▸ <summary>` content of the card's argument line.
     fn card_arg_spans(card: &ToolCard, width: usize) -> Vec<Span<'static>> {
         vec![
-            Span::styled(format!("{} ", glyphs::user_marker()), theme::pixy_label()),
+            Span::styled(format!("{} ", glyphs::user_marker()), theme::ravyra_label()),
             Span::styled(
                 truncate_chars(&card.summary, width.saturating_sub(6)),
                 theme::body_text(),

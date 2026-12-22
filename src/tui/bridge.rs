@@ -24,7 +24,7 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// Note shown when the agent worker task is gone (panic or early exit). The
 /// UI must unstick from `Thinking` instead of hanging silently forever.
-pub const WORKER_DEAD: &str = "agent worker died unexpectedly — restart pixy to continue";
+pub const WORKER_DEAD: &str = "agent worker died unexpectedly — restart ravyra to continue";
 
 /// What one key-derived input implies, decided *without* touching a channel,
 /// the app state or the worker. Pure and total: every `InputAction` maps to

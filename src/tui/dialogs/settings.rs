@@ -602,7 +602,7 @@ impl ModelDialog {
         );
         rows.push(Line::from(""));
         rows.push(Line::from(Span::styled(
-            " local models only · saved to ~/.pixy/models.yaml ",
+            " local models only · saved to ~/.ravyra/models.yaml ",
             theme::reasoning_gutter(),
         )));
         rows
@@ -663,7 +663,7 @@ impl ThemesDialog {
             .collect();
         rows.push(Line::from(""));
         rows.push(Line::from(Span::styled(
-            " saved to ~/.pixy/settings.yaml ",
+            " saved to ~/.ravyra/settings.yaml ",
             theme::reasoning_gutter(),
         )));
         rows
@@ -770,7 +770,7 @@ mod tests {
 
     fn session(id: &str) -> SessionInfo {
         SessionInfo {
-            path: PathBuf::from(format!("/tmp/.pixy/sessions/{id}.jsonl")),
+            path: PathBuf::from(format!("/tmp/.ravyra/sessions/{id}.jsonl")),
             id: id.to_string(),
             created_at: 100,
             workdir: PathBuf::from("/work/here"),

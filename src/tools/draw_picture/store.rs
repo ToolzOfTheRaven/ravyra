@@ -1,7 +1,7 @@
 //! Action dispatcher and persistent state for `draw_picture`.
 //!
 //! One [`DrawingStore`] is owned by `ToolContext` and loaded from
-//! `~/.pixy/draw-picture-state.json` on first use, so the painting survives
+//! `~/.ravyra/draw-picture-state.json` on first use, so the painting survives
 //! sessions exactly like the original pi extension. Every mutating action is
 //! one undo step; `batch` collapses many actions into a single step so the
 //! model can build a detailed picture in a few tool calls.
@@ -2246,7 +2246,7 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "pixy-draw-test-{}-{}",
+            "ravyra-draw-test-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::SeqCst)
         ));

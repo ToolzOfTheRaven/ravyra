@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn load_image_reads_format_and_dimensions() {
-        let dir = std::env::temp_dir().join(format!("pixy-vi-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-vi-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("a.png");
         std::fs::write(&png, sample_png()).unwrap();
@@ -479,7 +479,7 @@ mod tests {
 
     #[test]
     fn load_image_rejects_missing_and_non_images_with_remedies() {
-        let dir = std::env::temp_dir().join(format!("pixy-vi-bad-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-vi-bad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let err = load_image(&dir.join("nope.png")).unwrap_err().to_string();

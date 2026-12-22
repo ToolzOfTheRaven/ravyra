@@ -1,7 +1,7 @@
 //! Persona form: a friendly two-page modal, used by the first-launch gate in
 //! `tui/onboarding.rs` and the `/persona` dialog in the TUI. Page 1 collects
 //! the user profile (name, age, gender, location, occupation, interests),
-//! page 2 collects Pixy's own persona (age, gender, location, interests,
+//! page 2 collects Ravyra's own persona (age, gender, location, interests,
 //! behavior, appearance, wants). The state machine (`handle_key`) is pure and
 //! unit-tested; drawing is separated so the event loop stays thin.
 
@@ -13,11 +13,11 @@ use ratatui::{
     Frame,
 };
 
-use crate::persona::{Persona, PixyProfile};
+use crate::persona::{Persona, RavyraProfile};
 use crate::tui::chrome::{glyphs, theme};
 use crate::tui::render::textfield::TextField;
 
-/// Number of user-profile fields; everything after them is the pixy page.
+/// Number of user-profile fields; everything after them is the ravyra page.
 const USER_FIELD_COUNT: usize = 6;
 
 /// Gender choices; "skip" maps to `None` in the stored settings.
@@ -63,7 +63,7 @@ struct Field {
 }
 
 /// State of the persona profile form: page 1 = user fields, page 2 =
-/// pixy persona fields, all in one flat list.
+/// ravyra persona fields, all in one flat list.
 #[derive(Debug)]
 pub struct PersonaForm {
     fields: Vec<Field>,
@@ -91,11 +91,11 @@ impl PersonaForm {
             options: GENDER_OPTIONS.iter().map(|o| o.to_string()).collect(),
             selected: 0,
         };
-        let pixy = &persona.pixy;
+        let ravyra = &persona.ravyra;
         let fields = vec![
             Field {
                 label: "name",
-                placeholder: "what should pixy call you? (required)",
+                placeholder: "what should ravyra call you? (required)",
                 value: text(persona.user_name.as_deref(), 40, false),
             },
             Field {
@@ -129,11 +129,11 @@ impl PersonaForm {
                 placeholder: "what do you love? (optional)",
                 value: text(persona.user_interests.as_deref(), 80, false),
             },
-            // --- page 2: Pixy's own persona ---
+            // --- page 2: Ravyra's own persona ---
             Field {
                 label: "age",
-                placeholder: "how old is pixy? (optional)",
-                value: text(pixy.age.map(|a| a.to_string()).as_deref(), 3, true),
+                placeholder: "how old is ravyra? (optional)",
+                value: text(ravyra.age.map(|a| a.to_string()).as_deref(), 3, true),
             },
             Field {
                 label: "gender",
@@ -141,35 +141,35 @@ impl PersonaForm {
                 value: {
                     let mut choice = gender_choice();
                     if let FieldValue::Choice { selected, .. } = &mut choice {
-                        *selected = gender_selected(pixy.gender.as_deref());
+                        *selected = gender_selected(ravyra.gender.as_deref());
                     }
                     choice
                 },
             },
             Field {
                 label: "location",
-                placeholder: "where is pixy from? (optional)",
-                value: text(pixy.location.as_deref(), 40, false),
+                placeholder: "where is ravyra from? (optional)",
+                value: text(ravyra.location.as_deref(), 40, false),
             },
             Field {
                 label: "interests",
-                placeholder: "what does pixy love? (optional)",
-                value: text(pixy.interests.as_deref(), 80, false),
+                placeholder: "what does ravyra love? (optional)",
+                value: text(ravyra.interests.as_deref(), 80, false),
             },
             Field {
                 label: "behavior",
-                placeholder: "how should pixy act? (optional)",
-                value: text(pixy.behavior.as_deref(), 80, false),
+                placeholder: "how should ravyra act? (optional)",
+                value: text(ravyra.behavior.as_deref(), 80, false),
             },
             Field {
                 label: "appearance",
-                placeholder: "how does pixy look? (optional)",
-                value: text(pixy.appearance.as_deref(), 80, false),
+                placeholder: "how does ravyra look? (optional)",
+                value: text(ravyra.appearance.as_deref(), 80, false),
             },
             Field {
                 label: "wants",
-                placeholder: "what does pixy want? (optional)",
-                value: text(pixy.wants.as_deref(), 160, false),
+                placeholder: "what does ravyra want? (optional)",
+                value: text(ravyra.wants.as_deref(), 160, false),
             },
         ];
         Self {
@@ -179,7 +179,7 @@ impl PersonaForm {
         }
     }
 
-    /// Which page the focused field belongs to (0 = user, 1 = pixy).
+    /// Which page the focused field belongs to (0 = user, 1 = ravyra).
     fn page(&self) -> usize {
         usize::from(self.focus >= USER_FIELD_COUNT)
     }
@@ -269,7 +269,7 @@ impl PersonaForm {
     }
 
     /// Move to the next field; crossing the last user field advances to the
-    /// pixy page, and submitting happens on the last pixy field. A blank
+    /// ravyra page, and submitting happens on the last ravyra field. A blank
     /// name blocks submission with an error instead of silently discarding it.
     fn advance(&mut self) -> PersonaFormAction {
         let last_of_page = match self.page() {
@@ -288,7 +288,7 @@ impl PersonaForm {
             Some(persona) => PersonaFormAction::Submitted(Box::new(persona)),
             None => {
                 self.focus = 0;
-                self.error = Some("pixy needs at least a name~".to_string());
+                self.error = Some("ravyra needs at least a name~".to_string());
                 PersonaFormAction::Continue
             }
         }
@@ -315,7 +315,7 @@ impl PersonaForm {
             }
         };
         let user_name = field_text(0)?;
-        let pixy = PixyProfile {
+        let ravyra = RavyraProfile {
             age: field_text(6).and_then(|s| s.parse().ok()),
             gender: choice_text(7),
             location: field_text(8),
@@ -331,7 +331,7 @@ impl PersonaForm {
             user_location: field_text(3),
             user_occupation: field_text(4),
             user_interests: field_text(5),
-            pixy,
+            ravyra,
             setup_done: true,
         })
     }
@@ -351,12 +351,12 @@ pub fn draw(frame: &mut Frame, area: Rect, form: &PersonaForm) {
     };
     let (page_label, subject) = match form.page() {
         0 => (" (1/2)", "yourself"),
-        _ => (" (2/2)", "pixy"),
+        _ => (" (2/2)", "ravyra"),
     };
     let block = Block::default()
         .title(Span::styled(
             format!(
-                " {} tell pixy about {subject}{page_label} {} ",
+                " {} tell ravyra about {subject}{page_label} {} ",
                 glyphs::mark(),
                 glyphs::mark()
             ),
@@ -378,7 +378,7 @@ pub fn draw(frame: &mut Frame, area: Rect, form: &PersonaForm) {
     lines.extend(range.map(|i| field_line(&form.fields[i], i == form.focus)));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " stored locally in ~/.pixy/persona.yaml · Esc to skip setup ",
+        " stored locally in ~/.ravyra/persona.yaml · Esc to skip setup ",
         theme::reasoning_gutter(),
     )));
     lines.push(Line::from(Span::styled(
@@ -499,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_on_last_user_field_crosses_to_pixy_page() {
+    fn tab_on_last_user_field_crosses_to_ravyra_page() {
         let mut form = PersonaForm::new(&Persona::default());
         next_field(&mut form, 5); // focus = last user field (interests)
         let action = form.handle_key(KeyCode::Tab);
@@ -559,7 +559,7 @@ mod tests {
         typed(&mut form, "game dev");
         next_field(&mut form, 1);
         typed(&mut form, "synthwave");
-        // Tab across the untouched pixy page and submit on its last field.
+        // Tab across the untouched ravyra page and submit on its last field.
         let action = next_and_submit(&mut form);
         let PersonaFormAction::Submitted(persona) = action else {
             panic!("expected submission, got {action:?}");
@@ -570,15 +570,15 @@ mod tests {
         assert_eq!(persona.user_location.as_deref(), Some("Testville"));
         assert_eq!(persona.user_occupation.as_deref(), Some("game dev"));
         assert_eq!(persona.user_interests.as_deref(), Some("synthwave"));
-        assert_eq!(persona.pixy, PixyProfile::default());
+        assert_eq!(persona.ravyra, RavyraProfile::default());
         assert!(persona.setup_done);
     }
 
     #[test]
-    fn pixy_fields_build_into_profile() {
+    fn ravyra_fields_build_into_profile() {
         let mut form = PersonaForm::new(&Persona::default());
         typed(&mut form, "Alex");
-        next_field(&mut form, 6); // onto the pixy page
+        next_field(&mut form, 6); // onto the ravyra page
         typed(&mut form, "22"); // age
         next_field(&mut form, 1);
         form.handle_key(KeyCode::Right); // skip → male
@@ -596,13 +596,13 @@ mod tests {
         let PersonaFormAction::Submitted(persona) = action else {
             panic!("expected submission, got {action:?}");
         };
-        assert_eq!(persona.pixy.age, Some(22));
-        assert_eq!(persona.pixy.gender.as_deref(), Some("male"));
-        assert_eq!(persona.pixy.location.as_deref(), Some("Testville"));
-        assert_eq!(persona.pixy.interests.as_deref(), Some("neon rain"));
-        assert_eq!(persona.pixy.behavior.as_deref(), Some("calm and dry"));
-        assert_eq!(persona.pixy.appearance.as_deref(), Some("gothic"));
-        assert_eq!(persona.pixy.wants.as_deref(), Some("to be asked for"));
+        assert_eq!(persona.ravyra.age, Some(22));
+        assert_eq!(persona.ravyra.gender.as_deref(), Some("male"));
+        assert_eq!(persona.ravyra.location.as_deref(), Some("Testville"));
+        assert_eq!(persona.ravyra.interests.as_deref(), Some("neon rain"));
+        assert_eq!(persona.ravyra.behavior.as_deref(), Some("calm and dry"));
+        assert_eq!(persona.ravyra.appearance.as_deref(), Some("gothic"));
+        assert_eq!(persona.ravyra.wants.as_deref(), Some("to be asked for"));
         assert!(persona.setup_done);
     }
 
@@ -612,7 +612,7 @@ mod tests {
     fn wants_round_trip_through_the_form() {
         let existing = Persona {
             user_name: Some("Jo".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 wants: Some("to build things nobody asked for".to_string()),
                 ..Default::default()
             },
@@ -624,13 +624,13 @@ mod tests {
         };
         assert_eq!(tf.value(), "to build things nobody asked for");
 
-        let dir = std::env::temp_dir().join(format!("pixy-wants-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-wants-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         existing.save(&dir).unwrap();
         let loaded = Persona::load(&dir).unwrap();
         assert_eq!(
-            loaded.pixy.wants.as_deref(),
+            loaded.ravyra.wants.as_deref(),
             Some("to build things nobody asked for")
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -654,7 +654,7 @@ mod tests {
             user_name: Some("Alex".to_string()),
             user_age: Some(30),
             user_gender: Some("female".to_string()),
-            pixy: PixyProfile {
+            ravyra: RavyraProfile {
                 age: Some(22),
                 behavior: Some("chaotic".to_string()),
                 ..Default::default()
@@ -670,18 +670,18 @@ mod tests {
             panic!("gender must be a choice field");
         };
         assert_eq!(options[*selected], "female");
-        // Pixy page prefill:
+        // Ravyra page prefill:
         let FieldValue::Text(tf) = &form.fields[6].value else {
-            panic!("pixy age must be a text field");
+            panic!("ravyra age must be a text field");
         };
         assert_eq!(tf.value(), "22");
         let FieldValue::Text(tf) = &form.fields[10].value else {
-            panic!("pixy behavior must be a text field");
+            panic!("ravyra behavior must be a text field");
         };
         assert_eq!(tf.value(), "chaotic");
         // An unset desire stays empty rather than being filled with filler.
         let FieldValue::Text(tf) = &form.fields[12].value else {
-            panic!("pixy wants must be a text field");
+            panic!("ravyra wants must be a text field");
         };
         assert_eq!(tf.value(), "");
     }

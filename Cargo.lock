@@ -3072,36 +3072,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "pixy"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "arti-client",
- "base64 0.23.1",
- "clap",
- "crossterm",
- "flate2",
- "futures-util",
- "image",
- "libc",
- "pulldown-cmark",
- "ratatui",
- "regex",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "serde_yaml",
- "syntect",
- "tokio",
- "tokio-rustls",
- "tor-rtcompat",
- "unicode-width 0.2.0",
- "url",
- "webpki-roots",
-]
-
-[[package]]
 name = "pkcs1"
 version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3436,6 +3406,36 @@ dependencies = [
  "unicode-segmentation",
  "unicode-truncate",
  "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "ravyra"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "arti-client",
+ "base64 0.23.1",
+ "clap",
+ "crossterm",
+ "flate2",
+ "futures-util",
+ "image",
+ "libc",
+ "pulldown-cmark",
+ "ratatui",
+ "regex",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "syntect",
+ "tokio",
+ "tokio-rustls",
+ "tor-rtcompat",
+ "unicode-width 0.2.0",
+ "url",
+ "webpki-roots",
 ]
 
 [[package]]

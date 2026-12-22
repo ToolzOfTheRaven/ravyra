@@ -1,6 +1,6 @@
 //! First-run gate: the two-page persona form shown before the chat opens.
 //!
-//! Popped whenever the user name or Pixy's own persona profile is missing. The
+//! Popped whenever the user name or Ravyra's own persona profile is missing. The
 //! completed profile is persisted to `persona.yaml` and adopted into the config
 //! before the loop starts, so the worker never boots without one. Skipping
 //! (Esc) leaves the stored personas untouched, so the form reappears next start.

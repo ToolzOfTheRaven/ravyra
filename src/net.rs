@@ -1,6 +1,6 @@
 //! Shared HTTP policy for the two transports the harness speaks.
 //!
-//! M12: pixy keeps two HTTP stacks on purpose. `reqwest` serves the
+//! M12: ravyra keeps two HTTP stacks on purpose. `reqwest` serves the
 //! OpenAI-compatible model endpoint (`/models`, `/chat/completions`), while the
 //! `internet` tool hand-rolls HTTP/1.1 over Arti `DataStream`s — an Arti stream
 //! is not a reqwest transport, so the two cannot be merged into one client.

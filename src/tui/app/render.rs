@@ -209,13 +209,13 @@ mod tests {
         // The user's row carries their name, not an anonymous `[USER]` slot.
         let name = app.user_name.clone();
 
-        assert!(joined.contains("PIXY v"), "header identity missing");
+        assert!(joined.contains("RAVYRA v"), "header identity missing");
         // Model/context info moved to the side panel (wide layout).
         assert!(joined.contains("Context"), "side panel context missing");
         assert!(joined.contains("Tor route"), "side panel tor route missing");
         assert!(joined.contains("conversation"), "chat pane title missing");
         assert!(joined.contains(&format!("[{name}]")), "user label missing");
-        assert!(joined.contains("[Pixy]"), "pixy label missing");
+        assert!(joined.contains("[Ravyra]"), "ravyra label missing");
         // Label spacing is a visual contract: every role label ends with
         // `glyph > ` so columns line up across roles. Built from the glyph
         // fns so the assertions hold in ascii and unicode modes alike.
@@ -224,11 +224,11 @@ mod tests {
             "user label spacing off"
         );
         assert!(
-            joined.contains(&format!("[Pixy] {} > ", glyphs::mark())),
-            "pixy label spacing off"
+            joined.contains(&format!("[Ravyra] {} > ", glyphs::mark())),
+            "ravyra label spacing off"
         );
         assert!(
-            joined.contains(&format!("{} PIXY v", glyphs::mark())),
+            joined.contains(&format!("{} RAVYRA v", glyphs::mark())),
             "header identity mark spacing off"
         );
         assert!(
@@ -271,11 +271,11 @@ mod tests {
             &reply,
             stream_start + std::time::Duration::from_millis(2_400),
         );
-        app.input = "pixy, review this".to_string();
+        app.input = "ravyra, review this".to_string();
         app.cursor = app.input.len();
         app.transcript.clear();
         app.transcript.push(TranscriptItem::User(
-            "hey pixy can you look at your own tui?".to_string(),
+            "hey ravyra can you look at your own tui?".to_string(),
         ));
         app.transcript.push(TranscriptItem::Assistant {
             content: "Of course. Let me **read** my own reflection and\n\n- check the layout\n- find the bugs\n\n`cargo test` is green, so let's dig deeper."
