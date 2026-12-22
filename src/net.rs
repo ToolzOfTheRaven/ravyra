@@ -10,10 +10,11 @@
 //! The model endpoint no longer belongs to this module — it is served by
 //! `scoville`, which builds its own reqwest client. Since scoville 0.1.0-alpha.3
 //! that client bounds the connect phase (10s), checks the HTTP status before
-//! parsing an error body, and caps that body at 64 KiB. What it does *not*
-//! apply is a redirect budget, so [`MAX_REDIRECTS`] stays the harness's rule
-//! for the Tor stack alone; the constants scoville now owns are removed from
-//! here rather than left behind as dead code implying otherwise.
+//! parsing an error body, and caps that body at 64 KiB; alpha.4 added a redirect
+//! budget, which `llm` sets from [`MAX_REDIRECTS`]. So the policy constants live
+//! here and are *read by* both stacks rather than duplicated — the constants
+//! scoville owns outright are removed from here instead of being left behind as
+//! dead code implying otherwise.
 //!
 //! The TLS trust decisions deliberately stay separate: the model endpoint is
 //! usually plain HTTP to a local server, while `internet` verifies against the
@@ -24,11 +25,10 @@ use std::time::Duration;
 
 /// Hard cap on redirects followed before a request fails loudly.
 ///
-/// This bounds the Tor stack only. The model endpoint goes through scoville,
-/// whose reqwest client sets no redirect policy at all, so it follows reqwest's
-/// default of 10. The two stacks therefore still disagree: the same looping URL
-/// is refused here as "gives up" and kept following there as "works". Closing
-/// that gap needs a redirect policy in scoville, which it does not expose.
+/// Both stacks read this one number: the Tor stack follows it directly, and the
+/// model endpoint passes it to scoville's `with_max_redirects` (since alpha.4).
+/// Before that scoville followed reqwest's default of 10, so the same looping
+/// URL was refused here as "gives up" and kept being followed there as "works".
 pub const MAX_REDIRECTS: usize = 5;
 
 /// Upper bound on waiting for response headers after the request is sent.
@@ -188,7 +188,9 @@ mod tests {
     }
 
     /// The two stacks must agree on the redirect budget — that agreement is the
-    /// whole point of centralizing it, so pin the value both read.
+    /// whole point of centralizing it, so pin the value both read. `llm` hands
+    /// this same constant to scoville's provider; if it ever stops doing so, the
+    /// two transports drift apart on exactly the rule this test names.
     #[test]
     fn the_shared_redirect_budget_is_one_number() {
         assert_eq!(MAX_REDIRECTS, 5);

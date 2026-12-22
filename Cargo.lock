@@ -3709,7 +3709,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3851,9 +3851,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scoville"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1faa3fe86fac0de30854b347c39379cc7a7a062249b38ee2f401b38e4cd22a74"
+checksum = "27d25c12f067a1171f3f192b26f5eb30eb2cfe7825ffee02c26149ce4e2a0cc0"
 dependencies = [
  "async-stream",
  "async-trait",
