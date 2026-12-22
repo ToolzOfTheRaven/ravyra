@@ -58,6 +58,10 @@ pub fn dispatch(action: InputAction) -> Dispatch {
         InputAction::SetModel(cfg) => Dispatch::Forward(WorkerCommand::SetModel(cfg)),
         InputAction::SetPlanMode(enabled) => Dispatch::Forward(WorkerCommand::SetPlanMode(enabled)),
         InputAction::ListModels => Dispatch::Forward(WorkerCommand::ListModels),
+        InputAction::AuthStatus => Dispatch::Forward(WorkerCommand::AuthStatus),
+        InputAction::Login => Dispatch::Forward(WorkerCommand::Login),
+        InputAction::Logout => Dispatch::Forward(WorkerCommand::Logout),
+        InputAction::Doctor => Dispatch::Forward(WorkerCommand::Doctor),
         InputAction::RestoreSession(session) => {
             Dispatch::Forward(WorkerCommand::RestoreSession(session))
         }
@@ -444,6 +448,10 @@ mod tests {
         assert!(matches!(
             dispatch(InputAction::Interject("wait".to_string())),
             Dispatch::Interject(text) if text == "wait"
+        ));
+        assert!(matches!(
+            dispatch(InputAction::Doctor),
+            Dispatch::Forward(WorkerCommand::Doctor)
         ));
     }
 

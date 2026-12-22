@@ -21,7 +21,7 @@ use scoville::providers::{
     OpenAiCompatibleProvider, OpenRouterConfig, OpenRouterProvider,
 };
 use scoville::types::{ChatRequest, Content, ContentPart, Message, Reasoning, Role, StreamEvent};
-use scoville::Client;
+use scoville::{AuthStatus, Client, LoginAction, LoginOptions};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -135,10 +135,22 @@ impl LlmClient {
                 OpenRouterProvider::new(config).and_then(|p| self.register(p))
             }
             // Ravyra owns the endpoint, so Copilot is used as the OpenAI-compatible
-            // front: that honours both `base_url` and an explicit key. scoville's
-            // CLI-login mode stays available for harnesses that want it.
+            // front: that honours both `base_url` and an explicit key. The CLI-driven
+            // variant is a separate kind (`copilot_cli`) below, because the two
+            // disagree about where the endpoint comes from.
             ProviderKind::Copilot => {
                 CopilotProvider::new(CopilotConfig::openai_compatible(base_url, api_key))
+                    .and_then(|p| self.register(p))
+            }
+            // Explicit opt-in to the vendor CLI's own credentials: `/login` runs
+            // `copilot login` and imports the token, which is the one Copilot
+            // setup where that command does something real instead of printing
+            // an instruction. `base_url` and `api_key` deliberately do not
+            // travel here — scoville takes both the endpoint and the credential
+            // from the CLI, so passing them would imply a control this provider
+            // does not actually have.
+            ProviderKind::CopilotCli => {
+                CopilotProvider::new(CopilotConfig::default().with_default_model(model))
                     .and_then(|p| self.register(p))
             }
         };
@@ -161,12 +173,19 @@ impl LlmClient {
     ///
     /// Every request has to be aimed at this id: it is `"ravyra"` for the local
     /// endpoint, but scoville's hosted providers each name themselves.
+    ///
+    /// This registers the provider for *auth* as well as inference, and that is
+    /// the whole point of the bound. `register_provider` only fills scoville's
+    /// inference map, which leaves its auth map empty — so `/login` would answer
+    /// "provider does not expose login flow" for a provider that plainly does.
+    /// `register_auth_provider` stores one `Arc` under both ids, which also means
+    /// a credential imported by a login is visible to the very next request.
     fn register<P>(&mut self, provider: P) -> scoville::Result<()>
     where
-        P: scoville::InferenceProvider + 'static,
+        P: scoville::InferenceProvider + scoville::AuthProvider + 'static,
     {
         self.provider_id = provider.id().to_owned();
-        self.inference.register_provider(provider);
+        self.inference.register_auth_provider(provider);
         Ok(())
     }
 
@@ -182,6 +201,43 @@ impl LlmClient {
             "no inference provider is registered — the last one failed to build, see the notification above"
         );
         Ok(self.provider_id.as_str())
+    }
+
+    /// Authentication state of the active provider.
+    ///
+    /// Never a guess: scoville reads the vendor's own credential sources (env
+    /// var, CLI config, OAuth store) and reports expiry itself, so an expired
+    /// subscription is distinguishable from a missing one instead of both
+    /// surfacing as a 401 on the next turn.
+    pub async fn auth_status(&self) -> Result<AuthStatus> {
+        let id = self.active_provider()?;
+        self.inference
+            .auth_status(id)
+            .await
+            .with_context(|| format!("could not read auth status for '{id}'"))
+    }
+
+    /// Run the active provider's login flow.
+    ///
+    /// This *blocks*: scoville spawns the vendor CLI and then polls its
+    /// credential store until the flow completes or the deadline passes (180s
+    /// by default). It must therefore be driven from the worker task, never
+    /// from the TUI thread, or the interface freezes for the whole flow.
+    pub async fn login(&self, options: LoginOptions) -> Result<LoginAction> {
+        let id = self.active_provider()?;
+        self.inference
+            .login(id, options)
+            .await
+            .with_context(|| format!("login failed for '{id}'"))
+    }
+
+    /// Clear the active provider's local credentials.
+    pub async fn logout(&self) -> Result<()> {
+        let id = self.active_provider()?;
+        self.inference
+            .logout(id)
+            .await
+            .with_context(|| format!("logout failed for '{id}'"))
     }
 
     /// Update the active model configuration.
@@ -538,7 +594,7 @@ fn close_reasoning<F: FnMut(&str)>(full: &mut String, reasoning_open: &mut bool,
 /// this bridges it into a future `tokio::select!` can race against the
 /// stream — the difference between "Esc works" and "Esc is ignored while a
 /// hung socket swallows the turn".
-async fn wait_for_cancel(cancel: &AtomicBool) {
+pub(crate) async fn wait_for_cancel(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Relaxed) {
         tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
     }
@@ -2015,6 +2071,7 @@ mod tests {
             (ProviderKind::Anthropic, "anthropic"),
             (ProviderKind::OpenRouter, "openrouter"),
             (ProviderKind::Copilot, "copilot"),
+            (ProviderKind::CopilotCli, "copilot"),
         ] {
             let mut config = stub_config("https://example.test/v1".to_string());
             config.provider = kind;
@@ -2024,6 +2081,30 @@ mod tests {
                 "{kind:?} registered under the wrong id"
             );
             assert_eq!(client.active_provider().unwrap(), expected);
+        }
+    }
+
+    /// The auth map must be populated, not just the inference map.
+    ///
+    /// This is the whole reason `register` goes through `register_auth_provider`:
+    /// scoville keys auth by provider id, so a client registered for inference
+    /// only answers `/auth` and `/login` with "provider does not expose auth
+    /// status" — for a provider that plainly supports it. Every kind must clear
+    /// that bar, or the commands are a lie for whoever picked it.
+    #[tokio::test]
+    async fn every_provider_kind_exposes_auth_not_just_inference() {
+        for kind in ProviderKind::all() {
+            let mut config = stub_config("https://example.test/v1".to_string());
+            config.provider = *kind;
+            let client = LlmClient::new(config);
+            let status = client
+                .auth_status()
+                .await
+                .unwrap_or_else(|error| panic!("{kind:?} must expose auth status, got: {error}"));
+            assert_eq!(
+                status.provider, client.provider_id,
+                "{kind:?} reported auth for a different provider"
+            );
         }
     }
 

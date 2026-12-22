@@ -197,6 +197,15 @@ pub async fn worker(
                         .send(UiEvent::Error(format!("failed to list models: {error}")));
                 }
             },
+            WorkerCommand::AuthStatus => worker.report_auth_status().await,
+            WorkerCommand::Login => {
+                // Clear a stale flag first: a cancel left over from an
+                // interrupted turn would otherwise abort the login instantly.
+                worker.reset_cancel();
+                worker.run_login().await;
+            }
+            WorkerCommand::Logout => worker.report_logout().await,
+            WorkerCommand::Doctor => worker.report_doctor().await,
             WorkerCommand::Cancel => worker.cancel_turn(),
             WorkerCommand::Shutdown => break,
         }
@@ -311,6 +320,112 @@ impl Worker {
 
     fn cancel_turn(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Report the active provider's credential state.
+    async fn report_auth_status(&self) {
+        match self.client.auth_status().await {
+            Ok(status) => {
+                let _ = self
+                    .events
+                    .send(UiEvent::Note(super::auth::format_auth_status(&status)));
+            }
+            Err(error) => {
+                let _ = self.events.send(UiEvent::Error(format!(
+                    "could not read auth status: {error}"
+                )));
+            }
+        }
+    }
+
+    /// Run the provider's login flow, abortable with Esc.
+    ///
+    /// The flow blocks on a vendor CLI plus a credential poll (up to 180s), so
+    /// it is raced against the cancel flag. Without that race, Esc would be dead
+    /// for the whole flow and the only escape would be killing the harness.
+    /// Dropping the future is safe here: scoville spawns the CLI with
+    /// `kill_on_drop`, so abandoning the flow takes the child with it.
+    async fn run_login(&self) {
+        let _ = self
+            .events
+            .send(UiEvent::Note("starting login — Esc to abandon".to_string()));
+        let outcome = tokio::select! {
+            result = self.client.login(super::auth::login_options()) => Some(result),
+            _ = crate::llm::wait_for_cancel(&self.cancel) => None,
+        };
+        match outcome {
+            None => {
+                let _ = self.events.send(UiEvent::Note(
+                    "login abandoned — no credentials were imported".to_string(),
+                ));
+            }
+            Some(Ok(action)) => {
+                let _ = self
+                    .events
+                    .send(UiEvent::Note(super::auth::format_login_action(&action)));
+                // A login that claims success is a claim; the credential store
+                // is the proof. Report what scoville actually finds.
+                self.report_auth_status().await;
+            }
+            Some(Err(error)) => {
+                let _ = self
+                    .events
+                    .send(UiEvent::Error(format!("login failed: {error}")));
+            }
+        }
+    }
+
+    /// Clear the active provider's credentials, then show what is left.
+    async fn report_logout(&self) {
+        match self.client.logout().await {
+            Ok(()) => {
+                let _ = self.events.send(UiEvent::Note("logged out".to_string()));
+                self.report_auth_status().await;
+            }
+            Err(error) => {
+                let _ = self
+                    .events
+                    .send(UiEvent::Error(format!("logout failed: {error}")));
+            }
+        }
+    }
+
+    /// Probe the endpoint, the well-known local backends and the vendor CLI at
+    /// once, and report all three.
+    ///
+    /// The probes are independent, so they run concurrently: in sequence the
+    /// report would cost the *sum* of their timeouts instead of the slowest one.
+    ///
+    /// The endpoint probe gets a fresh cancel flag rather than the worker's.
+    /// A flag left set by an interrupted turn would make `/doctor` report the
+    /// endpoint as unreachable without ever asking it — the one command a user
+    /// reaches for precisely when something is already broken, giving them a
+    /// diagnosis it never earned.
+    async fn report_doctor(&self) {
+        let never = AtomicBool::new(false);
+        let cfg = self.client.model_config();
+        let (endpoint, backends, cli) = tokio::join!(
+            self.client.fetch_models(&never),
+            scoville::providers::discover_local_backends(),
+            scoville::providers::copilot_cli_version(None),
+        );
+
+        let mut report =
+            super::doctor::format_header(cfg.provider.label(), &cfg.model, &cfg.base_url);
+        report.push('\n');
+        report.push_str(&super::doctor::format_endpoint(&endpoint));
+        report.push('\n');
+        report.push_str(&super::doctor::format_local_backends(&backends));
+        // The vendor CLI only means something for the providers that shell out to
+        // one; "copilot cli: not found" is noise to someone pointed at Ollama.
+        if matches!(
+            cfg.provider,
+            crate::models::ProviderKind::Copilot | crate::models::ProviderKind::CopilotCli
+        ) {
+            report.push('\n');
+            report.push_str(&super::doctor::format_copilot_cli(&cli));
+        }
+        let _ = self.events.send(UiEvent::Note(report));
     }
 
     /// One full turn: stream the model, run tools, repeat.

@@ -13,11 +13,15 @@
 //! * [`loop_guard`] — no-progress repetition detection
 //! * [`diff`]    — old/new edit previews for the TUI
 //! * [`attach`]  — `@path` parsing and image attachment resolution
+//! * [`auth`]    — credential status and login-flow reporting (/auth, /login, /logout)
+//! * [`doctor`]  — one report over endpoint, local backends and vendor CLI (/doctor)
 //! * [`vision`]  — image payloads, MIME sniffing, multimodal messages
 //! * [`summarize`] — short human-readable tool result descriptions
 
 pub(crate) mod attach;
+pub(crate) mod auth;
 pub(crate) mod diff;
+pub(crate) mod doctor;
 pub(crate) mod internet;
 pub(crate) mod loop_guard;
 pub(crate) mod one_shot;
@@ -60,6 +64,26 @@ pub enum WorkerCommand {
     RestoreSession(Session),
     /// Fetch available models from the configured local inference server.
     ListModels,
+    /// Report the active provider's authentication state.
+    ///
+    /// Cheap and non-blocking: scoville reads the vendor's own credential
+    /// sources and reports expiry itself.
+    AuthStatus,
+    /// Run the active provider's login flow.
+    ///
+    /// This one *blocks* — scoville spawns the vendor CLI and polls its
+    /// credential store until the flow completes or the deadline passes. It is
+    /// raced against the cancel flag on the worker side, so Esc abandons it.
+    Login,
+    /// Clear the active provider's local credentials.
+    Logout,
+    /// Report whether the configured endpoint, the well-known local backends and
+    /// the vendor CLI are actually reachable.
+    ///
+    /// The three fail independently and a failed turn names only one of them, so
+    /// this probes all three together instead of leaving the other two to be
+    /// guessed at.
+    Doctor,
     /// Interrupt the running turn; partial output is kept.
     Cancel,
     /// Stop the worker and exit.

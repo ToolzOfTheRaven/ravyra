@@ -12,7 +12,12 @@ futures-util = "0.3"
 # Scoville — the common AI-inference API we wrote together. `streaming` pulls in
 # `native-providers` (the reqwest-backed OpenAI-compatible provider) and the SSE
 # event stream, which is exactly the surface this harness consumes.
-scoville = { version = "0.1.0-alpha.4", features = ["streaming"] }
+#
+# `local` adds the well-known-backend probes (llama.cpp, Ollama, LM Studio, vLLM,
+# Strata) behind `/doctor`; `copilot` adds vendor-CLI detection, which is what
+# tells a user picking the `copilot_cli` provider whether `copilot` is even
+# installed. Both are pure additions over `native-providers`, already a dep.
+scoville = { version = "0.1.0-alpha.4", features = ["streaming", "local", "copilot"] }
 ratatui = "0.29"
 crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }

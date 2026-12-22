@@ -39,6 +39,15 @@ pub enum ProviderKind {
     OpenRouter,
     /// GitHub Copilot: CLI token import or an OpenAI-compatible front.
     Copilot,
+    /// GitHub Copilot driven by the vendor CLI's own credentials.
+    ///
+    /// A separate kind rather than a mode on [`ProviderKind::Copilot`], because
+    /// the two disagree about where the endpoint comes from: the proxy front
+    /// honours `base_url` and an explicit key, while CLI mode takes the
+    /// credential from `copilot login` and ignores both. Folding them into one
+    /// kind would make `/login` a no-op for half of its users, or silently drop
+    /// a configured proxy URL for the other half.
+    CopilotCli,
 }
 
 impl ProviderKind {
@@ -48,6 +57,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::OpenRouter => "openrouter",
             ProviderKind::Copilot => "copilot",
+            ProviderKind::CopilotCli => "copilot_cli",
         }
     }
 
@@ -58,6 +68,7 @@ impl ProviderKind {
             ProviderKind::Anthropic,
             ProviderKind::OpenRouter,
             ProviderKind::Copilot,
+            ProviderKind::CopilotCli,
         ]
     }
 
@@ -72,6 +83,7 @@ impl ProviderKind {
             "anthropic" | "claude" => Some(Self::Anthropic),
             "openrouter" | "open_router" => Some(Self::OpenRouter),
             "copilot" | "github_copilot" | "github" => Some(Self::Copilot),
+            "copilot_cli" | "copilot-cli" | "gh_cp" => Some(Self::CopilotCli),
             _ => None,
         }
     }
@@ -83,6 +95,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => "https://api.anthropic.com",
             ProviderKind::OpenRouter => "https://openrouter.ai/api/v1",
             ProviderKind::Copilot => "https://api.githubcopilot.com",
+            ProviderKind::CopilotCli => "https://api.githubcopilot.com",
         }
     }
 
@@ -95,7 +108,7 @@ impl ProviderKind {
     pub fn default_model(self) -> Option<&'static str> {
         match self {
             ProviderKind::Anthropic => Some("claude-sonnet-4-5"),
-            ProviderKind::Copilot => Some("gpt-4o"),
+            ProviderKind::Copilot | ProviderKind::CopilotCli => Some("gpt-4o"),
             ProviderKind::OpenAiCompatible | ProviderKind::OpenRouter => None,
         }
     }
@@ -114,7 +127,10 @@ impl ProviderKind {
                 "refusing non-local model base URL '{}'. The `openai_compatible` provider is local-only (http://127.0.0.1/..., http://localhost/..., http://[::1]/...). For a hosted endpoint set `provider: anthropic`, `openrouter` or `copilot`.",
                 url
             ),
-            ProviderKind::Anthropic | ProviderKind::OpenRouter | ProviderKind::Copilot => {
+            ProviderKind::Anthropic
+            | ProviderKind::OpenRouter
+            | ProviderKind::Copilot
+            | ProviderKind::CopilotCli => {
                 anyhow::ensure!(
                     is_https_base_url(url) || is_local_base_url(url),
                     "refusing base URL '{}' for provider '{}': hosted providers need https (or a loopback proxy), never plaintext http — an API key would travel unencrypted.",
@@ -647,6 +663,53 @@ mod tests {
             Some(ProviderKind::Anthropic)
         );
         assert_eq!(ProviderKind::from_name("vibes"), None);
+    }
+
+    #[test]
+    fn copilot_cli_parses_and_stays_distinct_from_the_proxy_kind() {
+        assert_eq!(
+            ProviderKind::from_name("copilot_cli"),
+            Some(ProviderKind::CopilotCli)
+        );
+        assert_eq!(
+            ProviderKind::from_name("Copilot-CLI"),
+            Some(ProviderKind::CopilotCli)
+        );
+        // The two must not collapse into one: the proxy kind honours `base_url`
+        // and an explicit key, while CLI mode takes the credential from the
+        // vendor CLI and ignores both.
+        assert_ne!(ProviderKind::Copilot, ProviderKind::CopilotCli);
+    }
+
+    #[test]
+    fn copilot_cli_round_trips_through_yaml() {
+        let dir =
+            std::env::temp_dir().join(format!("ravyra-models-cpcopilot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ModelConfig::new("", "gpt-4o", ThinkingMode::Off)
+            .with_provider(ProviderKind::CopilotCli);
+        cfg.save(&dir).unwrap();
+        let loaded = ModelConfig::load(&dir).unwrap().unwrap();
+        assert_eq!(loaded.provider, ProviderKind::CopilotCli);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every kind must parse back from its own label, and be listed for the UI.
+    ///
+    /// This is the invariant that keeps a new provider from being added to the
+    /// enum but forgotten in `from_name` — which would make it loadable only by
+    /// hand-editing `models.yaml`.
+    #[test]
+    fn every_provider_kind_parses_back_from_its_own_label() {
+        for kind in ProviderKind::all() {
+            assert_eq!(
+                ProviderKind::from_name(kind.label()),
+                Some(*kind),
+                "{:?} must parse back from its own label",
+                kind
+            );
+        }
     }
 
     #[test]

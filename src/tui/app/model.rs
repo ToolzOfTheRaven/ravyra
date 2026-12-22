@@ -159,6 +159,20 @@ pub enum InputAction {
     /// Turn planning mode on/off in the agent worker.
     SetPlanMode(bool),
     ListModels,
+    /// Report the active provider's authentication state (`/auth`).
+    AuthStatus,
+    /// Run the active provider's login flow (`/login`).
+    ///
+    /// Forwarded to the worker because the flow blocks on a vendor CLI and a
+    /// credential poll; the TUI thread must stay responsive while it runs.
+    Login,
+    /// Clear the active provider's credentials (`/logout`).
+    Logout,
+    /// Probe the endpoint, the local backends and the vendor CLI (`/doctor`).
+    ///
+    /// Forwarded to the worker: these are network probes, and they belong on the
+    /// worker task rather than on the thread that draws the interface.
+    Doctor,
     /// Swap the agent worker onto a saved session for this workdir.
     RestoreSession(Session),
     Cancel,
