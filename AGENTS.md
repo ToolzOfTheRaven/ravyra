@@ -5,9 +5,10 @@ Guidance for AI coding agents working on this repository.
 ## What this is
 
 `ravyra` is Ravyra's own standalone agent harness, written in Rust. One binary, no
-runtime dependencies outside crates.io: it talks to any OpenAI-compatible LLM
-server (`/chat/completions` with SSE streaming), runs an agent loop with
-file/bash/memory/media tools, and offers two modes:
+runtime dependencies outside crates.io: it talks to a local OpenAI-compatible LLM
+server (`/chat/completions` with SSE streaming) or to a hosted vendor through
+scoville's native provider, runs an agent loop with file/bash/memory/media tools,
+and offers two modes:
 
 - **One-shot** — `ravyra "some message"` prints the final visible answer
   (thinking/tool markup stripped) and exits. Buffered, no TUI.
@@ -82,10 +83,10 @@ that owns the screen. They talk exclusively over two `mpsc` channels.
                      (SSE, llm.rs)                     │
                                     │                  │
                             ┌───────▼───────┐   ┌──────▼───────────────┐
-                            │ local LLM     │   │ tools/*              │
-                            │ 127.0.0.1     │   │ read write edit      │
-                            │ (loopback     │   │ bash jobs remember   │
-                            │  enforced)    │   │ journal internet     │
+                            │ local LLM or  │   │ tools/*              │
+                            │ hosted vendor │   │ read write edit      │
+                            │ (URL policy   │   │ bash jobs remember   │
+                            │  per provider)│   │ journal internet     │
                             └───────────────┘   │ draw_picture sound   │
                                                 │ view_image           │
                                                 └──────┬───────────────┘
@@ -115,12 +116,14 @@ src/
                    application at startup and at runtime. ArgSources records which
                    endpoint values the user actually typed (vs clap defaults)
   models.rs        ModelConfig + ThinkingMode / ThinkingStyle / VisionMode /
-                   TokenProfile; loopback-only URL validation; models.yaml I/O
+                   TokenProfile / ProviderKind; provider-scoped URL validation;
+                   models.yaml I/O
   persona.rs       Persona (user profile + ravyra profile) as persona.yaml
   settings.rs      Settings (appearance only: theme) as settings.yaml
 
   ── model transport ──────────────────────────────────────────────────────
-  llm.rs           LlmClient: folds scoville's stream events, ```tool block
+  llm.rs           LlmClient: builds the scoville provider matching
+                   `ProviderKind`, folds its stream events, ```tool block
                    extraction, visible_reply(), fetch_context_window(), cancel
                    watcher. The wire protocol itself is scoville's, not ours
   net.rs           Shared HTTP policy for BOTH transports: redirect budget, head
@@ -190,7 +193,7 @@ src/
     render/        markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
 
-~49,600 lines of Rust including inline tests. The bulk is `tools/` (~21,300 —
+~50,400 lines of Rust including inline tests. The bulk is `tools/` (~21,300 —
 `internet` alone is ~5,450), then `tui/app/` (~7,900), then `agent/` (~3,750).
 Run the recount command above before quoting a number.
 
@@ -259,8 +262,10 @@ Everything resolves in `src/main.rs` (clap) → `src/config.rs` (`Config`).
 
 | Flag / env | Default | Meaning |
 |---|---|---|
-| `--base-url` / `RAVYRA_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
+| `--base-url` / `RAVYRA_BASE_URL` | provider default | Inference endpoint; omit it to take the selected `--provider`'s default |
 | `--model` / `RAVYRA_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
+| `--provider` / `RAVYRA_PROVIDER` | `openai_compatible` | `openai_compatible` \| `anthropic` \| `openrouter` \| `copilot` |
+| `--api-key` / `RAVYRA_API_KEY` | unset | Hosted-provider key; prefer the vendor's own env var — this flag lands in shell history |
 | `--workdir` | `.` | Directory the agent works in |
 | `--home` / `RAVYRA_HOME` | `~/.ravyra` | Settings, sessions, memory, model config |
 | `--no-internet` / `RAVYRA_OFFLINE` | unset | Skip the reachability probe and Tor entirely |
@@ -289,7 +294,7 @@ home dir and trims trailing `/` from `base_url`. Don't bypass it.
 |---|---|---|
 | `persona.yaml` | `persona.rs` | user profile + ravyra profile; identity, no defaults |
 | `settings.yaml` | `settings.rs` | appearance only — today just `theme` |
-| `models.yaml` | `models.rs` | endpoint, model, thinking, vision, token profile |
+| `models.yaml` | `models.rs` | endpoint, model, provider, thinking, vision, token profile |
 | `memory.jsonl` | `memory.rs` | append-only facts *and* episodes |
 | `journal.md` | `journal.rs` | Ravyra's own journal, injected at session start |
 | `sessions/*.jsonl` | `session.rs` | transcripts + `compaction_checkpoint` records |
@@ -322,10 +327,25 @@ On the first TUI start with a missing name or `setup_done: false`,
 (page 1 = user, page 2 = ravyra; Enter saves, Esc skips and writes nothing). The
 same form is reachable any time via `/persona`. One-shot mode never shows it.
 
-**`models.yaml` fields.** `base_url`, `model`, `thinking`
+**`models.yaml` fields.** `base_url`, `model`, `provider`, `api_key`, `thinking`
 (`off/low/medium/high/extra high`, with alias tolerance like `hight`,
 `extra_hight`, `max`), `vision` (`auto`/`on`/`off`), `thinking_style`,
-`token_profile`. Only loopback endpoints are accepted.
+`token_profile`.
+
+**Provider and URL policy.** `provider` picks the *wire protocol*, not just a
+host: the four kinds are different protocols, and an OpenAI-shaped body sent to
+Anthropic fails in a way that reads like a server problem. URL validation is
+therefore provider-scoped — the local provider must stay on loopback (its bearer
+token would otherwise be sent to a network host, and the URL can reach the
+filesystem), while a hosted provider must be HTTPS and not loopback (an `http`
+URL there would send the key in clear text). `api_key` is optional everywhere:
+scoville falls back to the vendor's own credential (env var, CLI login, OAuth
+token), so an unset key is not an error.
+
+Switching provider moves `base_url` and `model` to the new vendor's defaults,
+unless the user typed them on the command line. Without that, `--provider
+anthropic` would leave the saved local endpoint in place and send Anthropic
+traffic to `127.0.0.1`.
 
 `thinking_style` selects the *request shape* the endpoint expects, because the
 vendor shapes are mutually exclusive and a strict OpenAI-compatible server
@@ -700,7 +720,7 @@ ANSI), **aider** (input editing, diffs).
 - **Dialogs**: split a modal into a pure `handle_key` state machine and a `draw`
   fn, so the event loop stays thin. `dialogs/settings.rs` and
   `dialogs/preview.rs` mirror `dialogs/persona.rs`.
-- Keep functions small and single-purpose. The harness is ~49,600 lines; resist
+- Keep functions small and single-purpose. The harness is ~50,400 lines; resist
   bloat — new capabilities fit the existing module boundaries or create a new
   one. The last three commits were all splits (`tui.rs` → modules,
   `app.rs` → 24 modules, `agent.rs` → 10 modules); a new 2000-line file is a
@@ -710,9 +730,15 @@ ANSI), **aider** (input editing, diffs).
 
 - **SSE parsing is scoville's, not ours.** `llm.rs` folds `StreamEvent`s into
   `<thinking>` blocks and owns the cancel/timeout race; it never touches
-  `data: ` lines or `choices[0].delta.content` itself. Scoville assumes a plain
-  OpenAI-compatible server; there is no native function-calling path — tool
-  calls are text blocks, by design.
+  `data: ` lines or `choices[0].delta.content` itself. There is no native
+  function-calling path — tool calls are text blocks, by design.
+- **The provider id is not ours to choose.** Only the local endpoint registers as
+  `"ravyra"`; scoville's hosted providers each hardcode their own (`anthropic`,
+  `openrouter`, `copilot`). `LlmClient` records the id it actually registered and
+  aims every request at that, because a request aimed at an unregistered id fails
+  with "provider not found". A failed re-registration clears the id: scoville
+  keeps the previous provider as default, so leaving a stale id in place would
+  keep answering from an endpoint the user just switched away from.
 - **Compaction token counts are a calibrated heuristic**, not real tokenizer
   counts. The `ClassWeights` in `tokens.rs` were fitted against **one** server
   with ~10% margin. Once the server reports `usage.prompt_tokens`,
@@ -808,5 +834,7 @@ wrapping, the slash-command palette + `@path` completion, tool diffs, the
 Ctrl+D full-file preview overlay, mouse-drag selection with clipboard copy,
 workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
 the `journal` tool, the `sound` tool (synthesis, mix, sequence, cochleagram
-analysis), the `internet` video action over a SOCKS relay, the 827-test inline
-suite, and the layered compaction pipeline with the 10-section anchored summary.
+analysis), the `internet` video action over a SOCKS relay, multi-provider
+inference (local OpenAI-compatible, Anthropic, OpenRouter, Copilot), the
+843-test inline suite, and the layered compaction pipeline with the 10-section
+anchored summary.
