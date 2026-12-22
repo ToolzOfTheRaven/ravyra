@@ -639,7 +639,7 @@ impl ThemesDialog {
                 } else {
                     theme::body_text()
                 };
-                let label = if *name == theme::ThemeName::Cherry {
+                let label = if *name == theme::ThemeName::default() {
                     format!("{} (default)", name.label())
                 } else {
                     name.label().to_string()
@@ -856,7 +856,7 @@ mod tests {
         let mut dialog = ThemesDialog::new(theme::ThemeName::Cherry);
         assert_eq!(
             dialog.handle_key(KeyCode::Right),
-            DialogAction::Preview(theme::ThemeName::Dracula)
+            DialogAction::Preview(theme::ThemeName::Forest)
         );
         assert_eq!(dialog.handle_key(KeyCode::Esc), DialogAction::Cancelled);
     }
@@ -868,7 +868,7 @@ mod tests {
         dialog.handle_key(KeyCode::Right);
         assert_eq!(
             dialog.handle_key(KeyCode::Enter),
-            DialogAction::Theme(theme::ThemeName::Forest)
+            DialogAction::Theme(theme::ThemeName::Ocean)
         );
     }
 

@@ -456,7 +456,7 @@ mod tests {
         );
         assert_eq!(
             theme::ThemeName::from_name("Purple"),
-            Some(theme::ThemeName::Dracula)
+            Some(theme::ThemeName::Ravyra)
         );
         assert_eq!(
             theme::ThemeName::from_name("Green"),

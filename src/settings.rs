@@ -15,7 +15,7 @@ pub const SETTINGS_FILE: &str = "settings.yaml";
 /// from the YAML.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    /// Selected TUI color theme (Cherry/Purple/Green/Blue/Orange).
+    /// Selected TUI color theme (Ravyra/Cherry/Forest/Ocean/Orange).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
 }

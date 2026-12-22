@@ -599,16 +599,19 @@ aspirational items.
 ### 10. Look & feel
 - MUST ship a themeable palette honoring `NO_COLOR` and a 16-color fallback. All
   colors live in `tui/chrome/theme.rs`, all glyphs in `tui/chrome/glyphs.rs`.
-- Five selectable themes persisted in `settings.yaml`: `Cherry` (default, warm
-  candlelit gothic), `Dracula`, `Forest`, `Ocean`, `Orange`. Every color must flow
+- Five selectable themes persisted in `settings.yaml`: `Ravyra` (default, warm
+  gothic amethyst), `Cherry`, `Forest`, `Ocean`, `Orange`. Every color must flow
   through `tint()` so light variants and the ANSI-16 fallback stay in sync.
-- Each theme owns an **identity mark** (`ThemeName::symbol()`: 🍒 🦇 🌲 🐟 🍊) and
+- Each theme owns an **identity mark** (`ThemeName::symbol()`: 🐦‍⬛ 🍒 🌲 🐟 🍊) and
   every identity chip draws `glyphs::mark()` — header, status bar and transcript
   labels — so switching theme changes the mark everywhere at once. The theme
   picker introduces each row with its own symbol, and `symbol_ascii()` stands in
-  for terminals without emoji. The pre-rename names (`Purple`, `Green`, `Blue`)
-  stay as aliases in `from_name`, so a `settings.yaml` written by an older build
-  resolves instead of falling back to the default.
+  for terminals without emoji. Every symbol MUST measure exactly two display
+  columns (`every_symbol_is_two_columns_wide`), because the header lays lines
+  out with `UnicodeWidthStr` and any other width shifts every column after it.
+  The pre-rename names (`Purple`, `Dracula`, `Green`, `Blue`) stay as aliases in
+  `from_name`, so a `settings.yaml` written by an older build resolves instead of
+  falling back to the default.
 - Slim header bar above the chat pane; model/context info lives in the left
   side panel on wide layouts.
 - Label transcript roles inline (`[<user name>] ★ >`, `[Ravyra] <theme symbol> >`)
