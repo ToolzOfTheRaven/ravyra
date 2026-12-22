@@ -26,7 +26,7 @@ use std::time::Duration;
 // M12: these bounds are shared with the Tor HTTP stack through `crate::net`,
 // so the two transports cannot drift apart on timeout policy.
 use crate::net::{
-    classify_status, METADATA_TIMEOUT, RESPONSE_HEADER_TIMEOUT, STREAM_IDLE_TIMEOUT,
+    classify_status, MAX_REDIRECTS, METADATA_TIMEOUT, RESPONSE_HEADER_TIMEOUT, STREAM_IDLE_TIMEOUT,
 };
 
 /// Poll interval of the cancel watcher; bounds Esc latency against a silent
@@ -79,7 +79,12 @@ impl LlmClient {
             "Ravyra endpoint",
             self.config.base_url.clone(),
         )
-        .with_default_model(self.config.model.clone());
+        .with_default_model(self.config.model.clone())
+        // The redirect budget is the *shared* one. Left unset, scoville follows
+        // reqwest's default of 10 hops while the Tor stack stops at 5 — so the
+        // same looping URL was "gives up" over here and "still working" over
+        // there. One number, two stacks.
+        .with_max_redirects(MAX_REDIRECTS);
         // m6: building the provider can fail (its reqwest client), and a
         // degraded state nobody reports is indistinguishable from a working
         // one until the first turn dies with "provider not found". Say so.
@@ -1181,8 +1186,9 @@ mod tests {
         salvage_live_tool_call, split_tool_block, text_without_tool_call, tool_args_summary_of,
         Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
+    use super::MAX_REDIRECTS;
     use serde_json::json;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -1955,6 +1961,81 @@ mod tests {
         assert!(
             chain.contains("500"),
             "the status must survive a non-JSON error body: {chain}"
+        );
+    }
+
+    /// A server that answers every request with a redirect to itself, counting
+    /// every request it serves.
+    ///
+    /// The counter is the observation that matters: "the call eventually failed"
+    /// proves nothing, because a client with *no* budget also fails — just later,
+    /// at reqwest's default of 10. Counting hops separates the two.
+    async fn redirect_loop_server() -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let addr = listener.local_addr().expect("local addr");
+        let hops = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hops);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _peer)) = listener.accept().await else {
+                    return;
+                };
+                // One connection may carry several requests if the client pools;
+                // read until it hangs up, so the count is per request rather
+                // than per connection.
+                loop {
+                    let mut head = [0u8; 1024];
+                    // EOF is `Ok(0)`, not an error: treating it as one makes the
+                    // counter spin on a hung-up peer and inflate the hop count.
+                    match socket.read(&mut head).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let response = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    if socket.write_all(response.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if socket.flush().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}"), hops)
+    }
+
+    /// A looping endpoint is refused at the harness's redirect budget.
+    ///
+    /// `net::MAX_REDIRECTS` exists so the two transports cannot disagree: the
+    /// Tor stack gives up at 5 hops, and before scoville 0.1.0-alpha.4 the model
+    /// endpoint followed reqwest's default of 10 — the same looping URL was
+    /// "refused" on one stack and "still working" on the other.
+    ///
+    /// Removing `.with_max_redirects(MAX_REDIRECTS)` from `register_provider`
+    /// makes the server see 11 requests instead of 6 and this goes red, which is
+    /// the only reason it asserts a count rather than merely an error.
+    #[tokio::test]
+    async fn a_redirect_loop_is_refused_at_the_shared_budget() {
+        let (base, hops) = redirect_loop_server().await;
+        let client = LlmClient::new(stub_config(base));
+        let cancel = AtomicBool::new(false);
+
+        let result = tokio::time::timeout(Duration::from_secs(30), client.fetch_models(&cancel))
+            .await
+            .expect("a redirect loop must terminate rather than hang");
+        result.expect_err("a redirect loop is not a model list");
+
+        let served = hops.load(Ordering::Relaxed);
+        assert!(
+            served <= MAX_REDIRECTS + 1,
+            "the endpoint was followed {served} times; the shared budget is {MAX_REDIRECTS} hops"
         );
     }
 }

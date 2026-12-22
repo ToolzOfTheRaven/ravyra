@@ -33,11 +33,11 @@ cargo clippy           # clippy
 ```
 
 There is no CI and no lint config file. Tests live inline in the modules they
-cover (`mod tests`); `#[tokio::test]` for async code. Six tests are
+cover (`mod tests`); `#[tokio::test]` for async code. Seven tests are
 `#[ignore]`d because they need things a plain `cargo test` must not assume: a
-running local inference server (`llm.rs`), a real Tor bootstrap
-(`tools/internet/`), and two that write demo audio into `target/demo-sounds`
-for manual listening.
+running local inference server (`llm.rs`), a real Tor bootstrap (three in
+`tools/internet/`), and three that render audio for manual reading — two write
+into `target/demo-sounds`, one prints a cochleagram.
 
 Numbers in this file drift. Recount instead of trusting them:
 
@@ -120,11 +120,13 @@ src/
   settings.rs      Settings (appearance only: theme) as settings.yaml
 
   ── model transport ──────────────────────────────────────────────────────
-  llm.rs           LlmClient: SSE streaming, ```tool block extraction,
-                   visible_reply(), fetch_context_window(), cancel watcher
+  llm.rs           LlmClient: folds scoville's stream events, ```tool block
+                   extraction, visible_reply(), fetch_context_window(), cancel
+                   watcher. The wire protocol itself is scoville's, not ours
   net.rs           Shared HTTP policy for BOTH transports: redirect budget, head
-                   cap, zip-bomb bound, timeouts, status verdicts. reqwest and the
-                   Tor stack read these instead of keeping private copies
+                   cap, zip-bomb bound, timeouts, status verdicts. scoville's
+                   provider and the Tor stack read these instead of keeping
+                   private copies
   tokens.rs        Character-class token estimation + live calibration against
                    the server's own usage.prompt_tokens
   compaction.rs    Layered context compaction: hysteresis trigger, L1 tombstones,
@@ -188,8 +190,8 @@ src/
     render/        markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
 
-~46,400 lines of Rust including inline tests. The bulk is `tools/` (~19,500 —
-`internet` alone is ~5,200), then `tui/app/` (~7,000), then `agent/` (~3,300).
+~49,600 lines of Rust including inline tests. The bulk is `tools/` (~21,300 —
+`internet` alone is ~5,450), then `tui/app/` (~7,900), then `agent/` (~3,750).
 Run the recount command above before quoting a number.
 
 ### Data flow
@@ -698,7 +700,7 @@ ANSI), **aider** (input editing, diffs).
 - **Dialogs**: split a modal into a pure `handle_key` state machine and a `draw`
   fn, so the event loop stays thin. `dialogs/settings.rs` and
   `dialogs/preview.rs` mirror `dialogs/persona.rs`.
-- Keep functions small and single-purpose. The harness is ~46,400 lines; resist
+- Keep functions small and single-purpose. The harness is ~49,600 lines; resist
   bloat — new capabilities fit the existing module boundaries or create a new
   one. The last three commits were all splits (`tui.rs` → modules,
   `app.rs` → 24 modules, `agent.rs` → 10 modules); a new 2000-line file is a
@@ -706,10 +708,11 @@ ANSI), **aider** (input editing, diffs).
 
 ## Gotchas
 
-- **SSE parsing** in `llm.rs` handles `data: ` lines, `choices[0].delta.content`
-  and the streaming reasoning fields, synthesized into `<thinking>` blocks. It
-  assumes a plain OpenAI-compatible server; there is no native function-calling
-  path — tool calls are text blocks, by design.
+- **SSE parsing is scoville's, not ours.** `llm.rs` folds `StreamEvent`s into
+  `<thinking>` blocks and owns the cancel/timeout race; it never touches
+  `data: ` lines or `choices[0].delta.content` itself. Scoville assumes a plain
+  OpenAI-compatible server; there is no native function-calling path — tool
+  calls are text blocks, by design.
 - **Compaction token counts are a calibrated heuristic**, not real tokenizer
   counts. The `ClassWeights` in `tokens.rs` were fitted against **one** server
   with ~10% margin. Once the server reports `usage.prompt_tokens`,
@@ -804,6 +807,6 @@ local `models.yaml` config, context window auto-discovery, cell-accurate
 wrapping, the slash-command palette + `@path` completion, tool diffs, the
 Ctrl+D full-file preview overlay, mouse-drag selection with clipboard copy,
 workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
-the `journal` tool, the `sound` tool (synthesis, mix, sequence), the `internet`
-video action over a SOCKS relay, the 764-test inline suite, and the layered
-compaction pipeline with the 10-section anchored summary.
+the `journal` tool, the `sound` tool (synthesis, mix, sequence, cochleagram
+analysis), the `internet` video action over a SOCKS relay, the 827-test inline
+suite, and the layered compaction pipeline with the 10-section anchored summary.
