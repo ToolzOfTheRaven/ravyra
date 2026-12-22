@@ -881,7 +881,8 @@ mod tests {
     fn offline_tor_client(
         tag: &str,
     ) -> Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>> {
-        let dir = std::env::temp_dir().join(format!("ravyra-tor-slot-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ravyra-tor-slot-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = crate::tools::internet::tor::tor_config_for_test(&dir);
         let client = arti_client::TorClient::builder()

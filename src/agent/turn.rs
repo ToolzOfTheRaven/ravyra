@@ -112,10 +112,7 @@ pub(crate) async fn conversation_loop(
             // Same mid-task pause guard as the streaming worker: if tools have
             // already run this turn, don't accept an obvious progress update as
             // the final answer.
-            if tool_rounds > 0
-                && nudges < MAX_MID_TASK_NUDGES
-                && looks_incomplete_reply(&visible)
-            {
+            if tool_rounds > 0 && nudges < MAX_MID_TASK_NUDGES && looks_incomplete_reply(&visible) {
                 nudges += 1;
                 session.push("assistant", &visible)?;
                 session.push_message(json!({

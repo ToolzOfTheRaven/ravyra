@@ -8,7 +8,10 @@ use serde_json::Value;
 /// messages. The symbol is the active theme's mark, so it matches the header.
 pub(super) fn ravyra_label_spans() -> Vec<Span<'static>> {
     vec![
-        Span::styled(format!("[Ravyra] {}", glyphs::mark()), theme::ravyra_label()),
+        Span::styled(
+            format!("[Ravyra] {}", glyphs::mark()),
+            theme::ravyra_label(),
+        ),
         Span::styled(" > ", theme::tool_text()),
     ]
 }

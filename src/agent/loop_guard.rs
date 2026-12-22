@@ -39,8 +39,8 @@ impl LoopGuard {
     /// stopped, which is the endless loop this module exists to prevent. Sizing
     /// the window from the widest period it must serve keeps that invariant true
     /// when either number changes; `window_covers_every_period_it_detects` pins it.
-    const WINDOW: usize = (Self::CYCLE_REPEATS + 1)
-        * Self::CYCLE_PERIODS[Self::CYCLE_PERIODS.len() - 1];
+    const WINDOW: usize =
+        (Self::CYCLE_REPEATS + 1) * Self::CYCLE_PERIODS[Self::CYCLE_PERIODS.len() - 1];
 
     /// Record one completed tool call and return a verdict about whether the
     /// model is looping. Calls whose results change are progress, not a loop.
