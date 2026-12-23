@@ -8,12 +8,12 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-764_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Tests](https://img.shields.io/badge/tests-861_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
 
-`cargo build --release` · no runtime dependencies outside crates.io · no cloud, no API key, no telemetry
+`cargo build --release` · no runtime dependencies outside crates.io · no cloud, no required API key, no telemetry
 
 </div>
 
@@ -80,8 +80,8 @@ function-calling:
 | 🧠 | `remember` | durable facts into `~/.ravyra/memory.jsonl` |
 | 📓 | `journal` | Ravyra's own journal — the one durable thing that is *hers* |
 | 🧅 | `internet` | search / fetch / download / video, all through embedded Tor |
-| 🎨 | `draw_picture` | a persistent RGBA raster studio, 37 actions, undo, palettes |
-| 🔔 | `sound` | additive synthesis → WAV, plus `mix` and `sequence` |
+| 🎨 | `draw_picture` | a persistent RGBA raster studio, 47 actions, undo, palettes |
+| 🔔 | `sound` | additive synthesis → WAV, plus `mix`, `sequence` and a cochleagram `analyze` |
 | 👁️ | `view_image` | show an image to the model — only advertised to vision models |
 
 Every one of them is built to the same contract, and the contract is the point:
@@ -161,8 +161,8 @@ Paths outside the working directory get no preview rather than an unconfined rea
 
 <br>
 
-`/help` · `/clear` · `/model` · `/persona` · `/plan on|off|status` ·
-`/sessions` · `/themes` · `/quit`
+`/help` · `/clear` · `/models` · `/customprovider` · `/persona` ·
+`/plan on|off|status` · `/sessions` · `/doctor` · `/themes` · `/quit`
 
 Everything else typed with a leading `/` goes to the model.
 
@@ -241,6 +241,7 @@ local-model chat keep working.
 |---|---|---|
 | `--base-url` / `RAVYRA_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
 | `--model` / `RAVYRA_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
+| `--api-key` / `RAVYRA_API_KEY` | unset | Optional bearer token for the local endpoint |
 | `--workdir` | `.` | Directory the agent works in |
 | `--home` / `RAVYRA_HOME` | `~/.ravyra` | Sessions, memory, config |
 | `--no-internet` / `RAVYRA_OFFLINE` | unset | Skip the probe and Tor entirely |
@@ -251,7 +252,7 @@ Everything persists under `~/.ravyra/`:
 |---|---|
 | `persona.yaml` | your profile **and** Ravyra's — identity has no defaults; your name labels the chat |
 | `settings.yaml` | appearance only (theme) |
-| `models.yaml` | endpoint, model, thinking mode + request shape, vision |
+| `models.yaml` | endpoint, model, api key, thinking mode + request shape, vision, tokenizer profile |
 | `memory.jsonl` | append-only facts and episodes |
 | `journal.md` | her journal, injected at session start |
 | `sessions/*.jsonl` | transcripts, scoped by working directory |
@@ -316,8 +317,9 @@ screen. Between them: **two `mpsc` channels, nothing else.**
 └────────────────────────────────────────────────────────────┘
               │                  │
     WorkerCommand                      UiEvent
-    (Message, SetModel, Cancel     (delta, tool card,
-    RestoreSession, Shutdown)      diff, done, error)
+    (Message, SetModel, SetPlanMode,   (delta, tool card,
+    ListModels, Doctor, Cancel,         diff, done, error)
+    RestoreSession, Shutdown)
               ▼                  │
 ┌── agent worker ────────────────────────────────────────────┐
 │ worker  →  turn  →  loop_guard  →  prompt                  │
@@ -350,17 +352,17 @@ Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
 
 ```sh
 cargo build            # debug
-cargo test             # 764 inline unit tests
+cargo test             # 861 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
 
 Tests live inline in the modules they cover; `#[tokio::test]` for async code.
-Six are `#[ignore]`d because they need a live inference server, a real Tor
-bootstrap, or they write demo audio into `target/demo-sounds` for listening.
+Seven are `#[ignore]`d because they need a live inference server, a real Tor
+bootstrap, or they render audio for manual listening.
 
 ```sh
-find src -name '*.rs' | xargs wc -l | tail -1   # ~46,400 lines
+find src -name '*.rs' | xargs wc -l | tail -1   # ~51,000 lines
 ```
 
 ---
