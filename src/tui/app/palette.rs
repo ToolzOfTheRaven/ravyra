@@ -136,7 +136,7 @@ mod tests {
         app.cursor = 1;
         assert_eq!(app.palette_candidates().len(), SLASH_COMMANDS.len());
 
-        let target = palette_index("/model");
+        let target = palette_index("/customprovider");
         for _ in 0..target {
             app.handle_key(key(KeyCode::Down));
         }

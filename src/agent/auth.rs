@@ -74,6 +74,55 @@ pub(super) fn format_login_action(action: &LoginAction) -> String {
     }
 }
 
+/// What a `/logout` actually achieved.
+///
+/// Logging out is only ever a *state change*, not a command that can fail: a
+/// provider with no stored credential is already logged out, and a vendor CLI
+/// that is missing or refuses is a detail on top of that change. Reporting
+/// either as an error tells the user their sign-out broke when it succeeded.
+#[derive(Debug)]
+pub(super) enum LogoutReport {
+    /// Credentials were cleared and the vendor CLI agreed.
+    Cleared,
+    /// Nothing was stored to begin with — no sign-out was needed.
+    AlreadyClear,
+    /// The local credential is gone, but the vendor CLI step failed or is absent.
+    ClearedLocally { reason: String },
+}
+
+/// Classify a logout attempt against the provider's state before it ran.
+///
+/// `before` is read first so "already signed out" is decided without running a
+/// vendor CLI that would only fail: there is nothing to hand to `claude auth
+/// logout`. A provider that was signed in and then errors is still `ClearedLocally`
+/// — scoville drops the runtime credential before it spawns the CLI, so the
+/// sign-out happened and only the CLI's own store may still hold a token.
+pub(super) fn classify_logout(
+    before: Option<AuthState>,
+    result: std::result::Result<(), anyhow::Error>,
+) -> LogoutReport {
+    if before == Some(AuthState::LoggedOut) {
+        return LogoutReport::AlreadyClear;
+    }
+    match result {
+        Ok(()) => LogoutReport::Cleared,
+        Err(error) => LogoutReport::ClearedLocally {
+            reason: error.to_string(),
+        },
+    }
+}
+
+/// Plain-language line for a logout outcome.
+pub(super) fn format_logout_report(report: &LogoutReport) -> String {
+    match report {
+        LogoutReport::Cleared => "logged out".to_string(),
+        LogoutReport::AlreadyClear => "already signed out — nothing to clear".to_string(),
+        LogoutReport::ClearedLocally { reason } => {
+            format!("credentials cleared locally; the vendor CLI step did not run ({reason})")
+        }
+    }
+}
+
 /// Options for a login started from the TUI.
 ///
 /// `interactive` stays false on purpose. scoville's interactive mode hands the
@@ -187,6 +236,43 @@ mod tests {
         ] {
             assert!(!format_login_action(&action).is_empty());
         }
+    }
+
+    #[test]
+    fn logging_out_of_a_provider_that_was_never_signed_in_is_not_a_failure() {
+        // The bug this pins: `/logout` on an unsigned-in provider with no vendor
+        // CLI returned `Unsupported`, which the worker rendered as an error even
+        // though the sign-out had already happened.
+        let report = classify_logout(
+            Some(AuthState::LoggedOut),
+            Err(anyhow::anyhow!("logout failed for 'anthropic'")),
+        );
+        assert!(matches!(report, LogoutReport::AlreadyClear));
+        assert_eq!(
+            format_logout_report(&report),
+            "already signed out — nothing to clear"
+        );
+    }
+
+    #[test]
+    fn a_missing_vendor_cli_is_a_detail_not_a_failed_logout() {
+        let report = classify_logout(
+            Some(AuthState::LoggedIn),
+            Err(anyhow::anyhow!("Claude Code CLI not found")),
+        );
+        match report {
+            LogoutReport::ClearedLocally { reason } => {
+                assert!(reason.contains("Claude Code CLI not found"));
+            }
+            other => panic!("expected a local clear, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_clean_logout_reads_as_logged_out() {
+        let report = classify_logout(Some(AuthState::LoggedIn), Ok(()));
+        assert!(matches!(report, LogoutReport::Cleared));
+        assert_eq!(format_logout_report(&report), "logged out");
     }
 
     #[test]

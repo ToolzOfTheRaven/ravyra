@@ -113,6 +113,19 @@ impl ProviderKind {
         }
     }
 
+    /// Whether this kind has a vendor sign-in flow of its own.
+    ///
+    /// `openai_compatible` is the *custom* kind: the user points it at an
+    /// endpoint they control and supplies a key, so there is nothing to sign in
+    /// to and `/login`/`/logout` have no work to do. The hosted kinds each
+    /// delegate to a vendor CLI or a device flow, and those keep working —
+    /// which is the point of asking here rather than hardcoding a list: a user
+    /// who switches from a custom provider to GitHub Copilot must get a real
+    /// login, not a refusal.
+    pub fn has_signin_flow(self) -> bool {
+        !matches!(self, ProviderKind::OpenAiCompatible)
+    }
+
     /// The URL policy for this provider kind.
     ///
     /// `openai_compatible` keeps the loopback-only rule exactly as it was. The
@@ -355,6 +368,11 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    /// Build a config with the default vision mode.
+    ///
+    /// Production paths build one from `models.yaml` or `new_with_vision`, so
+    /// only tests reach this — kept as the obvious way to name a config.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         base_url: impl Into<String>,
         model: impl Into<String>,
@@ -543,6 +561,45 @@ fn restrict_owner_only(_path: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the *custom* kind lacks a sign-in flow. This is the rule behind
+    /// `/login` and `/logout`: a custom provider is a server the user points
+    /// ravyra at with a key they supply, so there is nothing to authenticate
+    /// against — while every hosted kind keeps its own flow, which is what makes
+    /// switching from a custom provider to GitHub Copilot and signing in still
+    /// work. Written as a loop over `all()` so a new provider kind has to decide
+    /// which side of the rule it falls on.
+    #[test]
+    fn only_the_custom_provider_lacks_a_signin_flow() {
+        assert!(
+            !ProviderKind::OpenAiCompatible.has_signin_flow(),
+            "a custom endpoint has no vendor sign-in to run"
+        );
+        for kind in ProviderKind::all() {
+            if *kind == ProviderKind::OpenAiCompatible {
+                continue;
+            }
+            assert!(
+                kind.has_signin_flow(),
+                "{} must keep its sign-in flow",
+                kind.label()
+            );
+        }
+        // The hosted kinds named in the requirement, spelled out: these are the
+        // ones a user switches to from a custom provider.
+        for kind in [
+            ProviderKind::Copilot,
+            ProviderKind::CopilotCli,
+            ProviderKind::Anthropic,
+            ProviderKind::OpenRouter,
+        ] {
+            assert!(
+                kind.has_signin_flow(),
+                "{} must stay signable-in",
+                kind.label()
+            );
+        }
+    }
 
     #[test]
     fn validated_rejects_remote_endpoints_for_the_local_provider() {

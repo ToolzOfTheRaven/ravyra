@@ -69,12 +69,16 @@ pub enum WorkerCommand {
     /// Cheap and non-blocking: scoville reads the vendor's own credential
     /// sources and reports expiry itself.
     AuthStatus,
-    /// Run the active provider's login flow.
+    /// Run a provider's login flow.
     ///
     /// This one *blocks* — scoville spawns the vendor CLI and polls its
     /// credential store until the flow completes or the deadline passes. It is
     /// raced against the cancel flag on the worker side, so Esc abandons it.
-    Login,
+    ///
+    /// `Some(name)` switches to that provider first, so `/login anthropic` is a
+    /// single command rather than a model-dialog detour. `None` keeps the
+    /// configured provider.
+    Login(Option<String>),
     /// Clear the active provider's local credentials.
     Logout,
     /// Report whether the configured endpoint, the well-known local backends and

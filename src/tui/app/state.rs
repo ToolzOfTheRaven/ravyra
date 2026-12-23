@@ -1,13 +1,14 @@
 //! The `App` root: construction and the trivial questions it answers.
 
 use crate::compaction;
+use crate::models::ModelConfig;
 use crate::tui::render::kitty;
 use ratatui::layout::Rect;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use super::git::detect_git_branch;
-use super::model::AgentState;
+use super::model::{AgentState, CostSnapshot};
 use super::text::env_number;
 use super::throughput::Throughput;
 use super::App;
@@ -26,10 +27,16 @@ impl App {
     ) -> Self {
         let price_per_m = env_number("RAVYRA_PRICE_PER_M");
         let context_window = compaction::resolve_context_window(server_context);
+        // Seeded from the display fields so the field is never empty; startup
+        // immediately replaces it with the real config via `set_model_config`,
+        // which is the one that carries the provider and the API key.
+        let model_config =
+            ModelConfig::new_with_vision(base_url.clone(), model.clone(), thinking, vision);
         Self {
             model,
             base_url: Some(base_url),
             thinking: Some(thinking.label().to_string()),
+            model_config,
             home,
             user_name,
             dialog: None,
@@ -57,6 +64,7 @@ impl App {
             throughput: Throughput::default(),
             git_branch: detect_git_branch(&workdir),
             price_per_m,
+            cost: CostSnapshot::default(),
             context_window,
             chat_area: Rect::default(),
             input_area: Rect::default(),
@@ -78,6 +86,16 @@ impl App {
     /// startup). Off renders a labeled text placeholder instead of layers.
     pub fn set_inline_images(&mut self, on: bool) {
         self.inline_images = on;
+    }
+
+    /// Replace the active model configuration.
+    ///
+    /// Called at startup with the config loaded from `models.yaml` (which is
+    /// where the provider and the API key live), and by `UiEvent::ModelChanged`
+    /// so the view always seeds `/model` from what the worker actually confirmed
+    /// rather than from the strings the status bar happens to show.
+    pub fn set_model_config(&mut self, cfg: ModelConfig) {
+        self.model_config = cfg;
     }
 
     /// Terminal-absolute image anchors from the most recent render; the

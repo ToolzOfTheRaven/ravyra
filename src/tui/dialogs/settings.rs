@@ -1,4 +1,5 @@
-//! Interactive modals for `/model`, `/persona`, `/themes` and `/sessions`.
+//! Interactive modals for `/models`, `/customprovider`, `/persona`, `/themes`
+//! and `/sessions`.
 //!
 //! Mirrors the persona form's split between a pure `handle_key` state
 //! machine and `draw`, so the TUI event loop stays thin. Settings dialogs are
@@ -22,6 +23,7 @@ use crate::persona::Persona;
 use crate::session::SessionInfo;
 use crate::tokens::TokenProfile;
 use crate::tui::chrome::{glyphs, theme};
+use crate::tui::dialogs::device_code::DeviceCodeDialog;
 use crate::tui::dialogs::persona::{self, PersonaForm};
 
 /// Thinking modes in the order offered by the dialog.
@@ -50,6 +52,12 @@ pub enum DialogAction {
     Theme(theme::ThemeName),
     /// Resume the chosen session (already loaded by the picker's owner).
     Restore(SessionInfo),
+    /// The model picker committed this model id. Only the id changes: the
+    /// provider, endpoint, key and request-shape knobs all stay as they were.
+    PickModel(String),
+    /// The provider picker named a provider to sign in to. The owner turns this
+    /// into the `/login <provider>` command rather than a second code path.
+    PickProvider(String),
     /// The persona form was submitted: persist these personas.
     Persona(Box<Persona>),
 }
@@ -549,13 +557,292 @@ impl SessionPicker {
     }
 }
 
+/// Model picker: one model out of the active provider's catalog.
+///
+/// Single-select on purpose — a request names exactly one model, so there is
+/// no such thing as a multi-selection to get wrong. The list is the provider's
+/// own `/models` response, which is the only honest source: a hand-written list
+/// would offer ids the endpoint does not serve.
+///
+/// Scrolling works like the session picker's: `set_visible_rows` says how many
+/// rows fit and the window follows the selection, so a long catalog is
+/// reachable instead of truncated at the fold.
+#[derive(Debug)]
+pub struct ModelPicker {
+    models: Vec<String>,
+    selected: usize,
+    /// Index of the first visible row in the scroll window.
+    scroll: usize,
+    /// Rows visible at once, refreshed by the draw pass.
+    visible_rows: usize,
+    /// The model active when the picker opened, marked in the list.
+    current: String,
+}
+
+impl ModelPicker {
+    pub fn new(models: Vec<String>, current: impl Into<String>) -> Self {
+        let current = current.into();
+        // Open on the model already in use, so pressing Enter without moving
+        // re-saves what is configured instead of silently switching to row 0.
+        let selected = models
+            .iter()
+            .position(|model| *model == current)
+            .unwrap_or(0);
+        Self {
+            models,
+            selected,
+            scroll: 0,
+            visible_rows: 1,
+            current,
+        }
+    }
+
+    /// Tell the picker how many list rows fit on screen (called by draw).
+    pub fn set_visible_rows(&mut self, rows: usize) {
+        self.visible_rows = rows.max(1);
+        self.fit_scroll();
+    }
+
+    /// Keep the selected row inside the `[scroll, scroll + visible)` window.
+    fn fit_scroll(&mut self) {
+        let visible = self.visible_rows.max(1);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + visible {
+            self.scroll = self.selected + 1 - visible;
+        }
+    }
+
+    fn select(&mut self, target: usize) {
+        self.selected = target.min(self.models.len().saturating_sub(1));
+        self.fit_scroll();
+    }
+
+    /// Page size for PageUp/PageDown: one screenful.
+    fn page(&self) -> usize {
+        self.visible_rows.max(1)
+    }
+
+    /// The highlighted model id, for tests.
+    #[cfg(test)]
+    pub fn highlighted(&self) -> Option<&str> {
+        self.models.get(self.selected).map(String::as_str)
+    }
+
+    /// Apply one key press; Enter commits the highlighted model.
+    pub fn handle_key(&mut self, code: KeyCode) -> DialogAction {
+        match code {
+            KeyCode::Esc => DialogAction::Cancelled,
+            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
+                self.select(self.selected.saturating_sub(1));
+                DialogAction::Continue
+            }
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                self.select(self.selected + 1);
+                DialogAction::Continue
+            }
+            KeyCode::PageUp => {
+                self.select(self.selected.saturating_sub(self.page()));
+                DialogAction::Continue
+            }
+            KeyCode::PageDown => {
+                self.select(self.selected + self.page());
+                DialogAction::Continue
+            }
+            KeyCode::Home => {
+                self.select(0);
+                DialogAction::Continue
+            }
+            KeyCode::End => {
+                self.select(usize::MAX);
+                DialogAction::Continue
+            }
+            KeyCode::Enter => self
+                .models
+                .get(self.selected)
+                .cloned()
+                .map(DialogAction::PickModel)
+                .unwrap_or(DialogAction::Cancelled),
+            _ => DialogAction::Continue,
+        }
+    }
+
+    /// Title with a position indicator (`models 3/42`) so an overflowing list
+    /// is visibly not the whole list.
+    pub fn title(&self) -> String {
+        if self.models.is_empty() {
+            " models ".to_string()
+        } else {
+            format!(" models {}/{} ", self.selected + 1, self.models.len())
+        }
+    }
+
+    fn rows(&self) -> Vec<Line<'static>> {
+        let end = (self.scroll + self.visible_rows).min(self.models.len());
+        self.models[self.scroll..end]
+            .iter()
+            .enumerate()
+            .map(|(offset, model)| {
+                let i = self.scroll + offset;
+                let active = i == self.selected;
+                let style = if active {
+                    theme::palette_selected()
+                } else {
+                    theme::body_text()
+                };
+                let marker = if active { glyphs::star() } else { " " };
+                let mut spans = vec![
+                    Span::styled(format!(" {marker} "), style),
+                    Span::styled(model.clone(), style),
+                ];
+                // The model already in use is marked, so the list shows what a
+                // change would actually change.
+                if *model == self.current {
+                    spans.push(Span::styled(
+                        "  ◀ active",
+                        style.add_modifier(Modifier::ITALIC),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    }
+}
+
+/// Provider picker: which hosted provider to sign in to.
+///
+/// A bare `/login` on a custom endpoint has nothing to authenticate against —
+/// its credential is the key in `/customprovider` — so "sign in to whom?" is the
+/// one question worth asking, and answering it here saves the user typing
+/// `/login <provider>` by hand. The list is derived from
+/// [`ProviderKind::has_signin_flow`] rather than written out, so a new hosted
+/// kind appears here without this dialog knowing about it.
+#[derive(Debug)]
+pub struct ProviderPicker {
+    providers: Vec<ProviderKind>,
+    selected: usize,
+    /// The provider active when the picker opened, marked in the list.
+    current: ProviderKind,
+}
+
+impl ProviderPicker {
+    /// Every kind with a vendor sign-in flow, opened on the active provider
+    /// when it is one of them.
+    pub fn new(current: ProviderKind) -> Self {
+        let providers: Vec<ProviderKind> = ProviderKind::all()
+            .iter()
+            .copied()
+            .filter(|kind| kind.has_signin_flow())
+            .collect();
+        // Open on the provider already configured, so Enter without moving
+        // re-runs the flow for the one in use.
+        let selected = providers
+            .iter()
+            .position(|kind| *kind == current)
+            .unwrap_or(0);
+        Self {
+            providers,
+            selected,
+            current,
+        }
+    }
+
+    /// The highlighted provider's label, for tests.
+    #[cfg(test)]
+    pub fn highlighted(&self) -> Option<&str> {
+        self.providers.get(self.selected).map(|kind| kind.label())
+    }
+
+    /// Apply one key press; Enter commits the highlighted provider.
+    pub fn handle_key(&mut self, code: KeyCode) -> DialogAction {
+        match code {
+            KeyCode::Esc => DialogAction::Cancelled,
+            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
+                self.selected = self.selected.saturating_sub(1);
+                DialogAction::Continue
+            }
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                self.selected = (self.selected + 1).min(self.providers.len().saturating_sub(1));
+                DialogAction::Continue
+            }
+            KeyCode::Home => {
+                self.selected = 0;
+                DialogAction::Continue
+            }
+            KeyCode::End => {
+                self.selected = self.providers.len().saturating_sub(1);
+                DialogAction::Continue
+            }
+            KeyCode::Enter => self
+                .providers
+                .get(self.selected)
+                .map(|kind| DialogAction::PickProvider(kind.label().to_string()))
+                .unwrap_or(DialogAction::Cancelled),
+            _ => DialogAction::Continue,
+        }
+    }
+
+    /// Title with a position indicator (`sign in 2/4`).
+    pub fn title(&self) -> String {
+        if self.providers.is_empty() {
+            " sign in ".to_string()
+        } else {
+            format!(" sign in {}/{} ", self.selected + 1, self.providers.len())
+        }
+    }
+
+    fn rows(&self) -> Vec<Line<'static>> {
+        self.providers
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                let active = i == self.selected;
+                let style = if active {
+                    theme::palette_selected()
+                } else {
+                    theme::body_text()
+                };
+                let marker = if active { glyphs::star() } else { " " };
+                let mut spans = vec![
+                    Span::styled(format!(" {marker} "), style),
+                    Span::styled(kind.label().to_string(), style.add_modifier(Modifier::BOLD)),
+                    // The endpoint the switch would point at, so the list shows
+                    // what picking a row actually changes.
+                    Span::styled(
+                        format!("  {}", kind.default_base_url()),
+                        theme::reasoning_gutter(),
+                    ),
+                ];
+                // The provider already configured is marked, so the difference
+                // between rows is visible instead of implied.
+                if *kind == self.current {
+                    spans.push(Span::styled(
+                        "  ◀ active",
+                        style.add_modifier(Modifier::ITALIC),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    }
+}
+
 /// Either modal dialog, held by the app while it is open.
 #[derive(Debug)]
 pub enum SettingsDialog {
     Model(ModelDialog),
+    /// The `/models` single-select picker.
+    Models(ModelPicker),
+    /// The `/login` provider picker.
+    Providers(ProviderPicker),
     Persona(PersonaForm),
     Themes(ThemesDialog),
     Sessions(SessionPicker),
+    /// A device-code sign-in waiting on the user (GitHub Copilot, Claude).
+    ///
+    /// Opened by the worker rather than by a key press: the code only exists
+    /// once scoville has started the flow.
+    DeviceCode(DeviceCodeDialog),
 }
 
 impl SettingsDialog {
@@ -564,6 +851,9 @@ impl SettingsDialog {
             Self::Model(form) => form.handle_key(code),
             Self::Themes(form) => form.handle_key(code),
             Self::Sessions(form) => form.handle_key(code),
+            Self::Models(form) => form.handle_key(code),
+            Self::Providers(form) => form.handle_key(code),
+            Self::DeviceCode(form) => form.handle_key(code),
             Self::Persona(form) => match form.handle_key(code) {
                 persona::PersonaFormAction::Continue => DialogAction::Continue,
                 persona::PersonaFormAction::Skipped => DialogAction::Cancelled,
@@ -581,7 +871,7 @@ impl SettingsDialog {
             Self::Model(form) => draw_modal(
                 frame,
                 area,
-                " model settings ",
+                " custom provider ",
                 form.rows(),
                 " Tab/↓ next · ↑/BackTab back · ←/→ move/choose · Enter save · Esc cancel ",
             ),
@@ -593,6 +883,13 @@ impl SettingsDialog {
                 " ←/→ preview · Enter save · Esc cancel ",
             ),
             Self::Persona(form) => persona::draw(frame, area, form),
+            Self::DeviceCode(form) => draw_modal(
+                frame,
+                area,
+                " sign in ",
+                form.rows(),
+                " Esc to abandon — the sign-in keeps waiting until it does ",
+            ),
             Self::Sessions(form) => {
                 // Reserve two border rows plus the help line; whatever is
                 // left is the list budget the picker scrolls within.
@@ -606,6 +903,28 @@ impl SettingsDialog {
                     " ↑/↓ choose · PgUp/PgDn/Home/End page · Enter resume · Esc cancel ",
                 );
             }
+            Self::Models(form) => {
+                // Same budget as the session picker: a catalog can run to
+                // hundreds of ids, so this one scrolls too.
+                let budget = area.height.saturating_sub(3) as usize;
+                form.set_visible_rows(budget);
+                draw_modal(
+                    frame,
+                    area,
+                    &form.title(),
+                    form.rows(),
+                    " ↑/↓ choose · PgUp/PgDn/Home/End page · Enter select · Esc cancel ",
+                );
+            }
+            // No scroll window here: the list is one row per hosted provider,
+            // which is short enough that a fold is not a real risk.
+            Self::Providers(form) => draw_modal(
+                frame,
+                area,
+                &form.title(),
+                form.rows(),
+                " ↑/↓ choose · Enter sign in · Esc cancel ",
+            ),
         }
     }
 }
@@ -884,6 +1203,45 @@ mod tests {
         panic!("the model dialog has no field named {label}");
     }
 
+    /// The picker draws every hosted provider, marks the configured one, and
+    /// leaves the custom kind out: the rows are the part the user reads, so they
+    /// are worth asserting on rather than trusting `handle_key` alone.
+    #[test]
+    fn provider_picker_draws_hosted_providers_and_marks_the_active_one() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut dialog = SettingsDialog::Providers(ProviderPicker::new(ProviderKind::CopilotCli));
+        let mut terminal = Terminal::new(TestBackend::new(72, 16)).expect("test terminal");
+        terminal
+            .draw(|frame| dialog.draw(frame, frame.area()))
+            .expect("draw");
+
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+
+        for kind in ProviderKind::all().iter().filter(|k| k.has_signin_flow()) {
+            assert!(
+                rendered.contains(kind.label()),
+                "{} must be offered in the picker",
+                kind.label()
+            );
+        }
+        assert!(
+            !rendered.contains(ProviderKind::OpenAiCompatible.label()),
+            "the custom kind has no sign-in flow and must not be offered"
+        );
+        assert!(
+            rendered.contains('◀'),
+            "the configured provider must be marked as active"
+        );
+    }
+
     #[test]
     fn theme_dialog_asks_for_preview_then_cancel() {
         let mut dialog = ThemesDialog::new(theme::ThemeName::Cherry);
@@ -931,6 +1289,10 @@ mod tests {
             SettingsDialog::Model(ModelDialog::new(&cfg())),
             SettingsDialog::Themes(ThemesDialog::new(theme::ThemeName::Cherry)),
             SettingsDialog::Sessions(SessionPicker::new(vec![session("session-100")])),
+            SettingsDialog::Models(ModelPicker::new(
+                vec!["alpha".to_string(), "beta".to_string()],
+                "alpha",
+            )),
         ];
         for dialog in dialogs.iter_mut() {
             terminal
@@ -1012,6 +1374,89 @@ mod tests {
         assert!(matches!(
             picker.handle_key(KeyCode::Enter),
             DialogAction::Restore(first) if first.id == "session-0"
+        ));
+    }
+
+    /// The picker commits exactly one id: a request names one model, so there
+    /// is no multi-select to get wrong, and Enter is the whole commit.
+    #[test]
+    fn model_picker_commits_one_selected_id() {
+        let mut picker = ModelPicker::new(
+            vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()],
+            "alpha",
+        );
+        assert_eq!(picker.handle_key(KeyCode::Down), DialogAction::Continue);
+        assert_eq!(
+            picker.handle_key(KeyCode::Enter),
+            DialogAction::PickModel("beta".to_string())
+        );
+
+        // Up from the top stays at the top rather than wrapping or underflowing.
+        let mut picker = ModelPicker::new(vec!["alpha".to_string()], "alpha");
+        picker.handle_key(KeyCode::Up);
+        assert_eq!(picker.highlighted(), Some("alpha"));
+        // Down past the end clamps instead of running off the list.
+        picker.handle_key(KeyCode::End);
+        assert_eq!(picker.highlighted(), Some("alpha"));
+        assert!(matches!(
+            picker.handle_key(KeyCode::Enter),
+            DialogAction::PickModel(id) if id == "alpha"
+        ));
+    }
+
+    /// The picker opens on the model already in use, so pressing Enter without
+    /// moving re-saves the current model instead of silently switching to row 0.
+    #[test]
+    fn model_picker_opens_on_the_model_in_use() {
+        let catalog = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        let mut picker = ModelPicker::new(catalog, "gamma");
+        assert_eq!(picker.highlighted(), Some("gamma"));
+        assert!(
+            matches!(
+                picker.handle_key(KeyCode::Enter),
+                DialogAction::PickModel(id) if id == "gamma"
+            ),
+            "Enter without moving must keep the current model"
+        );
+
+        // A model the catalog does not contain must not panic or mis-select.
+        let picker = ModelPicker::new(vec!["alpha".to_string()], "not-in-catalog");
+        assert_eq!(picker.highlighted(), Some("alpha"));
+    }
+
+    /// H2 for the model picker: a catalog runs to hundreds of ids, so the window
+    /// has to follow the selection or most of the list is unreachable.
+    #[test]
+    fn model_picker_scrolls_to_reach_rows_below_the_fold() {
+        let catalog: Vec<String> = (0..40).map(|i| format!("model-{i}")).collect();
+        let mut picker = ModelPicker::new(catalog, "model-0");
+        picker.set_visible_rows(4);
+        for _ in 0..6 {
+            picker.handle_key(KeyCode::Down);
+        }
+        assert_eq!(picker.selected, 6);
+        assert!(picker.scroll > 0, "the window must follow the selection");
+        picker.handle_key(KeyCode::PageUp);
+        assert_eq!(picker.selected, 2);
+        picker.handle_key(KeyCode::End);
+        assert_eq!(picker.selected, 39);
+        picker.handle_key(KeyCode::Home);
+        assert_eq!(picker.selected, 0);
+        assert_eq!(picker.scroll, 0);
+        assert!(matches!(
+            picker.handle_key(KeyCode::Enter),
+            DialogAction::PickModel(id) if id == "model-0"
+        ));
+    }
+
+    /// Esc abandons the picker without committing anything.
+    #[test]
+    fn model_picker_esc_cancels_without_committing() {
+        let mut picker = ModelPicker::new(vec!["alpha".to_string(), "beta".to_string()], "alpha");
+        picker.handle_key(KeyCode::Down);
+        assert!(matches!(
+            picker.handle_key(KeyCode::Esc),
+            DialogAction::Cancelled
         ));
     }
 

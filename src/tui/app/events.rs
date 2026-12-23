@@ -2,11 +2,15 @@
 
 use crate::llm::text_without_tool_call;
 use crate::tui::chrome::glyphs;
+use crate::tui::dialogs::device_code::DeviceCodeDialog;
+use crate::tui::dialogs::settings;
 use std::time::Instant;
 
 use super::text::split_thinking;
 
-use super::model::{AgentState, StreamingBuf, ToolCard, ToolStatus, TranscriptItem, UiEvent};
+use super::model::{
+    AgentState, CostSnapshot, StreamingBuf, ToolCard, ToolStatus, TranscriptItem, UiEvent,
+};
 use super::App;
 impl App {
     /// Apply one event from the agent worker.
@@ -122,6 +126,21 @@ impl App {
             UiEvent::ContextUsage { tokens } => {
                 self.session_tokens = tokens;
             }
+            // Cost arrives only from the worker's ledger: the sidebar must show
+            // catalog-priced numbers, never the status bar's env-var guess.
+            UiEvent::CostUpdate {
+                session_usd,
+                last_turn_usd,
+                priced_calls,
+                unpriced_calls,
+            } => {
+                self.cost = CostSnapshot {
+                    session_usd,
+                    last_turn_usd,
+                    priced_calls,
+                    unpriced_calls,
+                };
+            }
             UiEvent::TurnDone => {
                 // A cancelled turn reports in twice: `run_turn` sends
                 // `Cancelled` and returns Ok, so this always follows it. The
@@ -196,12 +215,49 @@ impl App {
                 self.model = cfg.model.clone();
                 self.base_url = Some(cfg.base_url.clone());
                 self.thinking = Some(cfg.thinking.label().to_string());
+                // The whole config, not just the display fields: this is the
+                // worker's confirmation, and it carries the provider and the API
+                // key that a model switch must not lose.
+                self.set_model_config(cfg.clone());
                 self.vision = cfg.vision;
                 self.model_supports_images = supports_images;
                 // A different model can report a different context window.
                 // Keep the meter's denominator in step with the worker's new
                 // compaction policy instead of showing last model's budget.
                 self.context_window = context_window.max(1);
+            }
+            UiEvent::DeviceCode {
+                message,
+                verification_url,
+                user_code,
+            } => {
+                // The code is the one thing a human must transcribe by hand, so
+                // it gets a modal instead of a wrapped transcript line. The
+                // worker keeps polling either way: closing this changes nothing
+                // about the login, and the transcript still carries the line for
+                // anyone who scrolls back.
+                self.transcript.push(TranscriptItem::Note(message.clone()));
+                self.dialog = Some(settings::SettingsDialog::DeviceCode(DeviceCodeDialog::new(
+                    message,
+                    verification_url,
+                    user_code,
+                )));
+            }
+            UiEvent::ModelList(models) => {
+                // An empty catalog is a fact worth stating, not a dialog with
+                // nothing to choose in it: the endpoint answered and it has no
+                // models. Opening a picker nobody can act on reads as a hang.
+                if models.is_empty() {
+                    self.transcript.push(TranscriptItem::Note(
+                        "no models reported by server".to_string(),
+                    ));
+                    return;
+                }
+                // Open on the model in use, so the list shows what a change
+                // would change instead of starting at row 0.
+                self.dialog = Some(settings::SettingsDialog::Models(
+                    settings::ModelPicker::new(models, self.model.clone()),
+                ));
             }
             UiEvent::Note(text) => {
                 self.transcript.push(TranscriptItem::Note(text));
@@ -447,6 +503,23 @@ mod tests {
                 "a terminal event must release the indicator"
             );
         }
+    }
+
+    /// The cost line must reach the panel intact: whatever the worker's
+    /// ledger priced is what the sidebar draws, verbatim.
+    #[test]
+    fn cost_update_lands_on_the_snapshot_for_the_panel() {
+        let mut app = seeded_app();
+        app.apply_event(UiEvent::CostUpdate {
+            session_usd: 0.0421,
+            last_turn_usd: Some(0.0012),
+            priced_calls: 3,
+            unpriced_calls: 1,
+        });
+        assert_eq!(app.cost.session_usd, 0.0421);
+        assert_eq!(app.cost.last_turn_usd, Some(0.0012));
+        assert_eq!(app.cost.priced_calls, 3);
+        assert_eq!(app.cost.unpriced_calls, 1);
     }
 
     #[test]

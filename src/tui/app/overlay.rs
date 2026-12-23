@@ -53,6 +53,23 @@ impl App {
                 self.apply_theme(name);
                 InputAction::None
             }
+            settings::DialogAction::PickModel(model) => {
+                // Only the id moves. Provider, endpoint, key, thinking and
+                // vision stay exactly as configured, and sending the whole
+                // config back is what makes the worker persist it to
+                // `models.yaml` like any other model change.
+                let mut cfg = self.model_config.clone();
+                cfg.model = model.clone();
+                self.transcript
+                    .push(TranscriptItem::Note(format!("switching model to {model}")));
+                InputAction::SetModel(cfg)
+            }
+            settings::DialogAction::PickProvider(provider) => {
+                // The picker's answer *is* the `/login <provider>` command: same
+                // action, same worker path, so the shortcut and the dialog can
+                // never drift into two different sign-in behaviours.
+                InputAction::Login(Some(provider))
+            }
             settings::DialogAction::Restore(info) => self.restore_session(&info),
             settings::DialogAction::Persona(persona) => {
                 self.dialog = None;
@@ -115,7 +132,7 @@ mod tests {
     use crate::tui::chrome::theme;
     use crate::tui::dialogs::settings;
     #[test]
-    fn model_command_opens_dialog_and_submits_config() {
+    fn config_command_opens_dialog_and_submits_config() {
         let mut app = App::new(
             "test-model".to_string(),
             "http://127.0.0.1:8080/v1".to_string(),
@@ -124,7 +141,7 @@ mod tests {
             temp_home("model-dialog"),
             None,
         );
-        type_command(&mut app, "/model");
+        type_command(&mut app, "/customprovider");
         assert!(matches!(
             app.dialog,
             Some(settings::SettingsDialog::Model(_))
@@ -134,7 +151,7 @@ mod tests {
         // the live dialog, so adding a field cannot desync this test.
         let fields = match &app.dialog {
             Some(settings::SettingsDialog::Model(dialog)) => dialog.field_count(),
-            _ => panic!("/model did not open the model dialog"),
+            _ => panic!("/customprovider did not open the provider dialog"),
         };
         for _ in 0..fields - 1 {
             assert!(matches!(
@@ -163,7 +180,7 @@ mod tests {
             temp_home("model-cancel"),
             None,
         );
-        type_command(&mut app, "/model");
+        type_command(&mut app, "/customprovider");
         assert!(matches!(
             app.handle_key(key(KeyCode::Esc)),
             InputAction::None
