@@ -34,6 +34,16 @@ impl App {
                 // rate the *user* sees, including whatever the event channel
                 // added on the way — and so no new plumbing is needed.
                 self.throughput.observe(&delta, Instant::now());
+                // Move the context meter while the reply is still arriving. The
+                // worker measures the context *before* it asks, and Strata
+                // reports `usage` only in the final chunk, so without this the
+                // number sits frozen at the pre-request count for the whole
+                // generation while the real window climbs underneath it.
+                //
+                // GENERIC weights rather than the session's calibrated profile:
+                // this is a live overlay between two authoritative measurements,
+                // and the worker's calibrated count replaces it moments later.
+                self.stream_weighted += crate::tokens::weight_sum(crate::tokens::GENERIC, &delta);
                 self.streaming
                     .get_or_insert_with(|| StreamingBuf {
                         text: String::new(),
@@ -115,6 +125,10 @@ impl App {
             }
             UiEvent::ContextUsage { tokens } => {
                 self.session_tokens = tokens;
+                // The worker's count now includes everything this reply cost, so
+                // the overlay is spent. Clearing it here is what keeps the two
+                // from compounding into a double count.
+                self.stream_weighted = 0;
             }
             UiEvent::TurnDone => {
                 // A cancelled turn reports in twice: `run_turn` sends
@@ -501,6 +515,90 @@ mod tests {
         // shrinks the context is reflected instead of being masked.
         app.apply_event(UiEvent::ContextUsage { tokens: 4_096 });
         assert_eq!(app.context_percent(), 12);
+    }
+
+    /// The meter must move *during* a reply, not only at loop boundaries.
+    ///
+    /// Mike's report: the displayed usage trails the real one he sees in Strata.
+    /// Cause: the worker measures before it asks and Strata reports `usage` in
+    /// the final chunk, so a long generation left the header frozen at the
+    /// pre-request count. The overlay closes that gap.
+    #[test]
+    fn the_meter_moves_while_a_reply_is_streaming() {
+        let mut app = seeded_app();
+        app.session_tokens = 10_000;
+        app.stream_weighted = 0;
+        let before = app.context_tokens();
+
+        // 1000 letters at 215 thousandths each = 215 tokens of reply.
+        app.apply_event(UiEvent::Delta("x".repeat(1_000)));
+        assert_eq!(
+            app.context_tokens(),
+            before + 215,
+            "a streaming reply must raise the meter"
+        );
+        // And the authoritative count is untouched by it — the guard above.
+        assert_eq!(app.session_tokens, 10_000);
+    }
+
+    /// The overlay must be spent when the worker reports, or the reply would be
+    /// counted twice: once in the stream weight, once in the worker's number.
+    #[test]
+    fn an_authoritative_report_replaces_the_overlay_instead_of_adding_to_it() {
+        let mut app = seeded_app();
+        app.session_tokens = 10_000;
+        app.apply_event(UiEvent::Delta("x".repeat(1_000)));
+        assert_eq!(app.context_tokens(), 10_215);
+
+        // The worker's count already includes that reply.
+        app.apply_event(UiEvent::ContextUsage { tokens: 10_215 });
+        assert_eq!(
+            app.context_tokens(),
+            10_215,
+            "the overlay must not stack on the authoritative count"
+        );
+        assert_eq!(app.stream_weighted, 0);
+    }
+
+    /// Costing a stream one delta at a time must not inflate it. Rounding each
+    /// chunk up would report hundreds of phantom tokens for a fragmented reply.
+    #[test]
+    fn a_fragmented_stream_costs_the_same_as_the_whole_reply() {
+        let text = "the quick brown fox jumps over the lazy dog".repeat(10);
+
+        let mut whole = seeded_app();
+        whole.apply_event(UiEvent::Delta(text.clone()));
+
+        let mut fragmented = seeded_app();
+        let mut piece = [0u8; 4];
+        for character in text.chars() {
+            fragmented.apply_event(UiEvent::Delta(
+                character.encode_utf8(&mut piece).to_string(),
+            ));
+        }
+
+        assert_eq!(
+            fragmented.context_tokens(),
+            whole.context_tokens(),
+            "fragmenting the stream changed the meter"
+        );
+    }
+
+    /// A cancelled or finished reply must not leave its weight behind for the
+    /// next turn to stack on.
+    #[test]
+    fn starting_a_turn_clears_the_previous_reply_s_overlay() {
+        let mut app = seeded_app();
+        app.session_tokens = 10_000;
+        app.apply_event(UiEvent::Delta("x".repeat(1_000)));
+        assert_eq!(app.context_tokens(), 10_215);
+
+        app.begin_turn();
+        assert_eq!(
+            app.context_tokens(),
+            10_000,
+            "last turn's stream must not be charged to this one"
+        );
     }
 
     /// After Esc the turn is over. A tool that was still running when the user

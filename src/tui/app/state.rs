@@ -58,6 +58,7 @@ impl App {
             scroll_target: 0,
             streaming: None,
             session_tokens: 0,
+            stream_weighted: 0,
             throughput: Throughput::default(),
             git_branch: detect_git_branch(&workdir),
             context_window,

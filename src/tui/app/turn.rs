@@ -15,6 +15,12 @@ impl App {
         // one starting now. Dropping it here means the readout resets instead of
         // reporting last turn's speed as if it were measured this turn.
         self.throughput.reset();
+        // Same reasoning for the meter overlay: the new turn's first delta would
+        // otherwise stack on the previous reply's leftover weight. The worker
+        // sends a fresh authoritative count before it asks, which clears this
+        // anyway — resetting here just means the header never shows a figure
+        // that belongs to a turn that already ended.
+        self.stream_weighted = 0;
         self.compacting = false;
         self.compaction_started = None;
         self.git_branch = detect_git_branch(&self.workdir);

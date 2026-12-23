@@ -126,7 +126,27 @@ pub struct App {
     scroll_target: u16,
     streaming: Option<StreamingBuf>,
     /// Cumulative token estimate for the whole session (context meter).
+    ///
+    /// Worker-authoritative: only `UiEvent::ContextUsage` writes it, because
+    /// the system prompt, tool schemas and tool results never stream through
+    /// here as deltas. See `stream_weighted` for what moves during a reply.
     session_tokens: usize,
+    /// Raw character weight of the reply being streamed, in thousandths of a
+    /// token, added on top of `session_tokens` for display only.
+    ///
+    /// The worker measures the context *before* it asks, and Strata reports
+    /// `usage` in the final chunk of the stream — so without this the meter sat
+    /// frozen at the pre-request count for the whole generation while the real
+    /// window climbed underneath it.
+    ///
+    /// Kept un-rounded like `Throughput::weighted` on purpose: costing a stream
+    /// one delta at a time and rounding each up would inflate a fragmented reply
+    /// by hundreds of phantom tokens. Truncation happens once, at display.
+    ///
+    /// A display overlay, never folded into `session_tokens`, which must stay a
+    /// pure measurement (see the guard in events.rs). Cleared whenever the
+    /// worker reports an authoritative count, so the two cannot compound.
+    stream_weighted: u64,
     /// Working directory shown in the status bar.
     workdir: PathBuf,
     /// Git branch of the workdir, refreshed at turn start.
