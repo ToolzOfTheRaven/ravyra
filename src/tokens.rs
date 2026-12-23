@@ -348,18 +348,46 @@ impl TokenCalibration {
         self.ratio_milli
     }
 
-    /// Fold one (estimate, server-reported) pair into the average.
+    /// Fold one (estimate, server-reported) pair into the calibration.
+    ///
+    /// `estimated` is what the meter produced for that request — the calibrated
+    /// value once a correction is active, the raw heuristic while it is not —
+    /// and `reported` is the server's own count for the same request. The two
+    /// are only comparable after undoing the correction: the quotient is
+    /// multiplied back by the factor [`apply`](Self::apply) actually used, which
+    /// recovers the true ratio. De-flating matters because a blend's fixed point
+    /// sits where observed equals target: feed it the deflated quotient and that
+    /// point lands at 1000·√ρ, leaving a permanent residual undercount (≈20% at
+    /// ρ=1.56×) that no amount of samples ever removes — the mechanism behind
+    /// the usage reading low and compaction starting late.
     ///
     /// Asymmetric on purpose. Under-counting is corrected **in full**: it is the
     /// failure that overflows the window and gets the request rejected. Over-
     /// counting is corrected only **half-way**, because it merely compacts early
     /// — and chasing a downward correction aggressively is exactly how a harness
     /// ends up under-counting on the next, differently-shaped request.
+    ///
+    /// The first usable report is **adopted outright** instead of blended from
+    /// 1000: blending approaches ρ from below, and the residual undercount is
+    /// precisely the direction that overflows the window. [`MIN_SAMPLES`] still
+    /// gates [`apply`](Self::apply), so a bizarre first report cannot move the
+    /// count — it only seeds what the blend starts from, and the second report
+    /// can still correct it.
     pub fn observe(&mut self, estimated: usize, reported: usize) {
         if estimated == 0 || reported == 0 {
             return;
         }
-        let ratio = (reported as u64 * 1_000 / estimated as u64) as u32;
+        // De-flation uses the factor `apply` really used: nothing while gated
+        // (apply returns the raw estimate), `ratio_milli` once active.
+        let applied = if self.is_active() {
+            u64::from(self.ratio_milli)
+        } else {
+            u64::from(EXACT_MILLI)
+        };
+        // Clamped before the cast so an absurd report cannot overflow u32 on
+        // its way to the band clamp below.
+        let ratio = ((reported as u64).saturating_mul(applied) / (estimated as u64))
+            .min(u64::from(RATIO_MAX_MILLI)) as u32;
         let target = if ratio >= EXACT_MILLI {
             ratio
         } else {
@@ -373,11 +401,16 @@ impl TokenCalibration {
         } else {
             target
         };
-        // Blend in the new observation, one integer expression so the two
-        // halves cannot round apart from each other.
-        let blended = u64::from(self.ratio_milli) * u64::from(OLD_SAMPLE_MILLI)
-            + u64::from(target) * u64::from(NEW_SAMPLE_MILLI);
-        self.ratio_milli = (blended / u64::from(EXACT_MILLI)) as u32;
+        if self.samples == 0 {
+            // First ground truth: seed the correction with it outright.
+            self.ratio_milli = target;
+        } else {
+            // Blend in the new observation, one integer expression so the two
+            // halves cannot round apart from each other.
+            let blended = u64::from(self.ratio_milli) * u64::from(OLD_SAMPLE_MILLI)
+                + u64::from(target) * u64::from(NEW_SAMPLE_MILLI);
+            self.ratio_milli = (blended / u64::from(EXACT_MILLI)) as u32;
+        }
         self.samples += 1;
     }
 
@@ -557,27 +590,43 @@ mod tests {
     }
 
     /// The whole point of M11: a server that counts twice what we predicted must
-    /// pull the count up, and only after it has been observed more than once.
+    /// pull the count up — all the way to the true ratio, and only after it has
+    /// been observed more than once. This is also the guard for the de-flation:
+    /// the pre-fix blend converged to 1000·√ρ (~1414 here) and left the count
+    /// permanently under, which is what made the usage read low and compaction
+    /// start late. Revert the de-flation and the ρ assertions go red.
     #[test]
-    fn under_counting_is_corrected_upward() {
+    fn under_counting_is_corrected_to_the_true_ratio_not_its_square_root() {
         let mut calibration = TokenCalibration::default();
+
+        // Round 1 (gated): the raw estimate goes in, the report seeds the
+        // correction, but apply still returns the untouched estimate.
         calibration.observe(1_000, 2_000);
         assert!(
             !calibration.is_active(),
             "one sample is not enough to move it"
         );
         assert_eq!(calibration.apply(1_000), 1_000);
+        assert_eq!(calibration.ratio_milli(), 2_000, "first report seeds it");
 
+        // Round 2 (still gated): apply returned the raw estimate, so the pair
+        // is comparable as-is and the correction activates at exactly ρ.
         calibration.observe(1_000, 2_000);
         assert!(calibration.is_active());
-        assert!(
-            calibration.apply(1_000) > 1_000,
-            "a 2x under-count must raise the estimate"
+        assert_eq!(calibration.ratio_milli(), 2_000);
+
+        // Round 3+ (active): the worker feeds back the *calibrated* estimate,
+        // exactly as `Worker` does — the de-flated ratio stays pinned at ρ.
+        for _ in 0..10 {
+            let estimated = calibration.apply(1_000);
+            calibration.observe(estimated, 2_000);
+        }
+        assert_eq!(
+            calibration.ratio_milli(),
+            2_000,
+            "fixed point must be ρ, not √ρ"
         );
-        assert!(
-            calibration.apply(1_000) < 2_000,
-            "one sample moves the average, it does not jump to it"
-        );
+        assert_eq!(calibration.apply(1_000), 2_000);
     }
 
     /// Over-counting is corrected half-way, never in full: chasing a downward

@@ -65,7 +65,7 @@ impl App {
                         .as_ref()
                         .map_or(0.0, |s| s.started.elapsed().as_secs_f32());
                     spans.push(Span::styled(
-                        format!(" {spin} thinking… {elapsed:.0}s · ~{} tok ", self.tokens),
+                        format!(" {spin} thinking… {elapsed:.0}s "),
                         theme::status_bar(),
                     ));
                 }
@@ -132,6 +132,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::model::AgentState;
     use super::super::testkit::seeded_app;
     use super::App;
 
@@ -149,6 +150,22 @@ mod tests {
         let mut app = seeded_app();
         app.git_branch = Some("main".to_string());
         assert!(status_text(&app, 120).contains("Branch: main"));
+    }
+
+    /// The thinking line is an activity line, not a meter: token counts live
+    /// only in the side panel and the status ctx. If a token count ever creeps
+    /// back into the activity span, this goes red.
+    #[test]
+    fn the_thinking_line_carries_no_token_count() {
+        let mut app = seeded_app();
+        app.state = AgentState::Thinking;
+        app.session_tokens = 12_345;
+        let text = app.status_activity_text();
+        assert!(text.contains("thinking…"), "activity missing: {text}");
+        assert!(
+            !text.contains("tok") && !text.contains("12345"),
+            "token count leaked into the activity line: {text}"
+        );
     }
 
     #[test]

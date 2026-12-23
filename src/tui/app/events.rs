@@ -29,12 +29,6 @@ impl App {
                     return;
                 }
                 self.state = AgentState::Thinking;
-                let est = delta.chars().count() / 4;
-                // Per-turn output estimate for the spinner only. The context
-                // meter is driven by ContextUsage, not by this accumulator —
-                // adding deltas here left the meter blind to every tool
-                // result, system prompt and tool schema.
-                self.tokens += est;
                 // Feed the side panel's tok/s readout. The timestamp is taken
                 // here rather than in the worker so the measurement is of the
                 // rate the *user* sees, including whatever the event channel
@@ -493,11 +487,9 @@ mod tests {
     fn context_meter_follows_worker_usage_not_streamed_deltas() {
         let mut app = seeded_app();
         app.session_tokens = 0;
-        app.tokens = 0;
 
         // A long streamed reply is per-turn output, not prompt growth.
         app.apply_event(UiEvent::Delta("x".repeat(4_000)));
-        assert_eq!(app.tokens, 1_000, "spinner estimate still advances");
         assert_eq!(app.session_tokens, 0, "deltas must not drive the meter");
 
         // The authoritative measurement does.

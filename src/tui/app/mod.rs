@@ -125,7 +125,6 @@ pub struct App {
     /// both read as motion rather than a jump.
     scroll_target: u16,
     streaming: Option<StreamingBuf>,
-    tokens: usize,
     /// Cumulative token estimate for the whole session (context meter).
     session_tokens: usize,
     /// Working directory shown in the status bar.

@@ -1289,8 +1289,8 @@ mod tests {
         let messages = vec![json!({"role": "user", "content": "x".repeat(1_000)})];
         let mut meter = TokenMeter::new(TokenProfile::Generic);
         let estimated = meter.messages(&messages);
-        // The server counts 2x what we guessed; one sample is not enough to move
-        // the average, two are.
+        // One report seeds the correction but stays gated (MIN_SAMPLES), so the
+        // count is untouched; the second report activates it.
         meter.observe(estimated, estimated * 2);
         assert_eq!(
             meter.messages(&messages),
