@@ -23,8 +23,68 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/quit", "leave the harness"),
 ];
 
-const HELP_TEXT: &str =
-    "commands: /help /clear /models /customprovider /persona /plan /sessions /doctor /themes /quit\ndoctor:  /doctor probes both things a turn needs, at once: the configured\n         endpoint answering, and the well-known local backends (llama.cpp,\n         Ollama, LM Studio, vLLM, Strata) on their default ports. A failed\n         turn names one of these and leaves the other to be guessed at;\n         this checks them together.\nmodels:  /models asks the local endpoint what it offers and opens a picker.\n         One model is chosen from that list and saved to ~/.ravyra/models.yaml.\n         Only the id changes: endpoint, key, thinking style and vision all\n         stay exactly as configured.\ncustom:  /customprovider opens the endpoint form - base URL, model id, API\n         key, thinking style (the request shape the endpoint expects), vision\n         and the tokenizer profile. Prefilled from the live config, so\n         saving cannot drop the key.\nplan:    /plan on|off toggles planning mode; while on, PLAN.md in the\n         workdir is re-read every turn and injected as a plan reminder.\n         /plan (or /plan status) shows the current progress\ndialogs:  /models opens the model picker\n          /customprovider opens the endpoint form (url, key, thinking, style,\n          vision, tokenizer)\n          /themes opens the theme picker\n          /persona opens the two-page profile form (your profile + ravyra's persona,\n          saved to ~/.ravyra/persona.yaml) /sessions lists saved conversations\n          for this folder; Enter resumes the highlighted one\n          Enter saves / selects - Esc cancels - arrows/Tab navigate; all show the\n          current values\nshortcut: /themes <color> sets the theme directly\n          /sessions list prints the sessions for this folder\n          saved to ~/.ravyra/models.yaml and ~/.ravyra/settings.yaml\nediting: Alt+Enter newline - Tab completes /commands and @paths\n         Ctrl+W kill word - Ctrl+A/E line start/end - Ctrl+P/N move lines\n         Ctrl+U clear - Ctrl+K cancel last queued - Ctrl+R edit last queued\n         cards:   click a card to expand/collapse - Ctrl+T toggles the last one\n         thinking: each turn keeps its own box - Ctrl+O opens the newest\n         preview: Ctrl+D opens the full write/edit preview (line numbers\n         + syntax highlighting) of the latest file change; Esc closes\nsessions: transcripts live in ~/.ravyra/sessions/, each tagged with its working_dir";
+const HELP_TEXT: &str = r#"# ✦ ravyra
+
+Everything below is answered locally — nothing here is sent to the model.
+Type `/` and press Tab to complete a command.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/help` | this page |
+| `/clear` | wipe the transcript |
+| `/models` | pick a model from the endpoint's list |
+| `/customprovider` | endpoint form: url, key, style, vision |
+| `/persona` | your profile and ravyra's persona |
+| `/plan` | `on` · `off` · `status` — PLAN.md mode |
+| `/sessions` | restore a session for this folder |
+| `/doctor` | probe the endpoint and local backends |
+| `/themes` | open the theme picker |
+| `/quit` | leave the harness |
+
+Aliases: `/model` · `/provider` · `/session` · `/resume` · `/theme` · `/health` · `/diagnose`
+
+## Keys
+
+| Key | What it does |
+| --- | --- |
+| `Alt`+`Enter` | newline |
+| `Tab` | complete `/commands` and `@paths` |
+| `Ctrl`+`W` | kill word |
+| `Ctrl`+`A` / `E` | line start / end |
+| `Ctrl`+`P` / `N` | move between lines |
+| `Ctrl`+`U` | clear the line |
+| `Ctrl`+`K` | cancel the last queued message |
+| `Ctrl`+`R` | edit the last queued message |
+| `Ctrl`+`T` | toggle the last tool card |
+| `Ctrl`+`O` | open the newest thinking box |
+| `Ctrl`+`D` | full preview of the latest change |
+| `Esc` | cancel the turn, or close a dialog |
+
+## Cards & thinking
+
+Click a card to expand or collapse it.
+
+Each turn keeps its **own** thinking box, so a long session reads as a stack of boxes rather than one that mutates in place — `Ctrl`+`O` opens the newest and the rest stay folded.
+
+`Ctrl`+`D` opens the write/edit preview with line numbers and syntax highlighting; `Esc` closes it again.
+
+## Diagnostics
+
+- **`/doctor`** probes both things a turn needs at once: the configured endpoint answering, and the well-known local backends (llama.cpp, Ollama, LM Studio, vLLM, Strata) on their default ports. A failed turn names one of these and leaves the other to be guessed at — this checks them together.
+- **`/models`** asks the endpoint what it offers and opens a picker. Only the id changes: endpoint, key, thinking style and vision all stay as configured.
+- **`/customprovider`** is prefilled from the live config, so saving cannot drop the key.
+
+## Where things live
+
+| File | Holds |
+| --- | --- |
+| `~/.ravyra/models.yaml` | endpoint, model id, key |
+| `~/.ravyra/settings.yaml` | theme and settings |
+| `~/.ravyra/persona.yaml` | your profile and ravyra's persona |
+| `~/.ravyra/sessions/` | transcripts, tagged by working directory |
+| `PLAN.md` | the plan `/plan on` re-reads every turn |"#;
 
 /// Case-insensitive subsequence match for the palette (§7 fuzzy match).
 pub(super) fn fuzzy_match(query: &str, candidate: &str) -> bool {
@@ -105,7 +165,7 @@ impl App {
             }
             "/help" => {
                 self.transcript
-                    .push(TranscriptItem::Note(HELP_TEXT.to_string()));
+                    .push(TranscriptItem::Markdown(HELP_TEXT.to_string()));
                 Some(InputAction::None)
             }
             "/sessions" | "/session" | "/resume" => {
@@ -393,17 +453,61 @@ mod tests {
         )
     }
 
+    /// Every palette command must also be documented on the help page. This
+    /// loops the palette instead of naming commands: a new command that nobody
+    /// remembered to document is exactly the drift worth failing on.
     #[test]
-    fn models_and_customprovider_are_discoverable_in_palette_and_help() {
-        for command in ["/models", "/customprovider"] {
+    fn every_palette_command_is_documented_on_the_help_page() {
+        for (name, _) in SLASH_COMMANDS {
             assert!(
-                SLASH_COMMANDS.iter().any(|(name, _)| *name == command),
-                "{command} must appear in the palette"
+                HELP_TEXT.contains(name),
+                "{name} is in the palette but missing from /help"
             );
-            assert!(
-                HELP_TEXT.contains(command),
-                "{command} must appear in /help"
-            );
+        }
+    }
+
+    /// `/help` lands as markdown, and that markdown really renders: headings,
+    /// tables and inline code become styled lines rather than one flat string.
+    /// The raw syntax must not survive into the transcript.
+    #[test]
+    fn the_help_page_renders_as_markdown_not_a_flat_blob() {
+        let mut app = test_app("help-render");
+        assert!(matches!(app.run_command("/help"), Some(InputAction::None)));
+        match app.transcript.last() {
+            Some(TranscriptItem::Markdown(text)) => {
+                let lines: Vec<String> = crate::tui::render::markdown::render(text)
+                    .iter()
+                    .map(|rendered| {
+                        rendered
+                            .line
+                            .spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect::<String>()
+                    })
+                    .collect();
+                assert!(
+                    !lines.iter().any(|line| line.contains("##")),
+                    "raw heading markers leaked into the transcript: {lines:?}"
+                );
+                assert!(
+                    !lines.iter().any(|line| line.trim_start().starts_with('|')),
+                    "raw table pipes leaked into the transcript: {lines:?}"
+                );
+                assert!(
+                    lines.iter().any(|line| line.contains("Commands")),
+                    "the Commands section did not render: {lines:?}"
+                );
+                assert!(
+                    lines.iter().any(|line| line.contains("Where things live")),
+                    "the last section did not render: {lines:?}"
+                );
+                assert!(
+                    lines.iter().any(|line| line.contains('│')),
+                    "table rows lost their column separator: {lines:?}"
+                );
+            }
+            _other => panic!("/help must push a markdown item, not a plain note"),
         }
     }
 

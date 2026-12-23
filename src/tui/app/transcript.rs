@@ -202,6 +202,15 @@ impl App {
                         theme::tool_text(),
                     ))));
                 }
+                TranscriptItem::Markdown(text) => {
+                    // The help page: headings, tables and inline code earn
+                    // their theme styles here instead of arriving as one flat
+                    // string. The renderer caches on the text, so a page that
+                    // is opened twice costs one parse.
+                    let rendered = markdown::render(text);
+                    rows.extend(rendered.into_iter().map(TranscriptRow::from_rendered));
+                    rows.push(TranscriptRow::plain(Line::from("")));
+                }
             }
         }
         if let Some(streaming) = &self.streaming {
