@@ -18,7 +18,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use arti_client::{DataStream, TorClient};
@@ -30,10 +30,16 @@ use tor_rtcompat::PreferredRuntime;
 const LISTEN_IP: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
 /// How long a single CONNECT may take to establish its Tor circuit.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Idle a relayed byte-pump may go without traffic before it is dropped.
-/// Circuits go stale; a hung stream would otherwise hold a worker forever.
-#[allow(dead_code)] // documented intent; the pump currently ends on EOF, not on idleness.
+/// How long a relayed connection may go without moving a byte before it is
+/// dropped. Circuits go stale, and a stream that neither side ever finishes
+/// would otherwise hold a worker forever.
+///
+/// This bounds *silence*, not duration: a download that trickles along for an
+/// hour is healthy and stays. See [`pump`].
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How much one relayed chunk may carry before the pump looks at the clock.
+const CHUNK: usize = 16 * 1024;
 
 /// SOCKS5 reply codes this relay can emit. Only the two it actually needs are
 /// defined: a code that is never sent is a code nobody can reason about.
@@ -358,26 +364,89 @@ where
     Ok(())
 }
 
+/// The pump's heartbeat: milliseconds since the pump started, stamped by
+/// whichever direction last moved a byte.
+type Heartbeat = Arc<AtomicU64>;
+
+/// How long the pump has relayed nothing, in milliseconds.
+///
+/// The heartbeat is a timestamp rather than a counter, so this is a subtraction:
+/// no reset bookkeeping, and a direction that wakes up simply moves the mark.
+fn quiet_for(started: Instant, heartbeat: &Heartbeat) -> u64 {
+    started.elapsed().as_millis() as u64 - heartbeat.load(Ordering::Relaxed)
+}
+
+/// Resolve once the connection has relayed nothing for [`IDLE_TIMEOUT`].
+///
+/// Sleeps to the next deadline instead of polling: if a byte lands first, the
+/// next pass simply recomputes a longer wait.
+async fn idle_watch(started: Instant, heartbeat: &Heartbeat) {
+    loop {
+        let quiet = Duration::from_millis(quiet_for(started, heartbeat));
+        let remaining = IDLE_TIMEOUT.saturating_sub(quiet);
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::time::sleep(remaining).await;
+    }
+}
+
+/// Copy `reader` into `writer` until the reader ends, stamping the heartbeat
+/// with every chunk moved.
+///
+/// This is `tokio::io::copy` written out by hand for one reason: `copy` hides
+/// its reads, and the pump cannot notice idleness in bytes it never sees.
+async fn relay_bytes<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    started: Instant,
+    heartbeat: &Heartbeat,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; CHUNK];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buffer[..read]).await?;
+        heartbeat.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
 /// Copy bytes in both directions until either side finishes.
 ///
-/// Each endpoint is split into read/write halves first: two `tokio::io::copy`
-/// calls cannot share one `&mut` stream, and a direction that finishes should
-/// not leave the other one wedged. The copies are pinned because `copy` returns
-/// an opaque future that is not `Unpin`.
+/// Each endpoint is split into read/write halves first, so a direction that
+/// finishes does not leave the other one wedged. A third branch watches for
+/// silence: when neither side has moved for [`IDLE_TIMEOUT`] the connection is
+/// hung, and dropping it frees the worker.
+///
+/// Idleness is measured across the *connection*, not per direction. A client
+/// waiting on a slow origin, or an origin thinking before it answers, is
+/// healthy — timing a direction on its own would kill every slow download.
 async fn pump(client: TcpStream, upstream: DataStream) -> Result<()> {
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
-    let mut client_to_tor = Box::pin(tokio::io::copy(&mut client_read, &mut upstream_write));
-    let mut tor_to_client = Box::pin(tokio::io::copy(&mut upstream_read, &mut client_write));
-    // Both branches copy `u64` bytes; the function's job is the error path, so
-    // the count is dropped rather than reported.
+    let started = Instant::now();
+    let heartbeat: Heartbeat = Arc::new(AtomicU64::new(0));
+
     tokio::select! {
-        result = &mut client_to_tor => { result.context("relaying client bytes into the Tor circuit")?; }
-        result = &mut tor_to_client => { result.context("relaying Tor bytes back to the client")?; }
+        result = relay_bytes(&mut client_read, &mut upstream_write, started, &heartbeat) => {
+            result.context("relaying client bytes into the Tor circuit")?;
+        }
+        result = relay_bytes(&mut upstream_read, &mut client_write, started, &heartbeat) => {
+            result.context("relaying Tor bytes back to the client")?;
+        }
+        _ = idle_watch(started, &heartbeat) => {
+            bail!(
+                "dropping a connection that relayed nothing for {} s",
+                IDLE_TIMEOUT.as_secs()
+            );
+        }
     }
-    // Release the borrows before returning, so neither half stays pinned.
-    drop(client_to_tor);
-    drop(tor_to_client);
     Ok(())
 }
 
@@ -389,6 +458,25 @@ pub fn proxy_arg(addr: SocketAddr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Backdate a start time far enough that the heartbeat decides the answer.
+    fn long_ago(millis: u64) -> Instant {
+        Instant::now() - Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_connection_that_moved_a_moment_ago_is_not_hung() {
+        let started = long_ago(180_000);
+        let heartbeat = Arc::new(AtomicU64::new(179_000));
+        assert!(quiet_for(started, &heartbeat) < IDLE_TIMEOUT.as_millis() as u64);
+    }
+
+    #[test]
+    fn a_connection_that_has_gone_silent_is_hung() {
+        let started = long_ago(180_000);
+        let heartbeat = Arc::new(AtomicU64::new(0));
+        assert!(quiet_for(started, &heartbeat) >= IDLE_TIMEOUT.as_millis() as u64);
+    }
 
     #[test]
     fn the_relay_listens_only_on_loopback() {
