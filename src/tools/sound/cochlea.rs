@@ -447,12 +447,6 @@ impl Cochleagram {
         best.map(|(band, _)| band)
     }
 
-    /// Center frequency of [`peak_band`](Self::peak_band) — a pitch estimate in Hz.
-    #[allow(dead_code)] // documented convenience; the action reads `pitch_track` instead.
-    pub fn peak_freq(&self, index: usize) -> Option<f64> {
-        self.peak_band(index).map(|band| self.centers[band])
-    }
-
     /// Peak band of every frame, in order — the tonotopic trace of the sound.
     pub fn pitch_track(&self) -> Vec<Option<usize>> {
         (0..self.frame_count())
