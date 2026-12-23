@@ -125,14 +125,21 @@ pub(super) fn format_logout_report(report: &LogoutReport) -> String {
 
 /// Options for a login started from the TUI.
 ///
-/// `interactive` stays false on purpose. scoville's interactive mode hands the
-/// child process the harness's stdin, and the TUI holds the terminal in raw
-/// mode — a vendor CLI reading a prompt there would fight the input editor for
-/// every keystroke. The device-code path needs no stdin: it prints a URL the
-/// user opens in a browser, and scoville polls the credential store meanwhile.
+/// The two flags answer different questions, and the TUI wants opposite answers.
+///
+/// `interactive` is about the *child process*: scoville hands it the harness's
+/// stdin, and the TUI holds the terminal in raw mode — a vendor CLI reading a
+/// prompt there would fight the input editor for every keystroke. So it stays
+/// false.
+///
+/// `human_present` is about the *user*, and it is true: someone is at the
+/// keyboard and can open a URL. The browser and device-code flows spawn no child
+/// and read no stdin, so gating them on `interactive` was what left a `/login`
+/// with no URL to show.
 pub(super) fn login_options() -> LoginOptions {
     LoginOptions {
         interactive: false,
+        human_present: true,
         extra: BTreeMap::new(),
     }
 }
@@ -279,5 +286,12 @@ mod tests {
     fn tui_login_never_inherits_stdin() {
         // Raw-mode TUI + inherited stdin = the vendor CLI stealing keystrokes.
         assert!(!login_options().interactive);
+    }
+
+    #[test]
+    fn tui_login_still_offers_a_url_to_a_human() {
+        // The bug this pins: gating the browser flow on `interactive` meant a
+        // TUI login returned an instruction instead of a verification URL.
+        assert!(login_options().human_present);
     }
 }
