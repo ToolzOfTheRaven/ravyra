@@ -344,6 +344,17 @@ rejects unknown body keys: `none` (default — sends no reasoning field at all),
 `chat_template` (llama.cpp's `chat_template_kwargs: { enable_thinking: true }`).
 Exactly one shape per request. Set it with `/customprovider`.
 
+**The level and the style are two fields where the request carries one
+parameter**, and the form says so instead of letting them drift apart
+(`ModelDialog::thinking_advisory`). With a level chosen and style `none`, *no*
+reasoning field goes out — the safe default silently discards the level, which
+reads as a bug when the form still shows `thinking high`. `chat_template`
+collapses every level onto the same boolean, so the level cannot vary there.
+Both are legal, so neither is rejected: the dialog prints a warning line under
+the fields (error colour for `none`, gutter colour for `chat_template`). Keep
+that advisory in sync with `LlmClient::with_thinking` — it is the only place a
+user learns which shape actually left.
+
 `token_profile` selects which character-class weights estimate context use:
 `generic` (default) or `conservative` (every class priced 25% higher, for an
 endpoint whose tokenizer is unknown). It is a property of the *server and
@@ -377,6 +388,12 @@ an alias, and an argument to either is a usage error rather than a model id.
 
 `/customprovider` is the endpoint form: URL, model id, API key, thinking mode,
 thinking style, vision and tokenizer profile — the fields of `models.yaml`.
+The API key is a real field, not a carried-through value: it is prefilled from
+the live config, drawn as `•` per character so the secret does not outlive the
+dialog on screen, and an empty field means *no key* (`api_key: None`, no
+Authorization header) rather than a blank one the endpoint would reject.
+`ModelConfig::summary` never includes it, so applying the form cannot print the
+key into the transcript.
 
 `/doctor` forwards to the worker instead of answering locally, because it
 blocks on a network probe. It checks the two things a turn needs at once: the
