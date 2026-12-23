@@ -68,8 +68,8 @@ that owns the screen. They talk exclusively over two `mpsc` channels.
               WorkerCommand         │                  │  UiEvent + diagnostics
           (Message, SetModel,       │                  │   (delta, tool card,
            SetPlanMode, Restore,    ▼                  │    diff, done, error)
-            ListModels, Cancel,     │                  │
-             Shutdown)              │                  │
+            ListModels, Doctor,     │                  │
+             Cancel, Shutdown)      │                  │
                             ┌───────┴──────────────────┴───────────┐
                             │           agent worker               │
                             │  agent/worker.rs   command loop      │
@@ -139,6 +139,8 @@ src/
   prompt.rs        system_prompt(&Persona): identity reinforcement + tool rules
   plan.rs          Planning mode: PLAN.md parser, progress math, <plan_reminder>
   memory.rs        Durable facts + episodes from memory.jsonl for prompt injection
+  notify.rs        stderr router: while the TUI owns the screen, warnings are
+                   diverted into the diagnostic channel instead of stdout
   journal.rs       ~/.ravyra/journal.md — the one durable artifact that is Ravyra's
   session.rs       Append-only JSONL transcripts scoped by working directory
 
@@ -194,8 +196,8 @@ src/
     render/        markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
 
-~50,400 lines of Rust including inline tests. The bulk is `tools/` (~21,300 —
-`internet` alone is ~5,450), then `tui/app/` (~7,900), then `agent/` (~3,750).
+~51,000 lines of Rust including inline tests. The bulk is `tools/` (~21,350 —
+`internet` alone is ~5,540), then `tui/app/` (~8,260), then `agent/` (~3,910).
 Run the recount command above before quoting a number.
 
 ### Data flow
@@ -749,7 +751,7 @@ ANSI), **aider** (input editing, diffs).
 - **Dialogs**: split a modal into a pure `handle_key` state machine and a `draw`
   fn, so the event loop stays thin. `dialogs/settings.rs` and
   `dialogs/preview.rs` mirror `dialogs/persona.rs`.
-- Keep functions small and single-purpose. The harness is ~50,400 lines; resist
+- Keep functions small and single-purpose. The harness is ~51,000 lines; resist
   bloat — new capabilities fit the existing module boundaries or create a new
   one. The last three commits were all splits (`tui.rs` → modules,
   `app.rs` → 24 modules, `agent.rs` → 10 modules); a new 2000-line file is a
@@ -868,5 +870,5 @@ Ctrl+D full-file preview overlay, mouse-drag selection with clipboard copy,
 workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
 the `journal` tool, the `sound` tool (synthesis, mix, sequence, cochleagram
 analysis), the `internet` video action over a SOCKS relay, the `/doctor`
-probes, the 856-test inline suite, and the layered compaction pipeline with
+probes, the 861-test inline suite, and the layered compaction pipeline with
 the 10-section anchored summary.
