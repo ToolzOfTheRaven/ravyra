@@ -6,11 +6,11 @@ use crate::tui::dialogs::device_code::DeviceCodeDialog;
 use crate::tui::dialogs::settings;
 use std::time::Instant;
 
-use super::text::split_thinking;
-
+use super::clipboard::copy_to_clipboard;
 use super::model::{
     AgentState, CostSnapshot, StreamingBuf, ToolCard, ToolStatus, TranscriptItem, UiEvent,
 };
+use super::text::split_thinking;
 use super::App;
 impl App {
     /// Apply one event from the agent worker.
@@ -237,11 +237,13 @@ impl App {
                 // about the login, and the transcript still carries the line for
                 // anyone who scrolls back.
                 self.transcript.push(TranscriptItem::Note(message.clone()));
-                self.dialog = Some(settings::SettingsDialog::DeviceCode(DeviceCodeDialog::new(
-                    message,
-                    verification_url,
-                    user_code,
-                )));
+                // The URL is the one thing worth copying whole: typed into a
+                // browser by hand it wraps, mangles and expires. Copy it, and
+                // let the dialog say so only when the copy actually landed.
+                let url_copied = copy_to_clipboard(&verification_url);
+                let mut dialog = DeviceCodeDialog::new(message, verification_url, user_code);
+                dialog.set_url_copied(url_copied);
+                self.dialog = Some(settings::SettingsDialog::DeviceCode(dialog));
             }
             UiEvent::ModelList(models) => {
                 // An empty catalog is a fact worth stating, not a dialog with

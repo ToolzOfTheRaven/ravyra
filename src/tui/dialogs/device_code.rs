@@ -25,6 +25,9 @@ pub struct DeviceCodeDialog {
     verification_url: String,
     /// The code to type, when the flow has one.
     user_code: Option<String>,
+    /// Set when the caller copied the URL to the clipboard, so the dialog can
+    /// say so — a typed URL is the one thing that mangles, a pasted one is not.
+    url_copied: bool,
 }
 
 impl DeviceCodeDialog {
@@ -37,14 +40,24 @@ impl DeviceCodeDialog {
             message: message.into(),
             verification_url: verification_url.into(),
             user_code: user_code.filter(|code| !code.trim().is_empty()),
+            url_copied: false,
         }
+    }
+
+    /// Record that the caller copied the URL to the clipboard.
+    ///
+    /// The dialog does not copy itself — side effects belong to the code that
+    /// opens it — but it renders the hint, because the user needs to know the
+    /// paste will work before alt-tabbing away.
+    pub fn set_url_copied(&mut self, copied: bool) {
+        self.url_copied = copied;
     }
 
     /// The URL, for callers that want to hand it to a browser or a clipboard.
     ///
-    /// Nothing in the TUI needs it yet — the dialog renders the URL itself — so
-    /// only its own test reaches this. Kept because a device flow is the one
-    /// place a caller would want the raw URL rather than the rendered row.
+    /// The event handler copies the raw field before constructing the dialog;
+    /// this accessor stays for tests and any future caller that holds a dialog
+    /// rather than the event payload.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn verification_url(&self) -> &str {
         &self.verification_url
@@ -65,6 +78,12 @@ impl DeviceCodeDialog {
                 theme::body_text(),
             )),
         ];
+        if self.url_copied {
+            rows.push(Line::from(Span::styled(
+                "(URL copied to your clipboard)",
+                theme::reasoning_text(),
+            )));
+        }
         if let Some(code) = &self.user_code {
             rows.push(Line::from(""));
             rows.push(Line::from(Span::styled(
@@ -172,6 +191,20 @@ mod tests {
         assert_eq!(dialog.handle_key(KeyCode::Esc), DialogAction::Cancelled);
         // Enter does nothing: nothing has been submitted yet.
         assert_eq!(dialog.handle_key(KeyCode::Enter), DialogAction::Continue);
+    }
+
+    #[test]
+    fn it_says_the_url_is_in_the_clipboard_when_it_was_copied() {
+        let mut dialog = DeviceCodeDialog::new("m", "https://example.com/x", None);
+        assert!(
+            !text(&dialog.rows()).contains("clipboard"),
+            "no hint before a copy happened"
+        );
+        dialog.set_url_copied(true);
+        assert!(text(&dialog.rows()).contains("clipboard"));
+        // A failed copy must not promise a paste that would fail.
+        dialog.set_url_copied(false);
+        assert!(!text(&dialog.rows()).contains("clipboard"));
     }
 
     #[test]
