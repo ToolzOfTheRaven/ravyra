@@ -754,8 +754,12 @@ ANSI), **aider** (input editing, diffs).
 - **Compaction token counts are a calibrated heuristic**, not real tokenizer
   counts. The `ClassWeights` in `tokens.rs` were fitted against **one** server
   with ~10% margin. Once the server reports `usage.prompt_tokens`,
-  `TokenCalibration` learns the ratio and corrects later counts (under-counts in
-  full, over-counts half-way, two samples before it moves, clamped 0.5×–4×).
+  `TokenCalibration` adopts the server's own ratio (the first report seeds it;
+  the 2-sample gate still holds `apply` back) and de-flates every observation by
+  the correction actually applied, so the fixed point is the true ratio — not
+  its square root, which is what left the meter permanently low and compaction
+  starting late. Under-counts are corrected in full, over-counts half-way,
+  clamped 0.5×–4×.
   `TokenProfile` is the knob for an unknown tokenizer; the meter resets on a
   model switch, because a correction measured against the wrong tokenizer is
   worse than none. Before any mutation the pre-compaction state is archived to

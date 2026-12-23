@@ -11,7 +11,6 @@ impl App {
     /// Mark the start of a turn (called when a message is dispatched).
     pub fn begin_turn(&mut self) {
         self.state = AgentState::Thinking;
-        self.tokens = 0;
         // The panel's tok/s belongs to the reply that just finished, not to the
         // one starting now. Dropping it here means the readout resets instead of
         // reporting last turn's speed as if it were measured this turn.
