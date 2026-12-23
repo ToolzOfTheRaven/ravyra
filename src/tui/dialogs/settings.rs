@@ -36,6 +36,10 @@ const VISION_OPTIONS: [&str; 3] = ["auto", "on", "off"];
 /// which is the only shape every OpenAI-compatible server accepts.
 const THINKING_STYLE_OPTIONS: [&str; 4] = ["none", "openai", "nested", "chat_template"];
 
+/// Glyph drawn over every character of a secret field, so the value stays
+/// invisible while its length still reads.
+const MASK_CHAR: char = '•';
+
 /// What the surrounding event loop should do after a key press.
 #[derive(Debug, PartialEq)]
 pub enum DialogAction {
@@ -80,6 +84,9 @@ struct Field {
     label: &'static str,
     placeholder: &'static str,
     value: FieldValue,
+    /// A secret: the value is kept and submitted, but drawn as dots so it does
+    /// not stay on screen — or in a screenshot — after the dialog closes.
+    secret: bool,
 }
 
 fn text_field(value: &str, max_len: usize) -> FieldValue {
@@ -91,15 +98,53 @@ fn text_field(value: &str, max_len: usize) -> FieldValue {
     }
 }
 
-/// Model settings: provider, inference URL, model id, thinking and vision mode.
+/// A plain text field, prefilled from the active configuration.
+fn text_entry(
+    label: &'static str,
+    placeholder: &'static str,
+    value: &str,
+    max_len: usize,
+) -> Field {
+    Field {
+        label,
+        placeholder,
+        value: text_field(value, max_len),
+        secret: false,
+    }
+}
+
+/// A secret text field: same editing, dots instead of characters.
+fn secret_entry(
+    label: &'static str,
+    placeholder: &'static str,
+    value: &str,
+    max_len: usize,
+) -> Field {
+    Field {
+        label,
+        placeholder,
+        value: text_field(value, max_len),
+        secret: true,
+    }
+}
+
+/// A choice field cycled with ← / →.
+fn choice_entry(label: &'static str, value: FieldValue) -> Field {
+    Field {
+        label,
+        placeholder: "",
+        value,
+        secret: false,
+    }
+}
+
+/// Model settings: provider, inference URL, model id, API key, thinking and
+/// vision mode.
 #[derive(Debug)]
 pub struct ModelDialog {
     fields: Vec<Field>,
     focus: usize,
     error: Option<String>,
-    /// Carried through untouched. The form has no field for a secret, so it is
-    /// neither shown nor edited here — but saving must not drop it.
-    api_key: Option<String>,
 }
 
 impl ModelDialog {
@@ -122,57 +167,57 @@ impl ModelDialog {
             .position(|label| TokenProfile::from_name(label) == Some(cfg.token_profile))
             .unwrap_or(0);
         let fields = vec![
-            Field {
-                label: "url",
-                placeholder: "http://127.0.0.1:8080/v1",
-                value: text_field(&cfg.base_url, 160),
-            },
-            Field {
-                label: "model",
-                placeholder: "model id served by the local backend (required)",
-                value: text_field(&cfg.model, 160),
-            },
-            Field {
-                label: "thinking",
-                placeholder: "",
-                value: FieldValue::Choice {
+            text_entry("url", "http://127.0.0.1:8080/v1", &cfg.base_url, 160),
+            text_entry(
+                "model",
+                "model id served by the local backend (required)",
+                &cfg.model,
+                160,
+            ),
+            // The key is editable here: an empty field means *no key*, which is
+            // what most local servers want and what `--no-apikey` means.
+            secret_entry(
+                "api key",
+                "leave empty to send no key",
+                cfg.api_key.as_deref().unwrap_or(""),
+                256,
+            ),
+            choice_entry(
+                "thinking",
+                FieldValue::Choice {
                     options: THINKING_OPTIONS.iter().map(|s| s.to_string()).collect(),
                     selected,
                 },
-            },
-            Field {
-                label: "thinking style",
-                placeholder: "",
-                value: FieldValue::Choice {
+            ),
+            choice_entry(
+                "thinking style",
+                FieldValue::Choice {
                     options: THINKING_STYLE_OPTIONS
                         .iter()
                         .map(|s| s.to_string())
                         .collect(),
                     selected: style_selected,
                 },
-            },
-            Field {
-                label: "vision",
-                placeholder: "",
-                value: FieldValue::Choice {
+            ),
+            choice_entry(
+                "vision",
+                FieldValue::Choice {
                     options: VISION_OPTIONS.iter().map(|s| s.to_string()).collect(),
                     selected: vision_selected,
                 },
-            },
-            Field {
-                label: "tokenizer",
-                placeholder: "",
-                value: FieldValue::Choice {
+            ),
+            choice_entry(
+                "tokenizer",
+                FieldValue::Choice {
                     options: TokenProfile::NAMES.iter().map(|s| s.to_string()).collect(),
                     selected: profile_selected,
                 },
-            },
+            ),
         ];
         Self {
             fields,
             focus: 0,
             error: None,
-            api_key: cfg.api_key.clone(),
         }
     }
 
@@ -357,9 +402,10 @@ impl ModelDialog {
         );
         config.thinking_style = thinking_style;
         config.token_profile = token_profile;
-        // The key belongs to the config, not to the form: the form has no
-        // field for a secret, so saving must not drop it.
-        config.api_key = self.api_key.clone();
+        // An empty field means *no key*: the endpoint gets no Authorization
+        // header at all, rather than a blank one it would reject.
+        let api_key = text("api key")?;
+        config.api_key = (!api_key.is_empty()).then_some(api_key);
         Ok(config)
     }
 }
@@ -779,12 +825,64 @@ impl ModelDialog {
                 .enumerate()
                 .map(|(i, field)| field_line(field, i == self.focus)),
         );
+        // The advisory sits directly under the fields it describes: a warning
+        // at the very bottom is the first thing clipped on a short terminal.
+        if let Some((hint, warning)) = self.thinking_advisory() {
+            let style = if warning {
+                theme::error_text()
+            } else {
+                theme::reasoning_gutter()
+            };
+            rows.push(Line::from(Span::styled(format!(" {hint}"), style)));
+        }
         rows.push(Line::from(""));
         rows.push(Line::from(Span::styled(
             " saved to ~/.ravyra/models.yaml · local-only endpoint ",
             theme::reasoning_gutter(),
         )));
         rows
+    }
+
+    /// The option currently selected in a choice field, looked up by label.
+    fn selected_option(&self, label: &str, options: &[&'static str]) -> Option<&'static str> {
+        self.fields
+            .iter()
+            .find(|field| field.label == label)
+            .and_then(|field| match &field.value {
+                FieldValue::Choice { selected, .. } => options.get(*selected).copied(),
+                _ => None,
+            })
+    }
+
+    /// What the two thinking fields actually put on the wire, as
+    /// `(message, is_warning)`.
+    ///
+    /// The level and the style are two fields where the request carries one
+    /// parameter. A level chosen with style `none` sends *nothing* — the safe
+    /// default quietly discards it — and `chat_template` collapses every level
+    /// onto the same `enable_thinking: true`. Both are legal configurations, so
+    /// neither is rejected; but a form reading `thinking high` while sending no
+    /// reasoning field at all is misleading, and this is where that gets said.
+    fn thinking_advisory(&self) -> Option<(&'static str, bool)> {
+        let mode = ThinkingMode::from_name(self.selected_option("thinking", &THINKING_OPTIONS)?)?;
+        if mode == ThinkingMode::Off {
+            // No reasoning asked for, so nothing to contradict.
+            return None;
+        }
+        let style = ThinkingStyle::from_name(
+            self.selected_option("thinking style", &THINKING_STYLE_OPTIONS)?,
+        )?;
+        match style {
+            ThinkingStyle::None => Some((
+                "level not sent — style `none` puts no reasoning on the wire",
+                true,
+            )),
+            ThinkingStyle::ChatTemplate => Some((
+                "level ignored — chat_template sends one boolean for every level",
+                false,
+            )),
+            ThinkingStyle::OpenAi | ThinkingStyle::Nested => None,
+        }
     }
 }
 
@@ -797,6 +895,18 @@ impl ModelDialog {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn field_count(&self) -> usize {
         self.fields.len()
+    }
+
+    /// The value held by a text field, for tests.
+    #[cfg(test)]
+    fn text_value(&self, label: &str) -> Option<String> {
+        self.fields
+            .iter()
+            .find(|field| field.label == label)
+            .and_then(|field| match &field.value {
+                FieldValue::Text { buffer, .. } => Some(buffer.clone()),
+                FieldValue::Choice { .. } => None,
+            })
     }
 
     /// Label of the focused field, for tests that walk the form by name.
@@ -887,6 +997,13 @@ fn field_line(field: &Field, focused: bool) -> Line<'static> {
     ];
     match &field.value {
         FieldValue::Text { buffer, cursor, .. } => {
+            // A secret keeps its value but not its characters on screen: every
+            // position draws the same glyph, so the length still reads.
+            let chars: Vec<char> = if field.secret {
+                vec![MASK_CHAR; buffer.chars().count()]
+            } else {
+                buffer.chars().collect()
+            };
             if buffer.is_empty() {
                 spans.push(Span::styled(
                     field.placeholder.to_string(),
@@ -896,7 +1013,6 @@ fn field_line(field: &Field, focused: bool) -> Line<'static> {
                     spans.push(Span::styled("█", theme::cursor()));
                 }
             } else {
-                let chars: Vec<char> = buffer.chars().collect();
                 let cursor = (*cursor).min(chars.len());
                 spans.push(Span::styled(
                     chars[..cursor].iter().collect::<String>(),
@@ -1251,6 +1367,151 @@ mod tests {
             picker.handle_key(KeyCode::Esc),
             DialogAction::Cancelled
         ));
+    }
+
+    /// Walk the form to the end and commit it.
+    ///
+    /// Enter advances every field and submits on the last one, so pressing it
+    /// `field_count` times always lands on a commit — or panics, which is the
+    /// failure mode a hand-counted loop hides.
+    fn submit(mut dialog: ModelDialog) -> ModelConfig {
+        for _ in 0..dialog.field_count() {
+            if let DialogAction::Model(saved) = dialog.handle_key(KeyCode::Enter) {
+                return saved;
+            }
+        }
+        panic!("the model dialog did not commit");
+    }
+
+    /// The key is editable now, and a blank field means *no key*: the endpoint
+    /// is asked without an Authorization header instead of being handed an
+    /// empty one it would reject.
+    #[test]
+    fn model_dialog_carries_the_api_key_and_reads_blank_as_none() {
+        let mut configured = cfg();
+        configured.api_key = Some("sk-local".to_string());
+        assert_eq!(
+            submit(ModelDialog::new(&configured)).api_key.as_deref(),
+            Some("sk-local"),
+            "a prefilled key must survive the form"
+        );
+
+        let mut dialog = ModelDialog::new(&configured);
+        walk_to(&mut dialog, "api key");
+        for _ in 0..dialog
+            .text_value("api key")
+            .map_or(0, |v| v.chars().count())
+        {
+            dialog.handle_key(KeyCode::End);
+            dialog.handle_key(KeyCode::Backspace);
+        }
+        assert_eq!(dialog.text_value("api key").as_deref(), Some(""));
+        assert_eq!(
+            submit(dialog).api_key,
+            None,
+            "an empty key field must mean no key, not a blank one"
+        );
+    }
+
+    /// A secret field keeps its value but never its characters: the row draws
+    /// dots, so the key does not outlive the dialog on screen.
+    #[test]
+    fn the_api_key_field_draws_dots_instead_of_the_key() {
+        let mut configured = cfg();
+        configured.api_key = Some("sk-super-secret".to_string());
+        let dialog = ModelDialog::new(&configured);
+        let field = dialog
+            .fields
+            .iter()
+            .find(|field| field.label == "api key")
+            .expect("the dialog has an api key field");
+        assert!(field.secret, "the key field must be marked secret");
+
+        let drawn: String = field_line(field, false)
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(drawn.contains(MASK_CHAR), "the row must be masked");
+        assert!(
+            !drawn.contains("sk-super-secret"),
+            "the key itself must never be drawn"
+        );
+        // Masked on screen, intact underneath: submitting still carries it.
+        assert_eq!(
+            dialog.text_value("api key").as_deref(),
+            Some("sk-super-secret")
+        );
+    }
+
+    /// The level and the style are two fields where the request carries one
+    /// parameter. The form says so, instead of showing `thinking high` while
+    /// sending no reasoning field at all.
+    #[test]
+    fn the_form_warns_when_the_thinking_level_never_reaches_the_wire() {
+        // Default configuration: a level with style `none` sends nothing.
+        let dialog = ModelDialog::new(&cfg());
+        let (hint, warning) = dialog
+            .thinking_advisory()
+            .expect("style `none` with a level must say something");
+        assert!(warning, "a discarded level is a warning, not a footnote");
+        assert!(hint.contains("not sent"), "got: {hint}");
+
+        // `chat_template` does send reasoning, but collapses every level onto
+        // one boolean — worth saying, not worth alarming about.
+        let mut dialog = ModelDialog::new(&cfg());
+        walk_to(&mut dialog, "thinking style");
+        for _ in 0..3 {
+            dialog.handle_key(KeyCode::Right);
+        }
+        let (hint, warning) = dialog
+            .thinking_advisory()
+            .expect("chat_template must say something");
+        assert!(!warning, "chat_template still reasons, it just cannot vary");
+        assert!(hint.contains("ignored"), "got: {hint}");
+
+        // A style that carries the level: nothing to warn about.
+        let mut dialog = ModelDialog::new(&cfg());
+        walk_to(&mut dialog, "thinking style");
+        dialog.handle_key(KeyCode::Right);
+        assert!(dialog.thinking_advisory().is_none());
+
+        // `off` asks for no reasoning, so there is nothing to contradict.
+        let mut dialog = ModelDialog::new(&cfg());
+        walk_to(&mut dialog, "thinking");
+        dialog.handle_key(KeyCode::Left);
+        dialog.handle_key(KeyCode::Left);
+        assert_eq!(dialog.text_value("thinking"), None);
+        assert!(dialog.thinking_advisory().is_none());
+    }
+
+    /// The advisory has to reach the *screen*, not just the return value: a
+    /// hint that is computed but never drawn is the same silence it exists to
+    /// break, and no other test would notice.
+    #[test]
+    fn the_advisory_is_rendered_into_the_dialog() {
+        use ratatui::backend::TestBackend;
+        let mut configured = cfg(); // thinking Medium, style none — the trap.
+        configured.thinking = ThinkingMode::High;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 30)).expect("backend");
+        let mut dialog = SettingsDialog::Model(ModelDialog::new(&configured));
+        terminal
+            .draw(|frame| dialog.draw(frame, frame.area()))
+            .expect("draw");
+
+        let buffer = terminal.backend().buffer();
+        let drawn: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            drawn.contains("not sent"),
+            "the warning must be visible, not merely computed"
+        );
     }
 
     /// The vision selector reads its own field. It used to read the
