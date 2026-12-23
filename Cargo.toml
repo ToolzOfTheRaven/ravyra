@@ -14,10 +14,11 @@ futures-util = "0.3"
 # event stream, which is exactly the surface this harness consumes.
 #
 # `local` adds the well-known-backend probes (llama.cpp, Ollama, LM Studio, vLLM,
-# Strata) behind `/doctor`; `copilot` adds vendor-CLI detection, which is what
-# tells a user picking the `copilot_cli` provider whether `copilot` is even
-# installed. Both are pure additions over `native-providers`, already a dep.
-scoville = { version = "0.1.0-alpha.7", features = ["streaming", "local", "copilot"] }
+# Strata) behind `/doctor`. It is a pure addition over `native-providers`,
+# already a dep. Since 0.1.8 scoville is local-only: the cloud providers
+# (Anthropic, OpenRouter, Copilot) and the catalog/pricing machinery are gone,
+# and with them the `copilot` feature this harness used to request.
+scoville = { version = "0.1.8", features = ["streaming", "local"] }
 ratatui = "0.29"
 crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
@@ -39,19 +40,3 @@ flate2 = "1"
 url = "2"
 regex = "1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
-
-# Local checkout of scoville, because the published release is behind it.
-#
-# Evidence, so this does not have to be re-derived: crates.io `0.1.0-alpha.7`
-# was published 2026-12-23 15:50 UTC, and `fix(auth): split human presence from
-# stdin inheritance in login options` (3cb5fd1) was committed 16:24 UTC — after
-# the publish, with no version bump since. The crate on crates.io therefore does
-# NOT carry that fix, and removing this patch silently regresses auth here.
-#
-# Exit condition: scoville publishes a version containing 3cb5fd1. Then drop this
-# section and raise the `scoville` requirement above it.
-#
-# No version number on purpose: pinning one here is how this comment goes stale
-# and sends a reader to the wrong crate to debug against.
-[patch.crates-io]
-scoville = { path = "../OpenInferenceAPI" }
