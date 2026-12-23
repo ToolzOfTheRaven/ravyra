@@ -8,8 +8,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use super::git::detect_git_branch;
-use super::model::{AgentState, CostSnapshot};
-use super::text::env_number;
+use super::model::AgentState;
 use super::throughput::Throughput;
 use super::App;
 impl App {
@@ -25,11 +24,10 @@ impl App {
         server_context: Option<usize>,
         model_supports_images: bool,
     ) -> Self {
-        let price_per_m = env_number("RAVYRA_PRICE_PER_M");
         let context_window = compaction::resolve_context_window(server_context);
         // Seeded from the display fields so the field is never empty; startup
         // immediately replaces it with the real config via `set_model_config`,
-        // which is the one that carries the provider and the API key.
+        // which is the one that carries the API key.
         let model_config =
             ModelConfig::new_with_vision(base_url.clone(), model.clone(), thinking, vision);
         Self {
@@ -63,8 +61,6 @@ impl App {
             session_tokens: 0,
             throughput: Throughput::default(),
             git_branch: detect_git_branch(&workdir),
-            price_per_m,
-            cost: CostSnapshot::default(),
             context_window,
             chat_area: Rect::default(),
             input_area: Rect::default(),
@@ -91,7 +87,7 @@ impl App {
     /// Replace the active model configuration.
     ///
     /// Called at startup with the config loaded from `models.yaml` (which is
-    /// where the provider and the API key live), and by `UiEvent::ModelChanged`
+    /// where the endpoint and the API key live), and by `UiEvent::ModelChanged`
     /// so the view always seeds `/model` from what the worker actually confirmed
     /// rather than from the strings the status bar happens to show.
     pub fn set_model_config(&mut self, cfg: ModelConfig) {

@@ -56,10 +56,9 @@ Point it at any OpenAI-compatible server on loopback:
 ./target/release/ravyra --base-url http://127.0.0.1:1234/v1 --model qwen4-35b
 ```
 
-> **Loopback by convention.** The default endpoint is `127.0.0.1`, and that is
-> where yours should stay: this is a single-user tool that runs shell commands,
-> and "send your filesystem to a remote server" should not be a config typo away.
-> Nothing *blocks* a non-loopback `--base-url`, though — the harness trusts you.
+> **Loopback by enforcement.** The default endpoint is `127.0.0.1`, and it has
+> to stay there: this is a single-user tool that runs shell commands, and a
+> non-loopback `--base-url` is rejected outright — the harness is local-only.
 
 ---
 
@@ -268,7 +267,6 @@ Everything persists under `~/.ravyra/`:
 | `NO_COLOR` | strips color — bold and underline still carry meaning |
 | `RAVYRA_GLYPHS` | `nerd` / `ascii` glyph sets (auto-detects C/POSIX locales) |
 | `RAVYRA_INLINE_IMAGES` | `off` forces Kitty graphics off (tmux excluded by default) |
-| `RAVYRA_PRICE_PER_M` | $/1M tokens for the cost readout |
 | `RAVYRA_CONTEXT_WINDOW` | explicit override for auto-discovery |
 
 Five themes, persisted in `settings.yaml`: **Ravyra** *(default)*, **Cherry**,

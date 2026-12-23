@@ -70,9 +70,7 @@ use crate::tui::chrome::theme;
 use crate::tui::dialogs::{preview, settings};
 use crate::tui::render::kitty;
 use model::StreamingBuf;
-pub use model::{
-    AgentState, CostSnapshot, InputAction, ToolDiff, ToolImage, TranscriptItem, UiEvent,
-};
+pub use model::{AgentState, InputAction, ToolDiff, ToolImage, TranscriptItem, UiEvent};
 use selection::{PendingDrag, TextSelection};
 use throughput::Throughput;
 
@@ -83,10 +81,9 @@ pub struct App {
     /// The model configuration the worker last confirmed.
     ///
     /// `/model` starts from this rather than rebuilding one out of the display
-    /// fields above: the provider decides which scoville provider gets built, so
-    /// a config reconstructed from `model`/`base_url` alone would reset a hosted
-    /// endpoint to 127.0.0.1 and drop the key that authenticated it. Kept in step
-    /// by `UiEvent::ModelChanged`, which carries the whole thing.
+    /// fields above: a config reconstructed from `model`/`base_url` alone would
+    /// drop the API key and the thinking/vision settings the endpoint needs.
+    /// Kept in step by `UiEvent::ModelChanged`, which carries the whole thing.
     model_config: ModelConfig,
     /// Ravyra home dir (`~/.ravyra`), where settings.yaml + models.yaml live.
     home: PathBuf,
@@ -135,11 +132,6 @@ pub struct App {
     workdir: PathBuf,
     /// Git branch of the workdir, refreshed at turn start.
     git_branch: Option<String>,
-    /// Model price per 1M tokens (USD), from RAVYRA_PRICE_PER_M.
-    price_per_m: Option<f64>,
-    /// Per-token cost state from the worker's session ledger (scoville alpha.7
-    /// pricing). Zero-state until the first CostUpdate arrives.
-    cost: CostSnapshot,
     /// Model context window in tokens: RAVYRA_CONTEXT_WINDOW override, else
     /// the server-reported value, else 32K fallback.
     context_window: usize,

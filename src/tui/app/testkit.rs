@@ -312,7 +312,6 @@ pub(super) fn session_config(home: &Path, workdir: &Path) -> crate::config::Conf
         model_supports_images: false,
         vision_probe: None,
         token_profile: Default::default(),
-        provider: Default::default(),
         api_key: None,
         workdir: workdir.to_path_buf(),
         home: home.to_path_buf(),

@@ -54,21 +54,15 @@ impl App {
                 InputAction::None
             }
             settings::DialogAction::PickModel(model) => {
-                // Only the id moves. Provider, endpoint, key, thinking and
-                // vision stay exactly as configured, and sending the whole
-                // config back is what makes the worker persist it to
-                // `models.yaml` like any other model change.
+                // Only the id moves. Endpoint, key, thinking and vision stay
+                // exactly as configured, and sending the whole config back is
+                // what makes the worker persist it to `models.yaml` like any
+                // other model change.
                 let mut cfg = self.model_config.clone();
                 cfg.model = model.clone();
                 self.transcript
                     .push(TranscriptItem::Note(format!("switching model to {model}")));
                 InputAction::SetModel(cfg)
-            }
-            settings::DialogAction::PickProvider(provider) => {
-                // The picker's answer *is* the `/login <provider>` command: same
-                // action, same worker path, so the shortcut and the dialog can
-                // never drift into two different sign-in behaviours.
-                InputAction::Login(Some(provider))
             }
             settings::DialogAction::Restore(info) => self.restore_session(&info),
             settings::DialogAction::Persona(persona) => {
@@ -151,7 +145,7 @@ mod tests {
         // the live dialog, so adding a field cannot desync this test.
         let fields = match &app.dialog {
             Some(settings::SettingsDialog::Model(dialog)) => dialog.field_count(),
-            _ => panic!("/customprovider did not open the provider dialog"),
+            _ => panic!("/customprovider did not open the endpoint dialog"),
         };
         for _ in 0..fields - 1 {
             assert!(matches!(

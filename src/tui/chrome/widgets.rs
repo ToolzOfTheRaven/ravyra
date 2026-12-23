@@ -95,10 +95,6 @@ pub struct SidePanelInfo<'a> {
     /// samples and elapsed time, so there is nothing honest to print yet, and a
     /// placeholder would claim a measurement that was never taken.
     pub tokens_per_sec: Option<&'a str>,
-    /// Session spend for the Model block, pre-formatted by
-    /// `CostSnapshot::cost_text`. `None` while the ledger has nothing honest
-    /// to show — same rule as `tokens_per_sec`: no phantom measurements.
-    pub cost: Option<&'a str>,
     /// Startup probe found no internet: show Offline Mode instead of Tor.
     pub offline: bool,
     pub tor_bootstrapped: bool,
@@ -160,14 +156,6 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
     // would otherwise advertise machinery the session has not used.
     if let Some(rate) = info.tokens_per_sec {
         lines.push(Line::from(vec![label("speed: "), value(rate.to_string())]));
-    }
-    // Spend, priced by scoville's catalog on the worker. Truncated like the
-    // model name: a long tail of unpriced calls must not spill past the border.
-    if let Some(cost) = info.cost {
-        lines.push(Line::from(vec![
-            label("cost: "),
-            value(truncate_chars(cost, inner.width.saturating_sub(6) as usize)),
-        ]));
     }
     lines.push(Line::from(""));
 
@@ -951,7 +939,6 @@ mod tests {
             session_tokens: 100,
             context_window: 1000,
             tokens_per_sec: None,
-            cost: None,
             offline,
             tor_bootstrapped: false,
             tor_state: "not started",
@@ -1009,26 +996,6 @@ mod tests {
             "the placeholder exit line is still drawn: {text}"
         );
         assert!(!text.contains("exit:"), "an exit line came back: {text}");
-    }
-
-    /// The cost line belongs to the Model block and follows the ledger: drawn
-    /// when there is something honest to say, absent when there is not — the
-    /// same rule the speed line lives by.
-    #[test]
-    fn side_panel_shows_the_cost_line_only_when_priced() {
-        let mut info = sample_info(false);
-        info.cost = None;
-        let text = side_panel_text(&info);
-        assert!(
-            !text.contains("cost:"),
-            "an unspent session invented a cost line: {text}"
-        );
-
-        let mut info = sample_info(false);
-        info.cost = Some("$0.042100 · $0.001234 last");
-        let text = side_panel_text(&info);
-        assert!(text.contains("cost:"), "missing cost line: {text}");
-        assert!(text.contains("$0.042100"), "missing session total: {text}");
     }
 
     /// Live progress is the one line that keeps moving, so it must be drawn
@@ -1204,7 +1171,6 @@ mod portrait_tor_panel {
             context_window: 200_000,
             // Drawn so the portrait dump shows the line as it really reads.
             tokens_per_sec: Some("42.3 tok/s"),
-            cost: Some("$0.042100 · $0.001234 last"),
             offline: false,
             tor_bootstrapped: true,
             tor_state: "bootstrapped (embedded Arti)",

@@ -24,10 +24,9 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Cli {
-    /// Base URL of the inference endpoint.
+    /// Base URL of the local inference endpoint.
     ///
-    /// Omit it to use the default endpoint of the selected `--provider`
-    /// (`http://127.0.0.1:8080/v1` locally, the vendor URL when hosted).
+    /// Omit it to use the default local endpoint (`http://127.0.0.1:8080/v1`).
     // Optional, not defaulted: a `String` field without `default_value` is a
     // *required* argument to clap, and an absent one has to stay distinguishable
     // from "the user typed the default" so `models.yaml` can still win. The
@@ -40,15 +39,10 @@ struct Cli {
     #[arg(long, env = "RAVYRA_MODEL", default_value = models::DEFAULT_MODEL)]
     model: String,
 
-    /// Inference provider: openai_compatible | anthropic | openrouter | copilot
-    #[arg(long, env = "RAVYRA_PROVIDER", value_name = "PROVIDER")]
-    provider: Option<String>,
-
-    /// API key for a hosted provider.
+    /// API key for the local endpoint, when it wants one.
     ///
-    /// Prefer the vendor's own variable (`ANTHROPIC_API_KEY`,
-    /// `OPENROUTER_API_KEY`, `GH_TOKEN`) — those are read automatically, and
-    /// this flag would otherwise end up in your shell history.
+    /// Most local servers do not need a key; prefer an environment variable
+    /// when one does — this flag would otherwise end up in your shell history.
     #[arg(long, env = "RAVYRA_API_KEY", value_name = "KEY")]
     api_key: Option<String>,
 

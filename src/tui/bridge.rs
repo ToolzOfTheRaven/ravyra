@@ -58,9 +58,6 @@ pub fn dispatch(action: InputAction) -> Dispatch {
         InputAction::SetModel(cfg) => Dispatch::Forward(WorkerCommand::SetModel(cfg)),
         InputAction::SetPlanMode(enabled) => Dispatch::Forward(WorkerCommand::SetPlanMode(enabled)),
         InputAction::ListModels => Dispatch::Forward(WorkerCommand::ListModels),
-        InputAction::AuthStatus => Dispatch::Forward(WorkerCommand::AuthStatus),
-        InputAction::Login(provider) => Dispatch::Forward(WorkerCommand::Login(provider)),
-        InputAction::Logout => Dispatch::Forward(WorkerCommand::Logout),
         InputAction::Doctor => Dispatch::Forward(WorkerCommand::Doctor),
         InputAction::RestoreSession(session) => {
             Dispatch::Forward(WorkerCommand::RestoreSession(session))

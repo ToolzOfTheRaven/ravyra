@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-use crate::models::{self, ModelConfig, ProviderKind, ThinkingMode, ThinkingStyle, VisionMode};
+use crate::models::{self, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode};
 use crate::persona::Persona;
 use crate::settings::Settings;
 use crate::tokens::TokenProfile;
@@ -25,11 +25,8 @@ pub struct Config {
     /// Carried with the endpoint, because a tokenizer is a property of the
     /// server, not of the harness.
     pub token_profile: TokenProfile,
-    /// Which inference provider the endpoint belongs to. Decides the URL policy
-    /// and which scoville provider gets built.
-    pub provider: ProviderKind,
-    /// Explicit API key for a hosted provider (`None` = let scoville read the
-    /// vendor's environment variable).
+    /// Explicit API key for the endpoint (`None` = let scoville read the
+    /// environment).
     pub api_key: Option<String>,
     pub workdir: PathBuf,
     pub home: PathBuf,
@@ -75,33 +72,17 @@ impl ArgSources {
 /// A saved value only wins for arguments the user did not supply, so an
 /// explicit `--base-url` that happens to equal the built-in default is still
 /// respected rather than overwritten.
-///
-/// A provider *switch* is the one case where the saved value must lose even
-/// without an explicit URL: `--provider anthropic` on top of a saved local
-/// endpoint would otherwise send Anthropic traffic to `127.0.0.1:8080`. The new
-/// provider's default endpoint (and, where scoville names one, its default
-/// model) takes over instead.
 fn resolve_endpoint(
     saved: Option<&ModelConfig>,
     cli_base_url: Option<&str>,
     cli_model: &str,
-    cli_provider: Option<ProviderKind>,
     sources: ArgSources,
-) -> (String, String, ProviderKind) {
-    let provider = cli_provider
-        .or_else(|| saved.map(|saved| saved.provider))
-        .unwrap_or_default();
-    // Did the user pick a different provider than the saved one?
-    let switched =
-        cli_provider.is_some_and(|kind| saved.is_none_or(|saved| saved.provider != kind));
-
+) -> (String, String) {
     let base_url = match cli_base_url {
         Some(url) => url.to_string(),
-        // An explicit provider with no URL means "that provider's endpoint".
-        None if switched => provider.default_base_url().to_string(),
         None => match saved {
             Some(saved) if !sources.base_url_explicit => saved.base_url.clone(),
-            _ => provider.default_base_url().to_string(),
+            _ => models::DEFAULT_BASE_URL.to_string(),
         },
     };
 
@@ -111,14 +92,7 @@ fn resolve_endpoint(
             model = saved.model.clone();
         }
     }
-    // Same reasoning: a switched provider should not inherit the previous
-    // vendor's model id, but only where scoville actually names a default.
-    if switched {
-        if let Some(default) = provider.default_model() {
-            model = default.to_string();
-        }
-    }
-    (base_url, model, provider)
+    (base_url, model)
 }
 
 impl Config {
@@ -137,26 +111,8 @@ impl Config {
                     .context("invalid saved models.yaml; refusing this endpoint")
             })
             .transpose()?;
-        let cli_provider = match cli.provider.as_deref() {
-            Some(name) => Some(ProviderKind::from_name(name).with_context(|| {
-                // Name the valid values: "unknown provider" alone leaves the
-                // user guessing between a typo and a missing feature.
-                let known = ProviderKind::all()
-                    .iter()
-                    .map(|kind| kind.label())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                anyhow::anyhow!("unknown provider '{name}' (expected one of: {known})")
-            })?),
-            None => None,
-        };
-        let (base_url, model, provider) = resolve_endpoint(
-            saved.as_ref(),
-            cli.base_url.as_deref(),
-            &cli.model,
-            cli_provider,
-            sources,
-        );
+        let (base_url, model) =
+            resolve_endpoint(saved.as_ref(), cli.base_url.as_deref(), &cli.model, sources);
         let mut thinking = ThinkingMode::Off;
         let mut thinking_style = ThinkingStyle::None;
         let mut vision = VisionMode::Auto;
@@ -169,13 +125,12 @@ impl Config {
             token_profile = saved.token_profile;
         }
 
-        // An explicit key wins; otherwise scoville reads the vendor's env var.
+        // An explicit key wins; otherwise scoville reads the environment.
         let api_key = cli
             .api_key
             .clone()
             .or_else(|| saved.as_ref().and_then(|s| s.api_key.clone()));
         let mut model_config = ModelConfig::new_with_vision(base_url, model, thinking, vision)
-            .with_provider(provider)
             .validated()
             .context("invalid model configuration")?;
         if let Some(key) = api_key {
@@ -199,7 +154,6 @@ impl Config {
             model_supports_images: models::resolve_image_support(model_config.vision, None),
             vision_probe: None,
             token_profile: model_config.token_profile,
-            provider: model_config.provider,
             api_key: model_config.api_key.clone(),
             workdir,
             home,
@@ -220,7 +174,6 @@ impl Config {
         self.vision = cfg.vision;
         self.thinking_style = cfg.thinking_style;
         self.token_profile = cfg.token_profile;
-        self.provider = cfg.provider;
         self.api_key = cfg.api_key.clone();
         // A new model invalidates any earlier probe; the worker re-probes and
         // refreshes both slots through the shared vision rule.
@@ -234,7 +187,6 @@ impl Config {
         ModelConfig {
             thinking_style: self.thinking_style,
             token_profile: self.token_profile,
-            provider: self.provider,
             api_key: self.api_key.clone(),
             ..ModelConfig::new_with_vision(
                 self.base_url.clone(),
@@ -285,7 +237,6 @@ mod tests {
             model_supports_images: true,
             vision_probe: Some(true),
             token_profile: TokenProfile::default(),
-            provider: ProviderKind::default(),
             api_key: None,
             workdir: home.clone(),
             home: home.clone(),
@@ -359,84 +310,6 @@ mod tests {
         ]);
         assert_eq!(config.base_url, "http://127.0.0.1:8080/v1");
         assert_eq!(config.model, "qwen4-35b-a3b-ud-iq4_xs");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A provider switch must not inherit the previous provider's endpoint.
-    ///
-    /// The saved config here is a local endpoint; `--provider anthropic` has to
-    /// move both the URL and the model, or Anthropic traffic would be sent to
-    /// `127.0.0.1:9999` with a local model id.
-    #[test]
-    fn switching_provider_moves_endpoint_and_model_to_the_new_vendor() {
-        for var in ["RAVYRA_BASE_URL", "RAVYRA_MODEL", "RAVYRA_PROVIDER"] {
-            std::env::remove_var(var);
-        }
-        let root = std::env::temp_dir().join(format!("ravyra-cfg-prov-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(
-            home.join("models.yaml"),
-            "base_url: http://127.0.0.1:9999/v1\nmodel: saved-model\n",
-        )
-        .unwrap();
-
-        let resolve = |argv: &[&str]| -> Config {
-            let mut full: Vec<&str> = vec!["ravyra", "--home", home.to_str().unwrap()];
-            full.extend_from_slice(argv);
-            let matches = Cli::command().try_get_matches_from(full).unwrap();
-            let cli = Cli::from_arg_matches(&matches).unwrap();
-            Config::from_cli(cli, ArgSources::from_matches(&matches)).unwrap()
-        };
-
-        let config = resolve(&["--provider", "anthropic"]);
-        assert_eq!(config.provider, ProviderKind::Anthropic);
-        assert_eq!(config.base_url, "https://api.anthropic.com");
-        // scoville's own Anthropic default, not the saved local model id.
-        assert_eq!(config.model, "claude-sonnet-4-5");
-
-        // An explicit URL still wins over the provider default.
-        let config = resolve(&[
-            "--provider",
-            "openrouter",
-            "--base-url",
-            "https://example.test/v1",
-        ]);
-        assert_eq!(config.provider, ProviderKind::OpenRouter);
-        assert_eq!(config.base_url, "https://example.test/v1");
-
-        // No provider flag: the saved local endpoint is untouched.
-        let config = resolve(&[]);
-        assert_eq!(config.provider, ProviderKind::OpenAiCompatible);
-        assert_eq!(config.base_url, "http://127.0.0.1:9999/v1");
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A provider name nobody recognises is a typo, not a silent fallback.
-    #[test]
-    fn an_unknown_provider_name_is_refused_at_startup() {
-        std::env::remove_var("RAVYRA_PROVIDER");
-        let root = std::env::temp_dir().join(format!("ravyra-cfg-provbad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let home = root.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-
-        let full: Vec<&str> = vec![
-            "ravyra",
-            "--home",
-            home.to_str().unwrap(),
-            "--provider",
-            "vibes",
-        ];
-        let matches = Cli::command().try_get_matches_from(full).unwrap();
-        let cli = Cli::from_arg_matches(&matches).unwrap();
-        let err = Config::from_cli(cli, ArgSources::from_matches(&matches))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown provider 'vibes'"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

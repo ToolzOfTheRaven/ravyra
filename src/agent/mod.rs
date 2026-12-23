@@ -13,13 +13,11 @@
 //! * [`loop_guard`] — no-progress repetition detection
 //! * [`diff`]    — old/new edit previews for the TUI
 //! * [`attach`]  — `@path` parsing and image attachment resolution
-//! * [`auth`]    — credential status and login-flow reporting (/auth, /login, /logout)
-//! * [`doctor`]  — one report over endpoint, local backends and vendor CLI (/doctor)
+//! * [`doctor`]  — one report over endpoint and local backends (/doctor)
 //! * [`vision`]  — image payloads, MIME sniffing, multimodal messages
 //! * [`summarize`] — short human-readable tool result descriptions
 
 pub(crate) mod attach;
-pub(crate) mod auth;
 pub(crate) mod diff;
 pub(crate) mod doctor;
 pub(crate) mod internet;
@@ -64,29 +62,11 @@ pub enum WorkerCommand {
     RestoreSession(Session),
     /// Fetch available models from the configured local inference server.
     ListModels,
-    /// Report the active provider's authentication state.
+    /// Report whether the configured endpoint and the well-known local
+    /// backends are actually reachable.
     ///
-    /// Cheap and non-blocking: scoville reads the vendor's own credential
-    /// sources and reports expiry itself.
-    AuthStatus,
-    /// Run a provider's login flow.
-    ///
-    /// This one *blocks* — scoville spawns the vendor CLI and polls its
-    /// credential store until the flow completes or the deadline passes. It is
-    /// raced against the cancel flag on the worker side, so Esc abandons it.
-    ///
-    /// `Some(name)` switches to that provider first, so `/login anthropic` is a
-    /// single command rather than a model-dialog detour. `None` keeps the
-    /// configured provider.
-    Login(Option<String>),
-    /// Clear the active provider's local credentials.
-    Logout,
-    /// Report whether the configured endpoint, the well-known local backends and
-    /// the vendor CLI are actually reachable.
-    ///
-    /// The three fail independently and a failed turn names only one of them, so
-    /// this probes all three together instead of leaving the other two to be
-    /// guessed at.
+    /// The two fail independently and a failed turn names only one of them, so
+    /// this probes both together instead of leaving one to be guessed at.
     Doctor,
     /// Interrupt the running turn; partial output is kept.
     Cancel,

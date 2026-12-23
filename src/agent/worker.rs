@@ -1,16 +1,14 @@
 //! The interactive worker: command handling and worker state.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
-use scoville::{AuthState, CostLedger, LoginAction};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::compaction::{self, CompactionPolicy, TokenMeter};
 use crate::llm::{visible_reply, LlmClient};
-use crate::models::{ModelConfig, ProviderKind, VisionMode, DEFAULT_MODEL};
+use crate::models::{ModelConfig, VisionMode};
 use crate::session::Session;
 use crate::tools;
 use crate::tools::ToolContext;
@@ -45,13 +43,6 @@ pub(crate) struct Worker {
     /// Uncalibrated on a server that never reports usage, where the plain
     /// heuristic stands alone.
     token_meter: TokenMeter,
-    /// Session-scoped spend: every model call is priced through scoville's
-    /// catalog and folded in, priced or not. Resets with the session, because
-    /// a restored transcript is a different conversation's bill.
-    cost_ledger: CostLedger,
-    /// The most recent call's cost in USD, `None` when that call went unpriced
-    /// or no call has happened yet.
-    last_turn_usd: Option<f64>,
     events: mpsc::UnboundedSender<UiEvent>,
     /// Messages the user typed mid-turn. Drained only at clean boundaries —
     /// never inside a tool call — so a correction lands as a complete message
@@ -104,8 +95,6 @@ pub async fn worker(
         plan_mode: false,
         compaction_gate: CompactionGate::default(),
         token_meter: TokenMeter::new(token_profile),
-        cost_ledger: CostLedger::default(),
-        last_turn_usd: None,
         events,
         interject,
         cancel: cancel.clone(),
@@ -121,10 +110,6 @@ pub async fn worker(
     let _ = worker.events.send(UiEvent::ContextUsage {
         tokens: worker.token_meter.messages(&worker.request_messages()),
     });
-    // The sidebar needs the cost state from the first frame: a zero ledger is
-    // still state, and waiting for the first turn would leave the Model info
-    // block silent about spend.
-    let _ = worker.events.send(worker.cost_update());
 
     while let Some(command) = commands.recv().await {
         match command {
@@ -192,14 +177,6 @@ pub async fn worker(
                         .send(UiEvent::Error(format!("failed to list models: {error}")));
                 }
             },
-            WorkerCommand::AuthStatus => worker.report_auth_status().await,
-            WorkerCommand::Login(provider) => {
-                // Clear a stale flag first: a cancel left over from an
-                // interrupted turn would otherwise abort the login instantly.
-                worker.reset_cancel();
-                worker.run_login(provider).await;
-            }
-            WorkerCommand::Logout => worker.report_logout().await,
             WorkerCommand::Doctor => worker.report_doctor().await,
             WorkerCommand::Cancel => worker.cancel_turn(),
             WorkerCommand::Shutdown => break,
@@ -311,280 +288,14 @@ impl Worker {
         let _ = self.events.send(UiEvent::ContextUsage {
             tokens: self.token_meter.messages(&self.request_messages()),
         });
-        // A restored transcript is a different conversation's bill: the old
-        // session's spend must not leak into the new one. Report the fresh
-        // zero state so the sidebar does not keep showing the previous total.
-        self.cost_ledger = CostLedger::default();
-        self.last_turn_usd = None;
-        let _ = self.events.send(self.cost_update());
-    }
-
-    /// Snapshot the session's cost ledger as the event the sidebar draws.
-    fn cost_update(&self) -> UiEvent {
-        UiEvent::CostUpdate {
-            session_usd: self.cost_ledger.total(),
-            last_turn_usd: self.last_turn_usd,
-            priced_calls: self.cost_ledger.priced_calls(),
-            unpriced_calls: self.cost_ledger.unpriced_calls(),
-        }
     }
 
     fn cancel_turn(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Report the active provider's credential state.
-    async fn report_auth_status(&self) {
-        match self.client.auth_status().await {
-            Ok(status) => {
-                let _ = self
-                    .events
-                    .send(UiEvent::Note(super::auth::format_auth_status(&status)));
-            }
-            Err(error) => {
-                let _ = self.events.send(UiEvent::Error(format!(
-                    "could not read auth status: {error}"
-                )));
-            }
-        }
-    }
-
-    /// Keep checking the credential store while a device flow is open.
-    ///
-    /// The dialog promises the user it is waiting, and one status read taken the
-    /// instant the code appears would make that a lie — nobody has typed anything
-    /// yet. So this polls until the provider reports a signed-in state or the
-    /// deadline passes, and says the outcome out loud exactly once.
-    async fn await_device_flow(&self) {
-        const DEADLINE: Duration = Duration::from_secs(600);
-        const INTERVAL: Duration = Duration::from_secs(3);
-        let deadline = tokio::time::Instant::now() + DEADLINE;
-        loop {
-            tokio::select! {
-                status = self.client.auth_status() => {
-                    let logged_in = matches!(&status, Ok(found) if found.state == AuthState::LoggedIn);
-                    if logged_in {
-                        if let Ok(status) = status {
-                            let _ = self
-                                .events
-                                .send(UiEvent::Note(super::auth::format_auth_status(&status)));
-                        }
-                        return;
-                    }
-                }
-                _ = crate::llm::wait_for_cancel(&self.cancel) => {
-                    let _ = self
-                        .events
-                        .send(UiEvent::Note("device flow abandoned".to_string()));
-                    return;
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let _ = self.events.send(UiEvent::Note(
-                    "device flow timed out — no credentials arrived".to_string(),
-                ));
-                return;
-            }
-            tokio::time::sleep(INTERVAL).await;
-        }
-    }
-
-    /// Run the provider's login flow, abortable with Esc.
-    ///
-    /// The flow blocks on a vendor CLI plus a credential poll (up to 180s), so
-    /// it is raced against the cancel flag. Without that race, Esc would be dead
-    /// for the whole flow and the only escape would be killing the harness.
-    /// Dropping the future is safe here: scoville spawns the CLI with
-    /// `kill_on_drop`, so abandoning the flow takes the child with it.
-    async fn run_login(&mut self, provider: Option<String>) {
-        // A named provider is switched to *before* authenticating, so
-        // `/login anthropic` is one command instead of a model-dialog detour.
-        if let Some(name) = provider.as_deref() {
-            if let Err(message) = self.switch_provider_for_login(name).await {
-                let _ = self.events.send(UiEvent::Error(message));
-                return;
-            }
-        }
-        // Checked *after* the optional switch: `/login anthropic` from a custom
-        // provider must still sign in, and that is only visible once the switch
-        // has happened. A custom endpoint is pointed at a server the user
-        // controls with a key they supply, so there is nothing to authenticate
-        // against — saying so beats letting scoville fail with something opaque.
-        if !self.client.model_config().provider.has_signin_flow() {
-            let _ = self.events.send(UiEvent::Note(
-                "the active provider is a custom endpoint with no login flow — set its key via \
-                 /customprovider, or `/login <provider>` to sign in to a hosted one."
-                    .to_string(),
-            ));
-            return;
-        }
-        let _ = self
-            .events
-            .send(UiEvent::Note("starting login — Esc to abandon".to_string()));
-        let outcome = tokio::select! {
-            result = self.client.login(super::auth::login_options()) => Some(result),
-            _ = crate::llm::wait_for_cancel(&self.cancel) => None,
-        };
-        match outcome {
-            None => {
-                let _ = self.events.send(UiEvent::Note(
-                    "login abandoned — no credentials were imported".to_string(),
-                ));
-            }
-            Some(Ok(action)) => {
-                // A device flow needs the URL and the code on screen *while* the
-                // user types them, so it gets its own event; every other outcome
-                // is just a line of text.
-                let mut device_flow = false;
-                match &action {
-                    LoginAction::DeviceCode {
-                        message,
-                        verification_url,
-                        user_code,
-                        ..
-                    } => {
-                        device_flow = true;
-                        let _ = self.events.send(UiEvent::DeviceCode {
-                            message: message.clone(),
-                            verification_url: verification_url.clone(),
-                            user_code: user_code.clone(),
-                        });
-                    }
-                    _ => {
-                        let _ = self
-                            .events
-                            .send(UiEvent::Note(super::auth::format_login_action(&action)));
-                    }
-                }
-                // A login that claims success is a claim; the credential store
-                // is the proof. Report what scoville actually finds.
-                if device_flow {
-                    self.await_device_flow().await;
-                } else {
-                    self.report_auth_status().await;
-                }
-            }
-            Some(Err(error)) => {
-                let _ = self
-                    .events
-                    .send(UiEvent::Error(format!("login failed: {error}")));
-            }
-        }
-    }
-
-    /// Point the harness at `name`'s provider before signing in to it.
-    ///
-    /// The endpoint and default model come from the provider itself, so a stale
-    /// localhost URL cannot follow the user to Anthropic. Returns the text to
-    /// show when the name is unknown or the switch fails.
-    async fn switch_provider_for_login(&mut self, name: &str) -> std::result::Result<(), String> {
-        let kind = ProviderKind::from_name(name).ok_or_else(|| {
-            let known = ProviderKind::all()
-                .iter()
-                .map(|kind| kind.label())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("unknown provider '{name}' — try one of: {known}")
-        })?;
-        if kind == self.tools.config.provider {
-            return Ok(());
-        }
-        let mut cfg = self.tools.config.model_config();
-        cfg.provider = kind;
-        cfg.base_url = kind.default_base_url().to_string();
-        if let Some(default) = kind.default_model() {
-            cfg.model = default.to_string();
-        }
-        // A key belonging to the previous vendor must not follow the switch:
-        // it would be sent to the new provider's endpoint.
-        cfg.api_key = None;
-        match self.apply_model_config(cfg).await {
-            Ok(_) => {
-                let _ = self
-                    .events
-                    .send(UiEvent::Note(format!("switched to {name}")));
-                Ok(())
-            }
-            Err(error) => Err(format!("could not switch to {name}: {error}")),
-        }
-    }
-
-    /// The config that replaces a signed-out hosted provider's.
-    ///
-    /// Logging out clears the credential store, but `models.yaml` still names
-    /// the vendor endpoint, the vendor's model id and possibly the vendor's
-    /// key — every later turn would fail against a server that no longer
-    /// accepts us. The same staleness logic as a provider switch applies to all
-    /// three: the endpoint returns to the local default, the model falls back
-    /// to the harness default (a `claude-*` id means nothing to llama.cpp),
-    /// and the key goes with the login that carried it.
-    fn signed_out_reset(current: &ModelConfig) -> ModelConfig {
-        let mut cfg = current.clone();
-        cfg.provider = ProviderKind::OpenAiCompatible;
-        cfg.base_url = ProviderKind::OpenAiCompatible
-            .default_base_url()
-            .to_string();
-        cfg.model = DEFAULT_MODEL.to_string();
-        cfg.api_key = None;
-        cfg
-    }
-
-    /// Clear the active provider's credentials, then show what is left.
-    ///
-    /// A custom provider's credential is the key in `/customprovider`, which is
-    /// configuration rather than a session — there is nothing to log out of, and
-    /// clearing it would only break the endpoint.
-    async fn report_logout(&mut self) {
-        if !self.client.model_config().provider.has_signin_flow() {
-            let _ = self.events.send(UiEvent::Note(
-                "the active provider is a custom endpoint — its key lives in /customprovider and \
-                 is not a login session."
-                    .to_string(),
-            ));
-            return;
-        }
-        // The state *before* the call decides whether a sign-out was needed at
-        // all. A provider that is already signed out is not a failure waiting to
-        // happen: scoville's `logout` shells out to `claude auth logout`, and
-        // with no CLI installed that errors even though there was nothing to
-        // clear. Reading first turns that into a plain "nothing to do".
-        let before = self
-            .client
-            .auth_status()
-            .await
-            .ok()
-            .map(|status| status.state);
-        let report = super::auth::classify_logout(before, self.client.logout().await);
-        let _ = self
-            .events
-            .send(UiEvent::Note(super::auth::format_logout_report(&report)));
-        // Clearing the credential store leaves the vendor's endpoint, model id
-        // and key sitting in `models.yaml` — stale config that fails every
-        // later turn. Fall back to the local default setup so the harness
-        // keeps working; a logout with nothing to clear changes nothing.
-        if !matches!(report, super::auth::LogoutReport::AlreadyClear) {
-            let cfg = Self::signed_out_reset(&self.tools.config.model_config());
-            let endpoint = cfg.base_url.clone();
-            match self.apply_model_config(cfg).await {
-                Ok(_) => {
-                    let _ = self.events.send(UiEvent::Note(format!(
-                        "back to the local default endpoint {endpoint}"
-                    )));
-                }
-                Err(error) => {
-                    let _ = self.events.send(UiEvent::Error(format!(
-                        "signed out, but could not restore the local defaults: {error}"
-                    )));
-                }
-            }
-        }
-        // Always re-read: the outcome above says what we asked for, this says
-        // what is actually left in the credential store.
-        self.report_auth_status().await;
-    }
-
-    /// Probe the endpoint, the well-known local backends and the vendor CLI at
-    /// once, and report all three.
+    /// Probe the endpoint and the well-known local backends at once, and
+    /// report both.
     ///
     /// The probes are independent, so they run concurrently: in sequence the
     /// report would cost the *sum* of their timeouts instead of the slowest one.
@@ -597,27 +308,16 @@ impl Worker {
     async fn report_doctor(&self) {
         let never = AtomicBool::new(false);
         let cfg = self.client.model_config();
-        let (endpoint, backends, cli) = tokio::join!(
+        let (endpoint, backends) = tokio::join!(
             self.client.fetch_models(&never),
             scoville::providers::discover_local_backends(),
-            scoville::providers::copilot_cli_version(None),
         );
 
-        let mut report =
-            super::doctor::format_header(cfg.provider.label(), &cfg.model, &cfg.base_url);
+        let mut report = super::doctor::format_header(&cfg.model, &cfg.base_url);
         report.push('\n');
         report.push_str(&super::doctor::format_endpoint(&endpoint));
         report.push('\n');
         report.push_str(&super::doctor::format_local_backends(&backends));
-        // The vendor CLI only means something for the providers that shell out to
-        // one; "copilot cli: not found" is noise to someone pointed at Ollama.
-        if matches!(
-            cfg.provider,
-            crate::models::ProviderKind::Copilot | crate::models::ProviderKind::CopilotCli
-        ) {
-            report.push('\n');
-            report.push_str(&super::doctor::format_copilot_cli(&cli));
-        }
         let _ = self.events.send(UiEvent::Note(report));
     }
 
@@ -781,13 +481,6 @@ impl Worker {
             if let Some(reported) = turn.prompt_tokens {
                 self.token_meter.observe(estimated, reported);
             }
-
-            // alpha.7: price this call and fold it into the session ledger.
-            // Recorded before the cancel check: the tokens were spent even if
-            // Esc killed the turn right after the stream ended.
-            self.last_turn_usd = turn.turn_cost.as_ref().map(|cost| cost.total);
-            self.cost_ledger.record(turn.turn_cost);
-            let _ = self.events.send(self.cost_update());
 
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
@@ -1054,27 +747,6 @@ mod tests {
     use crate::tools::ToolContext;
     use serde_json::json;
 
-    /// A `/logout` must not leave the vendor's endpoint, model id or key
-    /// behind in the saved config: they are stale the moment the credential
-    /// store is cleared, and every later turn would fail against them.
-    #[test]
-    fn signing_out_restores_the_local_default_setup() {
-        let mut stale = ModelConfig::new(
-            "https://api.anthropic.com",
-            "claude-sonnet-4-5",
-            crate::models::ThinkingMode::Off,
-        );
-        stale.provider = ProviderKind::Anthropic;
-        stale.api_key = Some("sk-ant-secret".to_string());
-
-        let reset = Worker::signed_out_reset(&stale);
-
-        assert_eq!(reset.provider, ProviderKind::OpenAiCompatible);
-        assert_eq!(reset.base_url, "http://127.0.0.1:8080/v1");
-        assert_eq!(reset.model, DEFAULT_MODEL);
-        assert_eq!(reset.api_key, None, "the old vendor key must not survive");
-    }
-
     /// M1: a restore must tear down the outgoing context's OS resources.
     /// Dropping a `Child` does not kill the process, so without an explicit
     /// teardown every `/sessions` switch leaves a job reparented to init.
@@ -1095,8 +767,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
             nudge_count: 0,
-            cost_ledger: CostLedger::default(),
-            last_turn_usd: None,
         };
 
         // Spawned the way the bash tool spawns: its own process group, so this
@@ -1190,8 +860,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
             nudge_count: 0,
-            cost_ledger: CostLedger::default(),
-            last_turn_usd: None,
         };
         assert!(worker.compaction_gate.exhausted(), "gate starts exhausted");
 
@@ -1335,8 +1003,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
             nudge_count: 0,
-            cost_ledger: CostLedger::default(),
-            last_turn_usd: None,
         };
         worker.tools.config.model_supports_images = false;
 
@@ -1472,8 +1138,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
             nudge_count: 0,
-            cost_ledger: CostLedger::default(),
-            last_turn_usd: None,
         };
 
         // Typed while the turn is running, before any tool has finished.
@@ -1588,8 +1252,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             next_tool_id: 1,
             nudge_count: 0,
-            cost_ledger: CostLedger::default(),
-            last_turn_usd: None,
         };
 
         tokio::time::timeout(

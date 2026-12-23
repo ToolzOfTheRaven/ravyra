@@ -1,14 +1,14 @@
 //! The `/doctor` command: one report answering "why can't I talk to my model?"
 //!
-//! A turn needs three independent things to be true — the endpoint answers, the
-//! credential is valid, and for a CLI-backed provider the vendor binary is
-//! installed. A failed turn names exactly one of them and leaves the other two to
-//! be guessed at, which is how "my server is down" gets debugged as a bad API key
-//! for twenty minutes. This gathers all three at once, plus what scoville's
-//! `local` probes find on the well-known backend ports.
+//! A turn needs two independent things to be true — the endpoint answers, and
+//! the configured endpoint is the one you think it is. A failed turn names only
+//! one of them and leaves the rest to be guessed at, which is how "my server is
+//! down" gets debugged as a bad URL for twenty minutes. This gathers both at
+//! once, plus what scoville's `local` probes find on the well-known backend
+//! ports.
 //!
 //! The formatting lives here rather than inline in the worker because it is the
-//! part worth testing: the gathering is four `await`s, the report is the
+//! part worth testing: the gathering is two `await`s, the report is the
 //! judgement.
 
 use scoville::providers::LocalHealth;
@@ -52,27 +52,9 @@ pub(super) fn format_local_backends(results: &[LocalHealth]) -> String {
     out
 }
 
-/// The vendor CLI line.
-///
-/// A missing CLI is only worth reporting for the providers that shell out to one;
-/// the caller decides that, because "copilot cli: not found" means nothing to
-/// someone pointed at Ollama.
-pub(super) fn format_copilot_cli(status: &scoville::providers::CopilotCliStatus) -> String {
-    if !status.available {
-        return "copilot cli: not found on PATH".to_string();
-    }
-    let version = status.version.as_deref().unwrap_or("version unknown");
-    let path = status
-        .path
-        .as_ref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "?".to_string());
-    format!("copilot cli: {version} at {path}")
-}
-
 /// The report's header: what is configured, so every verdict below has a subject.
-pub(super) fn format_header(provider: &str, model: &str, base_url: &str) -> String {
-    format!("doctor: provider={provider} model={model} base={base_url}")
+pub(super) fn format_header(model: &str, base_url: &str) -> String {
+    format!("doctor: model={model} base={base_url}")
 }
 
 #[cfg(test)]
@@ -160,51 +142,8 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_copilot_cli_is_reported_as_missing() {
-        let status = scoville::providers::CopilotCliStatus {
-            available: false,
-            path: None,
-            version: None,
-        };
-        assert_eq!(
-            format_copilot_cli(&status),
-            "copilot cli: not found on PATH"
-        );
-    }
-
-    #[test]
-    fn a_found_copilot_cli_reports_version_and_path() {
-        let status = scoville::providers::CopilotCliStatus {
-            available: true,
-            path: Some(std::path::PathBuf::from("/usr/bin/copilot")),
-            version: Some("copilot 1.2.3".to_string()),
-        };
-        let out = format_copilot_cli(&status);
-        assert!(out.contains("copilot 1.2.3"), "{out}");
-        assert!(out.contains("/usr/bin/copilot"), "{out}");
-    }
-
-    #[test]
-    fn a_cli_without_a_version_still_reports_its_path() {
-        // `--version` can fail on a working install; the binary is still there.
-        let status = scoville::providers::CopilotCliStatus {
-            available: true,
-            path: Some(std::path::PathBuf::from("/usr/bin/copilot")),
-            version: None,
-        };
-        let out = format_copilot_cli(&status);
-        assert!(out.contains("version unknown"), "{out}");
-        assert!(out.contains("/usr/bin/copilot"), "{out}");
-    }
-
-    #[test]
     fn the_header_names_the_subject_of_every_verdict() {
-        let out = format_header(
-            "openai_compatible",
-            "qwen2.5-coder",
-            "http://127.0.0.1:8080/v1",
-        );
-        assert!(out.contains("openai_compatible"), "{out}");
+        let out = format_header("qwen2.5-coder", "http://127.0.0.1:8080/v1");
         assert!(out.contains("qwen2.5-coder"), "{out}");
         assert!(out.contains("http://127.0.0.1:8080/v1"), "{out}");
     }

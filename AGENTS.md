@@ -6,9 +6,8 @@ Guidance for AI coding agents working on this repository.
 
 `ravyra` is Ravyra's own standalone agent harness, written in Rust. One binary, no
 runtime dependencies outside crates.io: it talks to a local OpenAI-compatible LLM
-server (`/chat/completions` with SSE streaming) or to a hosted vendor through
-scoville's native provider, runs an agent loop with file/bash/memory/media tools,
-and offers two modes:
+server (`/chat/completions` with SSE streaming), runs an agent loop with
+file/bash/memory/media tools, and offers two modes:
 
 - **One-shot** — `ravyra "some message"` prints the final visible answer
   (thinking/tool markup stripped) and exits. Buffered, no TUI.
@@ -83,10 +82,10 @@ that owns the screen. They talk exclusively over two `mpsc` channels.
                      (SSE, llm.rs)                     │
                                     │                  │
                             ┌───────▼───────┐   ┌──────▼───────────────┐
-                            │ local LLM or  │   │ tools/*              │
-                            │ hosted vendor │   │ read write edit      │
-                            │ (URL policy   │   │ bash jobs remember   │
-                            │  per provider)│   │ journal internet     │
+                            │ local LLM     │   │ tools/*              │
+                            │ (loopback URL │   │ read write edit      │
+                            │  policy only) │   │ bash jobs remember   │
+                            │               │   │ journal internet     │
                             └───────────────┘   │ draw_picture sound   │
                                                 │ view_image           │
                                                 └──────┬───────────────┘
@@ -116,14 +115,14 @@ src/
                    application at startup and at runtime. ArgSources records which
                    endpoint values the user actually typed (vs clap defaults)
   models.rs        ModelConfig + ThinkingMode / ThinkingStyle / VisionMode /
-                   TokenProfile / ProviderKind; provider-scoped URL validation;
+                   TokenProfile; unconditional loopback URL validation;
                    models.yaml I/O
   persona.rs       Persona (user profile + ravyra profile) as persona.yaml
   settings.rs      Settings (appearance only: theme) as settings.yaml
 
   ── model transport ──────────────────────────────────────────────────────
-  llm.rs           LlmClient: builds the scoville provider matching
-                   `ProviderKind`, folds its stream events, ```tool block
+  llm.rs           LlmClient: registers the single local OpenAI-compatible
+                   scoville provider, folds its stream events, ```tool block
                    extraction, visible_reply(), fetch_context_window(), cancel
                    watcher. The wire protocol itself is scoville's, not ours
   net.rs           Shared HTTP policy for BOTH transports: redirect budget, head
@@ -154,8 +153,7 @@ src/
     internet.rs    Tor bootstrap + the online/offline decision
     diff.rs        Old/new edit previews (neutral `EditPreview`; resolves
                    paths through `ToolContext::resolve_file_path`)
-    auth.rs        Credential status + the vendor login flow (/auth /login /logout)
-    doctor.rs      Endpoint, local-backend and vendor-CLI probes (/doctor)
+    doctor.rs      Endpoint + local-backend probes (/doctor)
     attach.rs      @path parsing and image attachment resolution
     vision.rs      Image payloads, MIME sniffing, multimodal messages
     summarize.rs   Short human-readable tool result descriptions
@@ -265,10 +263,9 @@ Everything resolves in `src/main.rs` (clap) → `src/config.rs` (`Config`).
 
 | Flag / env | Default | Meaning |
 |---|---|---|
-| `--base-url` / `RAVYRA_BASE_URL` | provider default | Inference endpoint; omit it to take the selected `--provider`'s default |
+| `--base-url` / `RAVYRA_BASE_URL` | `http://127.0.0.1:8080/v1` | Inference endpoint (loopback-only); omit it to take the default |
 | `--model` / `RAVYRA_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
-| `--provider` / `RAVYRA_PROVIDER` | `openai_compatible` | `openai_compatible` \| `anthropic` \| `openrouter` \| `copilot` \| `copilot_cli` |
-| `--api-key` / `RAVYRA_API_KEY` | unset | Hosted-provider key; prefer the vendor's own env var — this flag lands in shell history |
+| `--api-key` / `RAVYRA_API_KEY` | unset | Optional bearer token for the local endpoint; prefer the env var — this flag lands in shell history |
 | `--workdir` | `.` | Directory the agent works in |
 | `--home` / `RAVYRA_HOME` | `~/.ravyra` | Settings, sessions, memory, model config |
 | `--no-internet` / `RAVYRA_OFFLINE` | unset | Skip the reachability probe and Tor entirely |
@@ -281,7 +278,6 @@ TUI-only environment (read by `tui/chrome/`, `tui/app/`, `tui/render/`):
 | `NO_COLOR` | unset | any value strips color (bold/underline still carry meaning) |
 | `RAVYRA_GLYPHS` | auto (locale sniff) | `nerd` / `ascii` glyph sets |
 | `RAVYRA_INLINE_IMAGES` | auto (`TERM_PROGRAM`) | `off`/`0`/`no` forces Kitty graphics off |
-| `RAVYRA_PRICE_PER_M` | unset | $/1M tokens for the cost readout |
 | `RAVYRA_CONTEXT_WINDOW` | unset | explicit context-window override |
 
 `--no-internet` is a clap flag with `require_equals = true` and
@@ -297,7 +293,7 @@ home dir and trims trailing `/` from `base_url`. Don't bypass it.
 |---|---|---|
 | `persona.yaml` | `persona.rs` | user profile + ravyra profile; identity, no defaults |
 | `settings.yaml` | `settings.rs` | appearance only — today just `theme` |
-| `models.yaml` | `models.rs` | endpoint, model, provider, thinking, vision, token profile |
+| `models.yaml` | `models.rs` | endpoint, model, thinking, vision, token profile |
 | `memory.jsonl` | `memory.rs` | append-only facts *and* episodes |
 | `journal.md` | `journal.rs` | Ravyra's own journal, injected at session start |
 | `sessions/*.jsonl` | `session.rs` | transcripts + `compaction_checkpoint` records |
@@ -330,25 +326,16 @@ On the first TUI start with a missing name or `setup_done: false`,
 (page 1 = user, page 2 = ravyra; Enter saves, Esc skips and writes nothing). The
 same form is reachable any time via `/persona`. One-shot mode never shows it.
 
-**`models.yaml` fields.** `base_url`, `model`, `provider`, `api_key`, `thinking`
+**`models.yaml` fields.** `base_url`, `model`, `api_key`, `thinking`
 (`off/low/medium/high/extra high`, with alias tolerance like `hight`,
 `extra_hight`, `max`), `vision` (`auto`/`on`/`off`), `thinking_style`,
 `token_profile`.
 
-**Provider and URL policy.** `provider` picks the *wire protocol*, not just a
-host: the four kinds are different protocols, and an OpenAI-shaped body sent to
-Anthropic fails in a way that reads like a server problem. URL validation is
-therefore provider-scoped — the local provider must stay on loopback (its bearer
-token would otherwise be sent to a network host, and the URL can reach the
-filesystem), while a hosted provider must be HTTPS and not loopback (an `http`
-URL there would send the key in clear text). `api_key` is optional everywhere:
-scoville falls back to the vendor's own credential (env var, CLI login, OAuth
-token), so an unset key is not an error.
-
-Switching provider moves `base_url` and `model` to the new vendor's defaults,
-unless the user typed them on the command line. Without that, `--provider
-anthropic` would leave the saved local endpoint in place and send Anthropic
-traffic to `127.0.0.1`.
+**URL policy.** Local-only, unconditionally: `is_local_base_url` (in
+`models.rs`) parses the URL and matches the *host* against an exact loopback
+allow-list, rejecting userinfo, non-HTTP(S) schemes and anything unparseable.
+There is no hosted endpoint to validate against — the harness serves local
+models only. `api_key` is optional: an unset key is not an error.
 
 `thinking_style` selects the *request shape* the endpoint expects, because the
 vendor shapes are mutually exclusive and a strict OpenAI-compatible server
@@ -374,60 +361,31 @@ hardcode the fallback back in as the default path.
 
 **Slash commands** (`tui/app/commands.rs`): `/help`, `/clear`, `/models`,
 `/customprovider`, `/persona`, `/plan on|off|status`, `/sessions`, `/themes`,
-`/auth`, `/login`, `/logout`, `/doctor`, `/quit`.
+`/doctor`, `/quit`.
 Aliases: `/models` → `/model`; `/customprovider` → `/provider`; `/sessions` →
-`/session` `/resume`; `/themes` → `/theme`; `/auth` → `/status` `/whoami`;
-`/login` → `/signin`; `/logout` → `/signout`; `/doctor` → `/health`
+`/session` `/resume`; `/themes` → `/theme`; `/doctor` → `/health`
 `/diagnose`. Everything else typed with a leading `/` goes to the model.
 
-**`/models` vs `/customprovider`.** `/models` asks the *active provider* for its
-catalog and opens a single-select picker (`settings::ModelPicker`); the chosen id
-is saved to `models.yaml` like any other model change. Only the id moves —
-provider, endpoint, key, thinking style and vision are cloned from the live
-config, so a switch cannot reset the provider or drop the key. There is no
+**`/models` vs `/customprovider`.** `/models` asks the configured endpoint for
+its catalog and opens a single-select picker (`settings::ModelPicker`); the
+chosen id is saved to `models.yaml` like any other model change. Only the id
+moves — endpoint, key, thinking style and vision are cloned from the live
+config, so a switch cannot drop the key. There is no
 `[provider/]id[:thinking]` pattern grammar any more: the picker is the only way
 to choose a model, which is why `model_pattern.rs` is gone. `/model` remains as
 an alias, and an argument to either is a usage error rather than a model id.
 
-`/customprovider` is the provider form, and it is named for exactly what it
-configures: a **custom** OpenAI-compatible provider — an endpoint the user
-points ravyra at with a key they supply. That kind is the one with no sign-in
-flow (`ProviderKind::has_signin_flow`), so `/login` and `/logout` say so instead
-of failing opaquely. Every hosted kind keeps its own flow: switching from a
-custom provider to GitHub Copilot and running `/login` still works, which is why
-the check reads the provider rather than hardcoding a name list.
-A bare `/login` on that kind opens the provider picker instead of bouncing back:
-`ProviderPicker` lists the kinds that *do* have a flow, derived from the same
-`has_signin_flow` predicate rather than a second hardcoded list, and Enter emits
-the very same `InputAction::Login(Some(name))` the `/login <provider>` shortcut
-emits — one sign-in path, not two. Sign-in *state* is not consulted when deciding
-to open it: that answer belongs to the worker, and blocking the input thread on
-it to avoid one dialog would be a worse trade. `provider_picker_draws_hosted_
-providers_and_marks_the_active_one` and `login_on_a_custom_provider_opens_the_
-picker` hold it in place.
-Provider switching is still the one case that clears `api_key` and `base_url`:
-a credential for the old vendor must never be sent to a new endpoint. That has
-been fixed twice; `picking_a_model_keeps_everything_but_the_id` and
-`only_the_custom_provider_lacks_a_signin_flow` keep it fixed.
+`/customprovider` is the endpoint form: URL, model id, API key, thinking mode,
+thinking style, vision and tokenizer profile — the fields of `models.yaml`.
 
-`/auth`, `/login`, `/logout` and `/doctor` forward to the worker instead of
-answering locally, because each blocks on something outside the process — a
-vendor CLI, a credential poll, a network probe. `/logout` clears a hosted
-provider's credentials *and* restores the local default setup afterwards
-(`openai_compatible` on the provider's default endpoint, `models::DEFAULT_MODEL`,
-no API key), because a credential store cleared under a `models.yaml` that still
-names the vendor endpoint leaves every later turn pointed at a server that no
-longer accepts us; an already-signed-out provider changes nothing. `/auth` reports the credential
-state and where it came from (api key, env var, the vendor CLI's own store), so
-an expired subscription stops reading like a broken endpoint. `/doctor` checks
-all three things a turn needs at once: the configured endpoint answering, the
-well-known local backends (llama.cpp, Ollama, LM Studio, vLLM, Strata) on their
-default ports, and the vendor CLI when the active provider shells out to one.
-A failed turn names one of those three and leaves the other two to be guessed
-at; this checks them together. The endpoint probe uses a fresh cancel flag — a
-flag left set by an interrupted turn would report the endpoint as unreachable
-without ever asking it, which is the one command you reach for when something
-is already broken.
+`/doctor` forwards to the worker instead of answering locally, because it
+blocks on a network probe. It checks the two things a turn needs at once: the
+configured endpoint answering, and the well-known local backends (llama.cpp,
+Ollama, LM Studio, vLLM, Strata) on their default ports. A failed turn names
+one of those and leaves the other to be guessed at; this checks them together.
+The endpoint probe uses a fresh cancel flag — a flag left set by an interrupted
+turn would report the endpoint as unreachable without ever asking it, which is
+the one command you reach for when something is already broken.
 
 ## Tool ergonomics (core-tool design rules)
 
@@ -786,13 +744,13 @@ ANSI), **aider** (input editing, diffs).
   `<thinking>` blocks and owns the cancel/timeout race; it never touches
   `data: ` lines or `choices[0].delta.content` itself. There is no native
   function-calling path — tool calls are text blocks, by design.
-- **The provider id is not ours to choose.** Only the local endpoint registers as
-  `"ravyra"`; scoville's hosted providers each hardcode their own (`anthropic`,
-  `openrouter`, `copilot`). `LlmClient` records the id it actually registered and
-  aims every request at that, because a request aimed at an unregistered id fails
-  with "provider not found". A failed re-registration clears the id: scoville
-  keeps the previous provider as default, so leaving a stale id in place would
-  keep answering from an endpoint the user just switched away from.
+- **The provider id is recorded, not assumed.** The local endpoint registers as
+  `"ravyra"` (`LOCAL_PROVIDER_ID`); `LlmClient` records the id it actually
+  registered and aims every request at that, because a request aimed at an
+  unregistered id fails with "provider not found". A failed re-registration
+  clears the id: scoville keeps the previous registration as default, so
+  leaving a stale id in place would keep answering from an endpoint the user
+  just switched away from.
 - **Compaction token counts are a calibrated heuristic**, not real tokenizer
   counts. The `ClassWeights` in `tokens.rs` were fitted against **one** server
   with ~10% margin. Once the server reports `usage.prompt_tokens`,
@@ -888,8 +846,6 @@ wrapping, the slash-command palette + `@path` completion, tool diffs, the
 Ctrl+D full-file preview overlay, mouse-drag selection with clipboard copy,
 workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
 the `journal` tool, the `sound` tool (synthesis, mix, sequence, cochleagram
-analysis), the `internet` video action over a SOCKS relay, multi-provider
-inference (local OpenAI-compatible, Anthropic, OpenRouter, Copilot), the
-provider auth commands (`/auth` `/login` `/logout`) and the `/doctor` probes,
-the 899-test inline suite, and the layered compaction pipeline with the
-10-section anchored summary.
+analysis), the `internet` video action over a SOCKS relay, the `/doctor`
+probes, the 856-test inline suite, and the layered compaction pipeline with
+the 10-section anchored summary.
