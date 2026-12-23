@@ -37,7 +37,7 @@ struct Cli {
     base_url: Option<String>,
 
     /// Model id served by the backend
-    #[arg(long, env = "RAVYRA_MODEL", default_value = "qwen4-35b-a3b-ud-iq4_xs")]
+    #[arg(long, env = "RAVYRA_MODEL", default_value = models::DEFAULT_MODEL)]
     model: String,
 
     /// Inference provider: openai_compatible | anthropic | openrouter | copilot

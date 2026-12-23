@@ -412,7 +412,12 @@ been fixed twice; `picking_a_model_keeps_everything_but_the_id` and
 
 `/auth`, `/login`, `/logout` and `/doctor` forward to the worker instead of
 answering locally, because each blocks on something outside the process — a
-vendor CLI, a credential poll, a network probe. `/auth` reports the credential
+vendor CLI, a credential poll, a network probe. `/logout` clears a hosted
+provider's credentials *and* restores the local default setup afterwards
+(`openai_compatible` on the provider's default endpoint, `models::DEFAULT_MODEL`,
+no API key), because a credential store cleared under a `models.yaml` that still
+names the vendor endpoint leaves every later turn pointed at a server that no
+longer accepts us; an already-signed-out provider changes nothing. `/auth` reports the credential
 state and where it came from (api key, env var, the vendor CLI's own store), so
 an expired subscription stops reading like a broken endpoint. `/doctor` checks
 all three things a turn needs at once: the configured endpoint answering, the

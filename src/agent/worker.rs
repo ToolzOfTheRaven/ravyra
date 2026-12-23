@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::compaction::{self, CompactionPolicy, TokenMeter};
 use crate::llm::{visible_reply, LlmClient};
-use crate::models::{ModelConfig, ProviderKind, VisionMode};
+use crate::models::{ModelConfig, ProviderKind, VisionMode, DEFAULT_MODEL};
 use crate::session::Session;
 use crate::tools;
 use crate::tools::ToolContext;
@@ -509,12 +509,32 @@ impl Worker {
         }
     }
 
+    /// The config that replaces a signed-out hosted provider's.
+    ///
+    /// Logging out clears the credential store, but `models.yaml` still names
+    /// the vendor endpoint, the vendor's model id and possibly the vendor's
+    /// key — every later turn would fail against a server that no longer
+    /// accepts us. The same staleness logic as a provider switch applies to all
+    /// three: the endpoint returns to the local default, the model falls back
+    /// to the harness default (a `claude-*` id means nothing to llama.cpp),
+    /// and the key goes with the login that carried it.
+    fn signed_out_reset(current: &ModelConfig) -> ModelConfig {
+        let mut cfg = current.clone();
+        cfg.provider = ProviderKind::OpenAiCompatible;
+        cfg.base_url = ProviderKind::OpenAiCompatible
+            .default_base_url()
+            .to_string();
+        cfg.model = DEFAULT_MODEL.to_string();
+        cfg.api_key = None;
+        cfg
+    }
+
     /// Clear the active provider's credentials, then show what is left.
     ///
     /// A custom provider's credential is the key in `/customprovider`, which is
     /// configuration rather than a session — there is nothing to log out of, and
     /// clearing it would only break the endpoint.
-    async fn report_logout(&self) {
+    async fn report_logout(&mut self) {
         if !self.client.model_config().provider.has_signin_flow() {
             let _ = self.events.send(UiEvent::Note(
                 "the active provider is a custom endpoint — its key lives in /customprovider and \
@@ -538,6 +558,26 @@ impl Worker {
         let _ = self
             .events
             .send(UiEvent::Note(super::auth::format_logout_report(&report)));
+        // Clearing the credential store leaves the vendor's endpoint, model id
+        // and key sitting in `models.yaml` — stale config that fails every
+        // later turn. Fall back to the local default setup so the harness
+        // keeps working; a logout with nothing to clear changes nothing.
+        if !matches!(report, super::auth::LogoutReport::AlreadyClear) {
+            let cfg = Self::signed_out_reset(&self.tools.config.model_config());
+            let endpoint = cfg.base_url.clone();
+            match self.apply_model_config(cfg).await {
+                Ok(_) => {
+                    let _ = self.events.send(UiEvent::Note(format!(
+                        "back to the local default endpoint {endpoint}"
+                    )));
+                }
+                Err(error) => {
+                    let _ = self.events.send(UiEvent::Error(format!(
+                        "signed out, but could not restore the local defaults: {error}"
+                    )));
+                }
+            }
+        }
         // Always re-read: the outcome above says what we asked for, this says
         // what is actually left in the credential store.
         self.report_auth_status().await;
@@ -1013,6 +1053,27 @@ mod tests {
     use crate::llm::LlmClient;
     use crate::tools::ToolContext;
     use serde_json::json;
+
+    /// A `/logout` must not leave the vendor's endpoint, model id or key
+    /// behind in the saved config: they are stale the moment the credential
+    /// store is cleared, and every later turn would fail against them.
+    #[test]
+    fn signing_out_restores_the_local_default_setup() {
+        let mut stale = ModelConfig::new(
+            "https://api.anthropic.com",
+            "claude-sonnet-4-5",
+            crate::models::ThinkingMode::Off,
+        );
+        stale.provider = ProviderKind::Anthropic;
+        stale.api_key = Some("sk-ant-secret".to_string());
+
+        let reset = Worker::signed_out_reset(&stale);
+
+        assert_eq!(reset.provider, ProviderKind::OpenAiCompatible);
+        assert_eq!(reset.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(reset.model, DEFAULT_MODEL);
+        assert_eq!(reset.api_key, None, "the old vendor key must not survive");
+    }
 
     /// M1: a restore must tear down the outgoing context's OS resources.
     /// Dropping a `Child` does not kill the process, so without an explicit

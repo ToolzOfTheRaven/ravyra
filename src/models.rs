@@ -20,6 +20,13 @@ use crate::tokens::TokenProfile;
 /// Name of the models config file inside the ravyra home dir.
 pub const MODELS_FILE: &str = "models.yaml";
 
+/// The model the harness assumes when nothing else is configured.
+///
+/// One source of truth shared by the CLI default and the post-`/logout`
+/// fallback, so a config reset cannot invent a model the startup path has
+/// never heard of.
+pub const DEFAULT_MODEL: &str = "qwen4-35b-a3b-ud-iq4_xs";
+
 /// Which inference provider a [`ModelConfig`] describes.
 ///
 /// The kind is not cosmetic: it decides the URL policy
