@@ -8,11 +8,11 @@ use ratatui::text::Span;
 use super::model::AgentState;
 use super::App;
 impl App {
-    /// Bottom status bar (§8): model, state, cost, git branch —
+    /// Bottom status bar (§8): model, state, git branch —
     /// left activity, right chrome, padded to fit.
     ///
-    /// When space is tight, drop right-side chrome by priority (M3): branch goes
-    /// first, then cost — the left activity is never truncated.
+    /// When space is tight the right-side chrome drops — the left activity is
+    /// never truncated.
     pub(super) fn status_line(&self, width: u16) -> Line<'static> {
         let mut spans = self.status_activity();
         let left_len: usize = spans.iter().map(Span::width).sum();
@@ -112,12 +112,7 @@ impl App {
     }
 
     /// Right-side chrome, dropping lowest-priority fields until it fits.
-    /// Priority (kept longest first): cost, branch.
     fn status_chrome_fitting(&self, budget: usize) -> Vec<Span<'static>> {
-        let cost = self.price_per_m.map(|price| {
-            let cost = self.session_tokens as f64 / 1_000_000.0 * price;
-            Span::styled(format!(" ${cost:.3} "), theme::status_bar())
-        });
         // The folder already sits in the header, so down here only the branch
         // earns its space — and it is spelled out, not just a glyph, so the bar
         // reads without the icon.
@@ -126,18 +121,10 @@ impl App {
             .as_ref()
             .map(|branch| Span::styled(format!(" Branch: {branch} "), theme::status_bar()));
 
-        // Try richest to poorest: both, then cost alone, then nothing.
-        let candidates: [Vec<Option<Span<'static>>>; 3] = [
-            vec![cost.clone(), branch.clone()],
-            vec![cost.clone(), None],
-            vec![None, None],
-        ];
-        for cand in candidates {
-            let spans: Vec<Span<'static>> = cand.into_iter().flatten().collect();
-            let width: usize = spans.iter().map(Span::width).sum();
-            if width <= budget {
-                return spans;
-            }
+        let spans: Vec<Span<'static>> = std::iter::once(branch).flatten().collect();
+        let width: usize = spans.iter().map(Span::width).sum();
+        if width <= budget {
+            return spans;
         }
         Vec::new()
     }
@@ -172,15 +159,5 @@ mod tests {
         let text = status_text(&app, 120);
         assert!(text.contains("Branch: main"));
         assert!(!text.contains("tmp"));
-    }
-
-    #[test]
-    fn branch_drops_before_cost_when_space_is_tight() {
-        let mut app = seeded_app();
-        app.git_branch = Some("a-very-long-branch-name".to_string());
-        app.price_per_m = Some(3.0);
-        let text = status_text(&app, 40);
-        assert!(text.contains('$'));
-        assert!(!text.contains("Branch:"));
     }
 }

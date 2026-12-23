@@ -46,11 +46,6 @@ pub(super) fn message_text(content: Option<&Value>) -> Option<String> {
     (!out.trim().is_empty()).then_some(out)
 }
 
-/// Parse a float environment variable, ignoring garbage.
-pub(super) fn env_number(name: &str) -> Option<f64> {
-    std::env::var(name).ok()?.parse().ok()
-}
-
 /// Split a thinking block off the content. Supports `<thinking>...</thinking>`
 /// and `<think>...</think>`. Reasoning is rendered separately (dim/italic) so it
 /// is clearly distinguishable from normal assistant output.

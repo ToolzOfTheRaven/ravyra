@@ -16,12 +16,9 @@
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use scoville::providers::{
-    AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, OpenAiCompatibleConfig,
-    OpenAiCompatibleProvider, OpenRouterConfig, OpenRouterProvider,
-};
+use scoville::providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use scoville::types::{ChatRequest, Content, ContentPart, Message, Reasoning, Role, StreamEvent};
-use scoville::{AuthStatus, Client, LoginAction, LoginOptions, UsageCost};
+use scoville::Client;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -37,13 +34,9 @@ use crate::net::{
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 use crate::config::Config;
-use crate::models::{normalize_base_url, ModelConfig, ProviderKind, ThinkingStyle};
+use crate::models::{normalize_base_url, ModelConfig, ThinkingStyle};
 
 /// Provider id used for the local OpenAI-compatible endpoint.
-///
-/// Only that one is ours to choose: scoville's hosted providers each hardcode
-/// their own id, so the id actually registered is recorded on the client
-/// instead of assumed to be a constant.
 const LOCAL_PROVIDER_ID: &str = "ravyra";
 
 /// Scoville-backed client for the configured inference endpoint.
@@ -66,10 +59,6 @@ pub struct AssistantTurn {
     /// character heuristic can never see image tiles, chat-template overhead or
     /// a tokenizer's quirks; the server's count can.
     pub prompt_tokens: Option<usize>,
-    /// Estimated USD cost of this call, priced by scoville's catalog (or a
-    /// registered rate) from the response's own usage. `None` when the model
-    /// is unpriced or the response carried no billable tokens.
-    pub turn_cost: Option<UsageCost>,
 }
 
 impl LlmClient {
@@ -87,77 +76,23 @@ impl LlmClient {
     ///
     /// Called on construction and whenever the model config changes, because
     /// the provider owns the base URL and cannot be edited in place.
-    ///
-    /// The provider kind decides which scoville provider gets built, because
-    /// these are different wire protocols and not just different URLs: Anthropic
-    /// wants `/v1/messages` with `x-api-key`, Copilot wants
-    /// `Authorization: Token`, OpenRouter wants attribution headers. Sending an
-    /// OpenAI-shaped body at any of them fails in a way that reads like a server
-    /// problem rather than a misconfiguration.
     fn register_provider(&mut self) {
-        // Copied out first: the arms below take `&mut self` to register.
-        let kind = self.config.provider;
         let base_url = self.config.base_url.clone();
         let model = self.config.model.clone();
         let api_key = self.config.api_key.clone();
 
-        let outcome = match kind {
-            ProviderKind::OpenAiCompatible => {
-                let mut config =
-                    OpenAiCompatibleConfig::new(LOCAL_PROVIDER_ID, "Ravyra endpoint", base_url)
-                        .with_default_model(model)
-                        // The redirect budget is the *shared* one. Left unset, scoville
-                        // follows reqwest's default of 10 hops while the Tor stack stops
-                        // at 5 — so the same looping URL was "gives up" over here and
-                        // "still working" over there. One number, two stacks.
-                        .with_max_redirects(MAX_REDIRECTS);
-                if let Some(key) = api_key {
-                    config = config.with_api_key(key);
-                }
-                OpenAiCompatibleProvider::new(config).and_then(|p| self.register(p))
-            }
-            // `AnthropicConfig::default()` already picks up ANTHROPIC_API_KEY,
-            // so an unset `api_key` here still means "let scoville find it".
-            ProviderKind::Anthropic => {
-                let mut config = AnthropicConfig::default()
-                    .with_base_url(base_url)
-                    .with_default_model(model);
-                if let Some(key) = api_key {
-                    config = config.with_api_key(key);
-                }
-                AnthropicProvider::new(config).and_then(|p| self.register(p))
-            }
-            ProviderKind::OpenRouter => {
-                let mut config = OpenRouterConfig::default()
-                    .with_base_url(base_url)
-                    .with_default_model(model)
-                    // OpenRouter asks for attribution so a key can be tied to an app.
-                    .with_x_title("ravyra");
-                if let Some(key) = api_key {
-                    config = config.with_api_key(key);
-                }
-                OpenRouterProvider::new(config).and_then(|p| self.register(p))
-            }
-            // Ravyra owns the endpoint, so Copilot is used as the OpenAI-compatible
-            // front: that honours both `base_url` and an explicit key. The CLI-driven
-            // variant is a separate kind (`copilot_cli`) below, because the two
-            // disagree about where the endpoint comes from.
-            ProviderKind::Copilot => {
-                CopilotProvider::new(CopilotConfig::openai_compatible(base_url, api_key))
-                    .and_then(|p| self.register(p))
-            }
-            // Explicit opt-in to the vendor CLI's own credentials: `/login` runs
-            // `copilot login` and imports the token, which is the one Copilot
-            // setup where that command does something real instead of printing
-            // an instruction. `base_url` and `api_key` deliberately do not
-            // travel here — scoville takes both the endpoint and the credential
-            // from the CLI, so passing them would imply a control this provider
-            // does not actually have.
-            ProviderKind::CopilotCli => {
-                CopilotProvider::new(CopilotConfig::default().with_default_model(model))
-                    .and_then(|p| self.register(p))
-            }
-        };
+        let mut config =
+            OpenAiCompatibleConfig::new(LOCAL_PROVIDER_ID, "Ravyra endpoint", base_url)
+                .with_default_model(model)
+                // The redirect budget is the *shared* one. Left unset, scoville
+                // follows reqwest's default of 10 hops while the Tor stack stops
+                // at 5 — so the same looping URL was "gives up" over here and
+                // "still working" over there. One number, two stacks.
+                .with_max_redirects(MAX_REDIRECTS);
+        if let Some(key) = api_key {
+            config = config.with_api_key(key);
+        }
+        let outcome = OpenAiCompatibleProvider::new(config).and_then(|p| self.register(p));
 
         // m6: building the provider can fail (its reqwest client), and a
         // degraded state nobody reports is indistinguishable from a working
@@ -174,22 +109,12 @@ impl LlmClient {
     }
 
     /// Record the id under which `provider` registers, then hand it to the client.
-    ///
-    /// Every request has to be aimed at this id: it is `"ravyra"` for the local
-    /// endpoint, but scoville's hosted providers each name themselves.
-    ///
-    /// This registers the provider for *auth* as well as inference, and that is
-    /// the whole point of the bound. `register_provider` only fills scoville's
-    /// inference map, which leaves its auth map empty — so `/login` would answer
-    /// "provider does not expose login flow" for a provider that plainly does.
-    /// `register_auth_provider` stores one `Arc` under both ids, which also means
-    /// a credential imported by a login is visible to the very next request.
     fn register<P>(&mut self, provider: P) -> scoville::Result<()>
     where
-        P: scoville::InferenceProvider + scoville::AuthProvider + 'static,
+        P: scoville::InferenceProvider + 'static,
     {
         self.provider_id = provider.id().to_owned();
-        self.inference.register_auth_provider(provider);
+        self.inference.register_provider(provider);
         Ok(())
     }
 
@@ -207,49 +132,10 @@ impl LlmClient {
         Ok(self.provider_id.as_str())
     }
 
-    /// Authentication state of the active provider.
-    ///
-    /// Never a guess: scoville reads the vendor's own credential sources (env
-    /// var, CLI config, OAuth store) and reports expiry itself, so an expired
-    /// subscription is distinguishable from a missing one instead of both
-    /// surfacing as a 401 on the next turn.
-    pub async fn auth_status(&self) -> Result<AuthStatus> {
-        let id = self.active_provider()?;
-        self.inference
-            .auth_status(id)
-            .await
-            .with_context(|| format!("could not read auth status for '{id}'"))
-    }
-
-    /// Run the active provider's login flow.
-    ///
-    /// This *blocks*: scoville spawns the vendor CLI and then polls its
-    /// credential store until the flow completes or the deadline passes (180s
-    /// by default). It must therefore be driven from the worker task, never
-    /// from the TUI thread, or the interface freezes for the whole flow.
-    pub async fn login(&self, options: LoginOptions) -> Result<LoginAction> {
-        let id = self.active_provider()?;
-        self.inference
-            .login(id, options)
-            .await
-            .with_context(|| format!("login failed for '{id}'"))
-    }
-
-    /// Clear the active provider's local credentials.
-    pub async fn logout(&self) -> Result<()> {
-        let id = self.active_provider()?;
-        self.inference
-            .logout(id)
-            .await
-            .with_context(|| format!("logout failed for '{id}'"))
-    }
-
     /// Update the active model configuration.
     pub fn set_model_config(&mut self, cfg: &ModelConfig) {
         self.config.base_url = normalize_base_url(&cfg.base_url);
         self.config.model = cfg.model.trim().to_string();
-        // Both decide which provider gets built, so they travel with the rest.
-        self.config.provider = cfg.provider;
         self.config.api_key = cfg.api_key.clone();
         self.config.thinking = cfg.thinking;
         self.config.vision = cfg.vision;
@@ -373,12 +259,8 @@ impl LlmClient {
 
         let mut full = String::new();
         let mut reasoning_open = false;
-        // alpha.7: the final response carries the provider's own usage; the
-        // turn's cost is priced from it and reported out (the session ledger
-        // lives on the worker, which owns session scope).
         // M11: the server's own prompt-token count, when it reports one.
         let mut prompt_tokens = None;
-        let mut turn_cost = None;
 
         loop {
             // Race the cancel watcher against one event: Esc breaks out even
@@ -420,9 +302,7 @@ impl LlmClient {
                     // Ravyra speaks tool calls as text (see `extract_tool_call`),
                     // so native tool-call deltas are not part of this protocol.
                     StreamEvent::ToolCallDelta { .. } => {}
-                    StreamEvent::Done { response } => {
-                        turn_cost = self.inference.estimate_cost(&response);
-                    }
+                    StreamEvent::Done { .. } => {}
                     StreamEvent::Error { message } => {
                         anyhow::bail!("LLM server error: {message}");
                     }
@@ -439,7 +319,6 @@ impl LlmClient {
             tool_call: extract_tool_call(&full),
             content: full,
             prompt_tokens,
-            turn_cost,
         })
     }
 
@@ -1336,7 +1215,7 @@ mod tests {
         close_reasoning, extract_tool_call, human_size, json_object_in, message_from_value,
         open_reasoning, parse_context_window, parse_model_supports_images, salvage_live_tool_call,
         split_tool_block, text_without_tool_call, tool_args_summary_of, Config, LlmClient,
-        ProviderKind, WRAPPER_CLOSE, WRAPPER_OPEN,
+        WRAPPER_CLOSE, WRAPPER_OPEN,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1853,7 +1732,6 @@ mod tests {
             model_supports_images: false,
             vision_probe: None,
             token_profile: Default::default(),
-            provider: Default::default(),
             api_key: None,
             workdir: std::env::current_dir().unwrap(),
             home: std::env::temp_dir(),
@@ -2059,7 +1937,6 @@ mod tests {
             model_supports_images: false,
             vision_probe: None,
             token_profile: Default::default(),
-            provider: Default::default(),
             api_key: None,
             workdir: std::env::temp_dir(),
             home: std::env::temp_dir(),
@@ -2067,56 +1944,6 @@ mod tests {
             settings: Default::default(),
             persona: crate::persona::Persona::default(),
             offline: false,
-        }
-    }
-
-    /// Every provider kind registers the scoville provider that speaks its wire
-    /// protocol, under the id that provider actually names.
-    ///
-    /// The ids are not ours to choose: scoville's hosted providers each hardcode
-    /// theirs, so a dispatch that assumed one constant id would aim every
-    /// request at a provider that was never registered.
-    #[test]
-    fn each_provider_kind_registers_under_the_id_scoville_names() {
-        for (kind, expected) in [
-            (ProviderKind::OpenAiCompatible, "ravyra"),
-            (ProviderKind::Anthropic, "anthropic"),
-            (ProviderKind::OpenRouter, "openrouter"),
-            (ProviderKind::Copilot, "copilot"),
-            (ProviderKind::CopilotCli, "copilot"),
-        ] {
-            let mut config = stub_config("https://example.test/v1".to_string());
-            config.provider = kind;
-            let client = LlmClient::new(config);
-            assert_eq!(
-                client.provider_id, expected,
-                "{kind:?} registered under the wrong id"
-            );
-            assert_eq!(client.active_provider().unwrap(), expected);
-        }
-    }
-
-    /// The auth map must be populated, not just the inference map.
-    ///
-    /// This is the whole reason `register` goes through `register_auth_provider`:
-    /// scoville keys auth by provider id, so a client registered for inference
-    /// only answers `/auth` and `/login` with "provider does not expose auth
-    /// status" — for a provider that plainly supports it. Every kind must clear
-    /// that bar, or the commands are a lie for whoever picked it.
-    #[tokio::test]
-    async fn every_provider_kind_exposes_auth_not_just_inference() {
-        for kind in ProviderKind::all() {
-            let mut config = stub_config("https://example.test/v1".to_string());
-            config.provider = *kind;
-            let client = LlmClient::new(config);
-            let status = client
-                .auth_status()
-                .await
-                .unwrap_or_else(|error| panic!("{kind:?} must expose auth status, got: {error}"));
-            assert_eq!(
-                status.provider, client.provider_id,
-                "{kind:?} reported auth for a different provider"
-            );
         }
     }
 

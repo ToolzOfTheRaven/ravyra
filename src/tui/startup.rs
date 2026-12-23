@@ -90,10 +90,9 @@ pub async fn boot(
     );
     app.set_inline_images(graphics_enabled);
     // Seed the view with the config that was actually loaded, not with the
-    // display fields `App::new_with_vision` was handed: the provider and the API
-    // key live here, and `/model` switches from this. Without it the first
-    // `/model <id>` would rebuild a config out of the status-bar strings and
-    // send a hosted endpoint back to 127.0.0.1 with no credential.
+    // display fields `App::new_with_vision` was handed: the API key lives here,
+    // and `/model` switches from this. Without it the first `/model <id>` would
+    // rebuild a config out of the status-bar strings and drop the credential.
     app.set_model_config(config.model_config());
 
     Ok(Runtime {

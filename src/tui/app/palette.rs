@@ -117,9 +117,8 @@ mod tests {
     /// Position of `name` in the palette's ordering.
     ///
     /// Derived rather than written down: with an empty query the palette sorts
-    /// purely alphabetically, so every added command shifts every index. A
-    /// literal here breaks on the next addition — which is exactly what /auth
-    /// did to both of these tests.
+    /// purely alphabetically, so every added or removed command shifts every
+    /// index. A literal here breaks on the next addition to the list.
     fn palette_index(name: &str) -> usize {
         let mut names: Vec<&str> = SLASH_COMMANDS.iter().map(|(n, _)| *n).collect();
         names.sort();

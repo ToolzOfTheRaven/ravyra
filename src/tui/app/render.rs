@@ -71,9 +71,6 @@ impl App {
             // Formatted once per frame from the measured stream. Held in a local
             // so the `String` outlives the borrow the panel takes.
             let rate = self.throughput.rate_text();
-            // Same lifetime story as `rate`: format once, hold the `String` in a
-            // local so the panel's borrow outlives nothing it shouldn't.
-            let cost = self.cost.cost_text();
             widgets::draw_side_panel(
                 frame,
                 side,
@@ -85,7 +82,6 @@ impl App {
                     session_tokens: self.session_tokens,
                     context_window: self.context_window,
                     tokens_per_sec: rate.as_deref(),
-                    cost: cost.as_deref(),
                     offline: tor.offline,
                     tor_bootstrapped: tor.bootstrapped,
                     tor_state: &tor.bootstrap_state,

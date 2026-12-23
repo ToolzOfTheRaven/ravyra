@@ -17,13 +17,12 @@ use ratatui::{
 };
 
 use crate::models::{
-    normalize_base_url, ModelConfig, ProviderKind, ThinkingMode, ThinkingStyle, VisionMode,
+    is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode,
 };
 use crate::persona::Persona;
 use crate::session::SessionInfo;
 use crate::tokens::TokenProfile;
 use crate::tui::chrome::{glyphs, theme};
-use crate::tui::dialogs::device_code::DeviceCodeDialog;
 use crate::tui::dialogs::persona::{self, PersonaForm};
 
 /// Thinking modes in the order offered by the dialog.
@@ -55,9 +54,6 @@ pub enum DialogAction {
     /// The model picker committed this model id. Only the id changes: the
     /// provider, endpoint, key and request-shape knobs all stay as they were.
     PickModel(String),
-    /// The provider picker named a provider to sign in to. The owner turns this
-    /// into the `/login <provider>` command rather than a second code path.
-    PickProvider(String),
     /// The persona form was submitted: persist these personas.
     Persona(Box<Persona>),
 }
@@ -109,10 +105,6 @@ pub struct ModelDialog {
 impl ModelDialog {
     /// Prefill from the currently active configuration.
     pub fn new(cfg: &ModelConfig) -> Self {
-        let provider_selected = ProviderKind::all()
-            .iter()
-            .position(|kind| *kind == cfg.provider)
-            .unwrap_or(0);
         let selected = THINKING_OPTIONS
             .iter()
             .position(|label| ThinkingMode::from_name(label) == Some(cfg.thinking))
@@ -130,19 +122,6 @@ impl ModelDialog {
             .position(|label| TokenProfile::from_name(label) == Some(cfg.token_profile))
             .unwrap_or(0);
         let fields = vec![
-            // First, because it decides the URL policy the rest of the form is
-            // checked against.
-            Field {
-                label: "provider",
-                placeholder: "",
-                value: FieldValue::Choice {
-                    options: ProviderKind::all()
-                        .iter()
-                        .map(|kind| kind.label().to_string())
-                        .collect(),
-                    selected: provider_selected,
-                },
-            },
             Field {
                 label: "url",
                 placeholder: "http://127.0.0.1:8080/v1",
@@ -338,16 +317,15 @@ impl ModelDialog {
                 })
         };
 
-        let provider = ProviderKind::all()
-            .get(choice("provider")?)
-            .copied()
-            .unwrap_or_default();
         let base_url = normalize_base_url(&text("url")?);
-        // The policy belongs to the provider, not to this dialog: the local kind
-        // stays loopback-only, a hosted kind needs HTTPS or a loopback proxy.
-        provider
-            .validate_base_url(&base_url)
-            .map_err(|err| err.to_string())?;
+        // Local-only, unconditionally: the harness serves local models only,
+        // so there is no provider policy left to consult.
+        if !is_local_base_url(&base_url) {
+            return Err(format!(
+                "refusing non-local model base URL '{}'. The harness is local-only (http://127.0.0.1/..., http://localhost/..., http://[::1]/...).",
+                base_url
+            ));
+        }
         let model = text("model")?;
         if model.is_empty() {
             return Err("model id is required".to_string());
@@ -379,11 +357,8 @@ impl ModelDialog {
         );
         config.thinking_style = thinking_style;
         config.token_profile = token_profile;
-        // Provider and key belong to the config, not to the form. A struct
-        // update suffix would have reset the provider to the local default and
-        // dropped the key, so saving from `/model` silently moved a hosted
-        // endpoint back to 127.0.0.1 and lost the credential with it.
-        config.provider = provider;
+        // The key belongs to the config, not to the form: the form has no
+        // field for a secret, so saving must not drop it.
         config.api_key = self.api_key.clone();
         Ok(config)
     }
@@ -709,140 +684,15 @@ impl ModelPicker {
     }
 }
 
-/// Provider picker: which hosted provider to sign in to.
-///
-/// A bare `/login` on a custom endpoint has nothing to authenticate against —
-/// its credential is the key in `/customprovider` — so "sign in to whom?" is the
-/// one question worth asking, and answering it here saves the user typing
-/// `/login <provider>` by hand. The list is derived from
-/// [`ProviderKind::has_signin_flow`] rather than written out, so a new hosted
-/// kind appears here without this dialog knowing about it.
-#[derive(Debug)]
-pub struct ProviderPicker {
-    providers: Vec<ProviderKind>,
-    selected: usize,
-    /// The provider active when the picker opened, marked in the list.
-    current: ProviderKind,
-}
-
-impl ProviderPicker {
-    /// Every kind with a vendor sign-in flow, opened on the active provider
-    /// when it is one of them.
-    pub fn new(current: ProviderKind) -> Self {
-        let providers: Vec<ProviderKind> = ProviderKind::all()
-            .iter()
-            .copied()
-            .filter(|kind| kind.has_signin_flow())
-            .collect();
-        // Open on the provider already configured, so Enter without moving
-        // re-runs the flow for the one in use.
-        let selected = providers
-            .iter()
-            .position(|kind| *kind == current)
-            .unwrap_or(0);
-        Self {
-            providers,
-            selected,
-            current,
-        }
-    }
-
-    /// The highlighted provider's label, for tests.
-    #[cfg(test)]
-    pub fn highlighted(&self) -> Option<&str> {
-        self.providers.get(self.selected).map(|kind| kind.label())
-    }
-
-    /// Apply one key press; Enter commits the highlighted provider.
-    pub fn handle_key(&mut self, code: KeyCode) -> DialogAction {
-        match code {
-            KeyCode::Esc => DialogAction::Cancelled,
-            KeyCode::Up | KeyCode::Left | KeyCode::BackTab => {
-                self.selected = self.selected.saturating_sub(1);
-                DialogAction::Continue
-            }
-            KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
-                self.selected = (self.selected + 1).min(self.providers.len().saturating_sub(1));
-                DialogAction::Continue
-            }
-            KeyCode::Home => {
-                self.selected = 0;
-                DialogAction::Continue
-            }
-            KeyCode::End => {
-                self.selected = self.providers.len().saturating_sub(1);
-                DialogAction::Continue
-            }
-            KeyCode::Enter => self
-                .providers
-                .get(self.selected)
-                .map(|kind| DialogAction::PickProvider(kind.label().to_string()))
-                .unwrap_or(DialogAction::Cancelled),
-            _ => DialogAction::Continue,
-        }
-    }
-
-    /// Title with a position indicator (`sign in 2/4`).
-    pub fn title(&self) -> String {
-        if self.providers.is_empty() {
-            " sign in ".to_string()
-        } else {
-            format!(" sign in {}/{} ", self.selected + 1, self.providers.len())
-        }
-    }
-
-    fn rows(&self) -> Vec<Line<'static>> {
-        self.providers
-            .iter()
-            .enumerate()
-            .map(|(i, kind)| {
-                let active = i == self.selected;
-                let style = if active {
-                    theme::palette_selected()
-                } else {
-                    theme::body_text()
-                };
-                let marker = if active { glyphs::star() } else { " " };
-                let mut spans = vec![
-                    Span::styled(format!(" {marker} "), style),
-                    Span::styled(kind.label().to_string(), style.add_modifier(Modifier::BOLD)),
-                    // The endpoint the switch would point at, so the list shows
-                    // what picking a row actually changes.
-                    Span::styled(
-                        format!("  {}", kind.default_base_url()),
-                        theme::reasoning_gutter(),
-                    ),
-                ];
-                // The provider already configured is marked, so the difference
-                // between rows is visible instead of implied.
-                if *kind == self.current {
-                    spans.push(Span::styled(
-                        "  ◀ active",
-                        style.add_modifier(Modifier::ITALIC),
-                    ));
-                }
-                Line::from(spans)
-            })
-            .collect()
-    }
-}
-
 /// Either modal dialog, held by the app while it is open.
 #[derive(Debug)]
 pub enum SettingsDialog {
     Model(ModelDialog),
     /// The `/models` single-select picker.
     Models(ModelPicker),
-    /// The `/login` provider picker.
-    Providers(ProviderPicker),
     Persona(PersonaForm),
     Themes(ThemesDialog),
     Sessions(SessionPicker),
-    /// A device-code sign-in waiting on the user (GitHub Copilot, Claude).
-    ///
-    /// Opened by the worker rather than by a key press: the code only exists
-    /// once scoville has started the flow.
-    DeviceCode(DeviceCodeDialog),
 }
 
 impl SettingsDialog {
@@ -852,8 +702,6 @@ impl SettingsDialog {
             Self::Themes(form) => form.handle_key(code),
             Self::Sessions(form) => form.handle_key(code),
             Self::Models(form) => form.handle_key(code),
-            Self::Providers(form) => form.handle_key(code),
-            Self::DeviceCode(form) => form.handle_key(code),
             Self::Persona(form) => match form.handle_key(code) {
                 persona::PersonaFormAction::Continue => DialogAction::Continue,
                 persona::PersonaFormAction::Skipped => DialogAction::Cancelled,
@@ -883,13 +731,6 @@ impl SettingsDialog {
                 " ←/→ preview · Enter save · Esc cancel ",
             ),
             Self::Persona(form) => persona::draw(frame, area, form),
-            Self::DeviceCode(form) => draw_modal(
-                frame,
-                area,
-                " sign in ",
-                form.rows(),
-                " Esc to abandon — the sign-in keeps waiting until it does ",
-            ),
             Self::Sessions(form) => {
                 // Reserve two border rows plus the help line; whatever is
                 // left is the list budget the picker scrolls within.
@@ -916,15 +757,6 @@ impl SettingsDialog {
                     " ↑/↓ choose · PgUp/PgDn/Home/End page · Enter select · Esc cancel ",
                 );
             }
-            // No scroll window here: the list is one row per hosted provider,
-            // which is short enough that a fold is not a real risk.
-            Self::Providers(form) => draw_modal(
-                frame,
-                area,
-                &form.title(),
-                form.rows(),
-                " ↑/↓ choose · Enter sign in · Esc cancel ",
-            ),
         }
     }
 }
@@ -949,7 +781,7 @@ impl ModelDialog {
         );
         rows.push(Line::from(""));
         rows.push(Line::from(Span::styled(
-            " saved to ~/.ravyra/models.yaml · the URL policy follows the provider ",
+            " saved to ~/.ravyra/models.yaml · local-only endpoint ",
             theme::reasoning_gutter(),
         )));
         rows
@@ -1203,45 +1035,6 @@ mod tests {
         panic!("the model dialog has no field named {label}");
     }
 
-    /// The picker draws every hosted provider, marks the configured one, and
-    /// leaves the custom kind out: the rows are the part the user reads, so they
-    /// are worth asserting on rather than trusting `handle_key` alone.
-    #[test]
-    fn provider_picker_draws_hosted_providers_and_marks_the_active_one() {
-        use ratatui::{backend::TestBackend, Terminal};
-
-        let mut dialog = SettingsDialog::Providers(ProviderPicker::new(ProviderKind::CopilotCli));
-        let mut terminal = Terminal::new(TestBackend::new(72, 16)).expect("test terminal");
-        terminal
-            .draw(|frame| dialog.draw(frame, frame.area()))
-            .expect("draw");
-
-        let rendered = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<Vec<_>>()
-            .join("");
-
-        for kind in ProviderKind::all().iter().filter(|k| k.has_signin_flow()) {
-            assert!(
-                rendered.contains(kind.label()),
-                "{} must be offered in the picker",
-                kind.label()
-            );
-        }
-        assert!(
-            !rendered.contains(ProviderKind::OpenAiCompatible.label()),
-            "the custom kind has no sign-in flow and must not be offered"
-        );
-        assert!(
-            rendered.contains('◀'),
-            "the configured provider must be marked as active"
-        );
-    }
-
     #[test]
     fn theme_dialog_asks_for_preview_then_cancel() {
         let mut dialog = ThemesDialog::new(theme::ThemeName::Cherry);
@@ -1460,29 +1253,6 @@ mod tests {
         ));
     }
 
-    /// The provider and its key must survive the form. A struct-update suffix
-    /// would have reset the provider to the local default and dropped the key,
-    /// so saving from `/model` moved a hosted endpoint back to 127.0.0.1.
-    #[test]
-    fn model_dialog_keeps_the_provider_and_its_key() {
-        let mut current = cfg();
-        current.provider = ProviderKind::OpenRouter;
-        current.base_url = "https://openrouter.ai/api/v1".to_string();
-        current.api_key = Some("sk-test".to_string());
-        let mut dialog = ModelDialog::new(&current);
-        let fields = dialog.fields.len();
-        for _ in 0..fields - 1 {
-            dialog.handle_key(KeyCode::Enter);
-        }
-        assert!(matches!(
-            dialog.handle_key(KeyCode::Enter),
-            DialogAction::Model(saved)
-                if saved.provider == ProviderKind::OpenRouter
-                    && saved.base_url == "https://openrouter.ai/api/v1"
-                    && saved.api_key.as_deref() == Some("sk-test")
-        ));
-    }
-
     /// The vision selector reads its own field. It used to read the
     /// thinking-style field by position, so the style choice decided vision.
     #[test]
@@ -1501,32 +1271,6 @@ mod tests {
             DialogAction::Model(saved)
                 if saved.vision == VisionMode::Off
                     && saved.thinking_style == ThinkingStyle::None
-        ));
-    }
-
-    /// Choosing a hosted provider is accepted, and the URL is checked against
-    /// that provider's policy rather than the form's old loopback-only rule.
-    #[test]
-    fn choosing_a_hosted_provider_accepts_its_https_endpoint() {
-        let mut dialog = ModelDialog::new(&cfg());
-        walk_to(&mut dialog, "provider");
-        dialog.handle_key(KeyCode::Right); // openai_compatible -> anthropic
-        walk_to(&mut dialog, "url");
-        for _ in 0..200 {
-            dialog.handle_key(KeyCode::Backspace);
-        }
-        for c in "https://api.anthropic.com".chars() {
-            dialog.handle_key(KeyCode::Char(c));
-        }
-        let remaining = dialog.field_count() - dialog.focus - 1;
-        for _ in 0..remaining {
-            dialog.handle_key(KeyCode::Tab);
-        }
-        assert!(matches!(
-            dialog.handle_key(KeyCode::Enter),
-            DialogAction::Model(saved)
-                if saved.provider == ProviderKind::Anthropic
-                    && saved.base_url == "https://api.anthropic.com"
         ));
     }
 }
