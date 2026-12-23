@@ -17,7 +17,7 @@ futures-util = "0.3"
 # Strata) behind `/doctor`; `copilot` adds vendor-CLI detection, which is what
 # tells a user picking the `copilot_cli` provider whether `copilot` is even
 # installed. Both are pure additions over `native-providers`, already a dep.
-scoville = { version = "0.1.0-alpha.4", features = ["streaming", "local", "copilot"] }
+scoville = { version = "0.1.0-alpha.7", features = ["streaming", "local", "copilot"] }
 ratatui = "0.29"
 crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
@@ -39,3 +39,9 @@ flate2 = "1"
 url = "2"
 regex = "1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+
+# Local checkout of scoville while its auth fixes are in flight. Without this,
+# pixy builds the crates.io 0.1.0-alpha.4 and every lib-side change is invisible
+# here. Drop the section once the fix is published.
+[patch.crates-io]
+scoville = { path = "../OpenInferenceAPI" }

@@ -21,7 +21,7 @@ use scoville::providers::{
     OpenAiCompatibleProvider, OpenRouterConfig, OpenRouterProvider,
 };
 use scoville::types::{ChatRequest, Content, ContentPart, Message, Reasoning, Role, StreamEvent};
-use scoville::{AuthStatus, Client, LoginAction, LoginOptions};
+use scoville::{AuthStatus, Client, LoginAction, LoginOptions, UsageCost};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -66,6 +66,10 @@ pub struct AssistantTurn {
     /// character heuristic can never see image tiles, chat-template overhead or
     /// a tokenizer's quirks; the server's count can.
     pub prompt_tokens: Option<usize>,
+    /// Estimated USD cost of this call, priced by scoville's catalog (or a
+    /// registered rate) from the response's own usage. `None` when the model
+    /// is unpriced or the response carried no billable tokens.
+    pub turn_cost: Option<UsageCost>,
 }
 
 impl LlmClient {
@@ -369,8 +373,12 @@ impl LlmClient {
 
         let mut full = String::new();
         let mut reasoning_open = false;
+        // alpha.7: the final response carries the provider's own usage; the
+        // turn's cost is priced from it and reported out (the session ledger
+        // lives on the worker, which owns session scope).
         // M11: the server's own prompt-token count, when it reports one.
         let mut prompt_tokens = None;
+        let mut turn_cost = None;
 
         loop {
             // Race the cancel watcher against one event: Esc breaks out even
@@ -411,7 +419,10 @@ impl LlmClient {
                     }
                     // Ravyra speaks tool calls as text (see `extract_tool_call`),
                     // so native tool-call deltas are not part of this protocol.
-                    StreamEvent::ToolCallDelta { .. } | StreamEvent::Done { .. } => {}
+                    StreamEvent::ToolCallDelta { .. } => {}
+                    StreamEvent::Done { response } => {
+                        turn_cost = self.inference.estimate_cost(&response);
+                    }
                     StreamEvent::Error { message } => {
                         anyhow::bail!("LLM server error: {message}");
                     }
@@ -428,6 +439,7 @@ impl LlmClient {
             tool_call: extract_tool_call(&full),
             content: full,
             prompt_tokens,
+            turn_cost,
         })
     }
 

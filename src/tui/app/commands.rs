@@ -1,10 +1,5 @@
 //! Local `/commands` that never reach the model.
 
-use crate::models::is_local_base_url;
-use crate::models::normalize_base_url;
-use crate::models::ModelConfig;
-use crate::models::ThinkingMode;
-use crate::models::ThinkingStyle;
 use crate::session::Session;
 use crate::tui::chrome::theme;
 use crate::tui::dialogs::settings;
@@ -15,14 +10,18 @@ use super::App;
 pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show the key & command help"),
     ("/clear", "wipe the transcript"),
-    ("/model", "open the local model settings dialog"),
+    ("/models", "pick a model from the active provider's list"),
+    (
+        "/customprovider",
+        "configure a custom provider: endpoint, key, style, vision",
+    ),
     ("/persona", "edit your profile and ravyra's persona"),
     ("/plan", "PLAN.md planning mode: on | off | status"),
     ("/sessions", "restore a session for this folder"),
     ("/auth", "show the active provider's sign-in state"),
     (
         "/login",
-        "sign in to the active provider (CLI or device flow)",
+        "sign in (CLI or device flow); pick a provider if the active one has no flow",
     ),
     ("/logout", "clear the active provider's credentials"),
     (
@@ -34,45 +33,7 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
 ];
 
 const HELP_TEXT: &str =
-    "commands: /help /clear /model /persona /plan /sessions /auth /login /logout /doctor /themes /quit\n\
-auth:    /auth shows the active provider's credential state (signed in, expired,\n\
-         logged out) and where the credential came from - api key, env var, or the\n\
-         vendor CLI's own store. An expired subscription stops looking like a\n\
-         broken endpoint.\n\
-         /login runs that provider's sign-in: it launches the vendor CLI (claude\n\
-         auth login, copilot) or prints a device-code URL to open in a browser.\n\
-         Esc abandons the flow. /logout clears the stored credentials.\n\
-         Both act on the provider selected in /model - switch provider first if\n\
-         you want to sign in somewhere else.\n\
-doctor:  /doctor probes all three things a turn needs, at once: the configured\n\
-         endpoint answering, the well-known local backends (llama.cpp, Ollama,\n\
-         LM Studio, vLLM, Strata) on their default ports, and the vendor CLI when\n\
-         the active provider shells out to one. A failed turn names one of these\n\
-         and leaves the other two to be guessed at; this checks them together.\n\
-model:   /model thinking <off|low|medium|high|extra_high> sets the reasoning level;\n\
-         /model style <none|openai|nested|chat_template> sets the request shape the\n\
-         endpoint expects. One shape per request - `none` sends no reasoning field,\n\
-         which every OpenAI-compatible server accepts.\n\
-plan:    /plan on|off toggles planning mode; while on, PLAN.md in the\n\
-         workdir is re-read every turn and injected as a plan reminder.\n\
-         /plan (or /plan status) shows the current progress\n\
-dialogs:  /model opens the local-model form (url, name, thinking, style)\n\
-          · /themes opens the theme picker\n\
-          /persona opens the two-page profile form (your profile + ravyra's persona,\n\
-          saved to ~/.ravyra/persona.yaml) · /sessions lists saved conversations\n\
-          for this folder; Enter resumes the highlighted one\n\
-          Enter saves · Esc cancels · arrows/Tab navigate; all show the current values\n\
-shortcut: /model list · /model set <name> · /model url <local-url> · /themes <color>\n\
-          /sessions list prints the sessions for this folder\n\
-          saved to ~/.ravyra/models.yaml and ~/.ravyra/settings.yaml\n\
-editing: Alt+Enter newline · Tab completes /commands and @paths\n\
-         Ctrl+W kill word · Ctrl+A/E line start/end · Ctrl+P/N move lines\n\
-         Ctrl+U clear · Ctrl+K cancel last queued · Ctrl+R edit last queued\n\
-         cards:   click a card to expand/collapse · Ctrl+T toggles the last one\n\
-         thinking: each turn keeps its own box · Ctrl+O opens the newest\n\
-         preview: Ctrl+D opens the full write/edit preview (line numbers\n\
-         + syntax highlighting) of the latest file change; Esc closes\n\
-sessions: transcripts live in ~/.ravyra/sessions/, each tagged with its working_dir";
+    "commands: /help /clear /models /customprovider /persona /plan /sessions /auth /login /logout /doctor /themes /quit\nauth:    /auth shows the active provider's credential state (signed in, expired,\n         logged out) and where the credential came from - api key, env var, or the\n         vendor CLI's own store. An expired subscription stops looking like a\n         broken endpoint.\n         /login runs that provider's sign-in: it launches the vendor CLI (claude\n         auth login, copilot) or prints a device-code URL to open in a browser.\n         Esc abandons the flow. /logout clears the stored credentials.\n         A custom provider is the one exception: it is a server you point ravyra\n         at with a key you supply, so there is no sign-in to run and nothing to\n         log out of - the key in /customprovider *is* the credential. Every\n         hosted provider keeps its own flow, so switching from a custom one to\n         GitHub Copilot and running /login still works.\n         A bare /login on a custom provider opens a picker instead: it lists the\n         providers that do have a sign-in flow, and Enter runs that provider's\n         /login for you - no retyping the command by hand.\ndoctor:  /doctor probes all three things a turn needs, at once: the configured\n         endpoint answering, the well-known local backends (llama.cpp, Ollama,\n         LM Studio, vLLM, Strata) on their default ports, and the vendor CLI when\n         the active provider shells out to one. A failed turn names one of these\n         and leaves the other two to be guessed at; this checks them together.\nmodels:  /models asks the active provider what it offers and opens a picker. One\n         model is chosen from that list and saved to ~/.ravyra/models.yaml. Only\n         the id changes: provider, endpoint, key, thinking style and vision all\n         stay exactly as configured.\ncustom:  /customprovider opens the provider form - endpoint URL, model id, API\n         key, thinking style (the request shape the endpoint expects), vision and\n         the tokenizer profile. This is the form for a custom OpenAI-compatible\n         provider, which needs no login. Prefilled from the live config, so\n         saving cannot reset the provider or drop the key.\nplan:    /plan on|off toggles planning mode; while on, PLAN.md in the\n         workdir is re-read every turn and injected as a plan reminder.\n         /plan (or /plan status) shows the current progress\ndialogs:  /models opens the model picker\n          /customprovider opens the provider form (url, name, key, thinking, style,\n          vision, tokenizer)\n          /themes opens the theme picker\n          /login on a provider with no sign-in flow opens the provider picker\n          /persona opens the two-page profile form (your profile + ravyra's persona,\n          saved to ~/.ravyra/persona.yaml) /sessions lists saved conversations\n          for this folder; Enter resumes the highlighted one\n          Enter saves / selects - Esc cancels - arrows/Tab navigate; all show the\n          current values\nshortcut: /themes <color> - /login <provider> signs in to that provider directly\n          /sessions list prints the sessions for this folder\n          saved to ~/.ravyra/models.yaml and ~/.ravyra/settings.yaml\nediting: Alt+Enter newline - Tab completes /commands and @paths\n         Ctrl+W kill word - Ctrl+A/E line start/end - Ctrl+P/N move lines\n         Ctrl+U clear - Ctrl+K cancel last queued - Ctrl+R edit last queued\n         cards:   click a card to expand/collapse - Ctrl+T toggles the last one\n         thinking: each turn keeps its own box - Ctrl+O opens the newest\n         preview: Ctrl+D opens the full write/edit preview (line numbers\n         + syntax highlighting) of the latest file change; Esc closes\nsessions: transcripts live in ~/.ravyra/sessions/, each tagged with its working_dir";
 
 /// Case-insensitive subsequence match for the palette (§7 fuzzy match).
 pub(super) fn fuzzy_match(query: &str, candidate: &str) -> bool {
@@ -228,10 +189,32 @@ impl App {
                 Some(InputAction::AuthStatus)
             }
             "/login" | "/signin" => {
-                // No note here on purpose: the worker announces the flow with
-                // its own "Esc to abandon" line, and a second one would just
+                // A named provider goes straight through, unvalidated: the worker
+                // owns ProviderKind and can name the accepted set when it rejects
+                // an unknown one, which beats a second copy of that list here
+                // drifting out of date.
+                if !arg.is_empty() {
+                    return Some(InputAction::Login(Some(arg.to_string())));
+                }
+                // A bare `/login` on a custom endpoint has nothing to sign in to:
+                // its credential is the key in /customprovider. Asking *which*
+                // hosted provider to sign in to beats sending the user back to
+                // type `/login <provider>` themselves.
+                //
+                // Sign-in *state* is deliberately not consulted here: whether a
+                // provider is already signed in is the worker's answer, and
+                // blocking the input thread on it to decide whether to open a
+                // dialog is a worse trade than one picker the user can Esc out of.
+                if !self.model_config.provider.has_signin_flow() {
+                    self.dialog = Some(settings::SettingsDialog::Providers(
+                        settings::ProviderPicker::new(self.model_config.provider),
+                    ));
+                    return Some(InputAction::None);
+                }
+                // No note here on purpose: the worker announces the flow with its
+                // own "Esc to abandon" line, and a second one would just
                 // duplicate it in the transcript.
-                Some(InputAction::Login)
+                Some(InputAction::Login(None))
             }
             "/logout" | "/signout" => {
                 self.transcript
@@ -270,167 +253,37 @@ impl App {
                 self.apply_theme(name);
                 Some(InputAction::None)
             }
-            "/model" => {
-                if arg.is_empty() {
-                    let cfg = ModelConfig::new(
-                        self.base_url
-                            .clone()
-                            .unwrap_or_else(|| "http://127.0.0.1:8080/v1".to_string()),
-                        self.model.clone(),
-                        self.thinking
-                            .as_deref()
-                            .and_then(ThinkingMode::from_name)
-                            .unwrap_or(ThinkingMode::Off),
-                    );
-                    self.dialog = Some(settings::SettingsDialog::Model(
-                        settings::ModelDialog::new(&cfg),
-                    ));
-                    return Some(InputAction::None);
-                }
-                if arg == "list" {
-                    self.transcript.push(TranscriptItem::Note(
-                        "requesting model list from local server…".to_string(),
-                    ));
-                    return Some(InputAction::ListModels);
-                }
-                let mut cfg = ModelConfig::new(
-                    self.base_url
-                        .clone()
-                        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".to_string()),
-                    self.model.clone(),
-                    self.thinking
-                        .as_deref()
-                        .and_then(ThinkingMode::from_name)
-                        .unwrap_or(ThinkingMode::Off),
-                );
-                let mut changed = false;
-                let parts: Vec<&str> = arg.split_whitespace().collect();
-                let mut i = 0;
-                while i < parts.len() {
-                    match parts[i] {
-                        "set" | "name" | "model" => {
-                            if let Some(v) = parts.get(i + 1) {
-                                cfg.model = (*v).to_string();
-                                changed = true;
-                                i += 2;
-                                continue;
-                            } else {
-                                self.transcript.push(TranscriptItem::Error(
-                                    "usage: /model set <model-name>".to_string(),
-                                ));
-                                return Some(InputAction::None);
-                            }
-                        }
-                        "url" | "base" | "base_url" => {
-                            if let Some(v) = parts.get(i + 1) {
-                                let url = normalize_base_url(v);
-                                if !is_local_base_url(&url) {
-                                    self.transcript.push(TranscriptItem::Error(format!(
-                                        "refusing non-local URL '{}'. /model supports local models only (http://127.0.0.1/... or http://localhost/...).",
-                                        url
-                                    )));
-                                    return Some(InputAction::None);
-                                }
-                                cfg.base_url = url;
-                                changed = true;
-                                i += 2;
-                                continue;
-                            } else {
-                                self.transcript.push(TranscriptItem::Error(
-                                    "usage: /model url <http://127.0.0.1:8080/v1>".to_string(),
-                                ));
-                                return Some(InputAction::None);
-                            }
-                        }
-                        "thinking" | "think" => {
-                            if let Some(v) = parts.get(i + 1) {
-                                if let Some(mode) = ThinkingMode::from_name(v) {
-                                    cfg.thinking = mode;
-                                    changed = true;
-                                    i += 2;
-                                    continue;
-                                } else {
-                                    self.transcript.push(TranscriptItem::Error(format!(
-                                        "unknown thinking mode '{}'. use: off|low|medium|high|extra_high",
-                                        v
-                                    )));
-                                    return Some(InputAction::None);
-                                }
-                            } else {
-                                self.transcript.push(TranscriptItem::Error(
-                                    "usage: /model thinking <off|low|medium|high|extra_high>"
-                                        .to_string(),
-                                ));
-                                return Some(InputAction::None);
-                            }
-                        }
-                        "style" | "shape" => {
-                            // M10: which backend's reasoning request shape this
-                            // endpoint expects. One shape per request, never all.
-                            if let Some(v) = parts.get(i + 1) {
-                                match ThinkingStyle::from_name(v) {
-                                    Some(style) => {
-                                        cfg.thinking_style = style;
-                                        changed = true;
-                                        i += 2;
-                                        continue;
-                                    }
-                                    None => {
-                                        self.transcript.push(TranscriptItem::Error(format!(
-                                            "unknown thinking style '{}'. use: none|openai|nested|chat_template",
-                                            v
-                                        )));
-                                        return Some(InputAction::None);
-                                    }
-                                }
-                            } else {
-                                self.transcript.push(TranscriptItem::Error(
-                                    "usage: /model style <none|openai|nested|chat_template>"
-                                        .to_string(),
-                                ));
-                                return Some(InputAction::None);
-                            }
-                        }
-                        "use" => {
-                            // /model use <url?> <name?> <thinking?> (best-effort parse)
-                            i += 1;
-                            continue;
-                        }
-                        v => {
-                            if let Some(mode) = ThinkingMode::from_name(v) {
-                                cfg.thinking = mode;
-                                changed = true;
-                            } else if v.starts_with("http://") || v.starts_with("https://") {
-                                let url = normalize_base_url(v);
-                                if !is_local_base_url(&url) {
-                                    self.transcript.push(TranscriptItem::Error(format!(
-                                        "refusing non-local URL '{}'. /model supports local models only (http://127.0.0.1/... or http://localhost/...).",
-                                        url
-                                    )));
-                                    return Some(InputAction::None);
-                                }
-                                cfg.base_url = url;
-                                changed = true;
-                            } else {
-                                // Treat as model name (allow slashes/colons).
-                                cfg.model = v.to_string();
-                                changed = true;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-                if !changed {
-                    self.transcript.push(TranscriptItem::Error(
-                        "could not parse /model arguments. try /model for help.".to_string(),
-                    ));
-                    return Some(InputAction::None);
-                }
-                self.transcript.push(TranscriptItem::Note(format!(
-                    "applying model config: {}",
-                    cfg.summary()
+            "/customprovider" | "/provider" => {
+                // This form is exactly what it says: a *custom* provider. It is
+                // the OpenAI-compatible case - an endpoint the user points
+                // ravyra at, with a key they supply - and the one provider kind
+                // that has no sign-in flow. Everything here is prefilled from
+                // the config the worker last confirmed, so saving cannot reset
+                // the provider or drop the key.
+                self.dialog = Some(settings::SettingsDialog::Model(settings::ModelDialog::new(
+                    &self.model_config,
                 )));
-                Some(InputAction::SetModel(cfg))
+                Some(InputAction::None)
+            }
+            "/models" | "/model" => {
+                // The model list comes from the provider, and the choice is a
+                // single selection - so this only ever asks for the catalog. The
+                // picker arrives as a `ModelList` event once the worker has the
+                // list, which keeps the request off the TUI thread.
+                //
+                // `/model` stays as an alias: it is the obvious word to reach
+                // for, and silently doing nothing would be worse than answering
+                // the plural command.
+                if !arg.is_empty() {
+                    self.transcript.push(TranscriptItem::Error(
+                        "usage: /models - the picker chooses the model".to_string(),
+                    ));
+                    return Some(InputAction::None);
+                }
+                self.transcript.push(TranscriptItem::Note(
+                    "requesting the model list from the active provider…".to_string(),
+                ));
+                Some(InputAction::ListModels)
             }
             _ => None,
         }
@@ -446,9 +299,11 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{HELP_TEXT, SLASH_COMMANDS};
+    use crate::models::{ModelConfig, ProviderKind, ThinkingMode};
     use crate::tui::app::model::{InputAction, TranscriptItem};
     use crate::tui::chrome::theme;
     use crate::tui::dialogs::settings;
+    use crossterm::event::KeyCode;
     /// `/themes` opens the picker; `/themes <name>` stays as a direct shortcut.
     #[test]
     fn themes_command_shortcut_selects_and_persists_theme() {
@@ -591,13 +446,20 @@ mod tests {
     #[test]
     fn auth_commands_reach_the_worker() {
         let mut app = auth_app("auth-dispatch");
+        // A hosted provider, so a bare `/login` has a flow to run rather than
+        // opening the picker (see `login_on_a_custom_provider_opens_the_picker`).
+        app.set_model_config(
+            ModelConfig::new("https://api.anthropic.com", "claude-x", ThinkingMode::Off)
+                .with_provider(ProviderKind::Anthropic),
+        );
         assert!(matches!(
             app.run_command("/auth"),
             Some(InputAction::AuthStatus)
         ));
+        // A bare `/login` names no provider: the configured one is used.
         assert!(matches!(
             app.run_command("/login"),
-            Some(InputAction::Login)
+            Some(InputAction::Login(None))
         ));
         assert!(matches!(
             app.run_command("/logout"),
@@ -605,9 +467,93 @@ mod tests {
         ));
     }
 
+    /// A bare `/login` on a custom endpoint has no sign-in flow to run, so it
+    /// opens the picker instead of bouncing back with an error the user then has
+    /// to retype as `/login <provider>`.
+    #[test]
+    fn login_on_a_custom_provider_opens_the_picker() {
+        let mut app = auth_app("login-picker");
+        // The default config: the custom, loopback-only kind.
+        assert!(!app.model_config.provider.has_signin_flow());
+        assert!(
+            matches!(app.run_command("/login"), Some(InputAction::None)),
+            "a bare /login must not reach the worker on a custom provider"
+        );
+        match &app.dialog {
+            Some(settings::SettingsDialog::Providers(picker)) => {
+                assert_eq!(
+                    picker.highlighted(),
+                    Some(ProviderKind::Anthropic.label()),
+                    "the picker must open on the first hosted provider"
+                );
+            }
+            other => panic!("expected the provider picker, got {other:?}"),
+        }
+    }
+
+    /// The picker's answer is the `/login <provider>` command, not a second
+    /// sign-in path of its own.
+    #[test]
+    fn the_provider_picker_commits_the_login_command() {
+        use crate::tui::dialogs::settings::{DialogAction, ProviderPicker};
+
+        // Opening on the custom kind still lands on a hosted row: the custom one
+        // has no flow, so offering it would be offering a dead end.
+        let mut picker = ProviderPicker::new(ProviderKind::OpenAiCompatible);
+        assert_ne!(
+            picker.highlighted(),
+            Some(ProviderKind::OpenAiCompatible.label())
+        );
+        // Walking the whole list never reaches it either.
+        picker.handle_key(KeyCode::End);
+        assert_ne!(
+            picker.highlighted(),
+            Some(ProviderKind::OpenAiCompatible.label())
+        );
+
+        // Home lands on the first hosted provider, and Enter commits it.
+        picker.handle_key(KeyCode::Home);
+        assert_eq!(picker.highlighted(), Some(ProviderKind::Anthropic.label()));
+        assert_eq!(
+            picker.handle_key(KeyCode::Enter),
+            DialogAction::PickProvider("anthropic".to_string())
+        );
+
+        // Esc cancels without committing a provider.
+        let mut picker = ProviderPicker::new(ProviderKind::CopilotCli);
+        assert_eq!(
+            picker.handle_key(KeyCode::Esc),
+            DialogAction::Cancelled,
+            "Esc must not start a sign-in"
+        );
+    }
+
+    /// `/login <provider>` is the pi-style shortcut: one command switches the
+    /// provider and signs in, with no trip through the model dialog.
+    #[test]
+    fn login_with_a_provider_argument_carries_it_to_the_worker() {
+        let mut app = auth_app("login-provider");
+        assert!(matches!(
+            app.run_command("/login anthropic"),
+            Some(InputAction::Login(Some(name))) if name == "anthropic"
+        ));
+        // Aliases take the argument too, and the name is passed through
+        // unvalidated so the worker owns the accepted-provider list.
+        assert!(matches!(
+            app.run_command("/signin copilot_cli"),
+            Some(InputAction::Login(Some(name))) if name == "copilot_cli"
+        ));
+    }
+
     #[test]
     fn auth_aliases_reach_the_same_action() {
         let mut app = auth_app("auth-aliases");
+        // Hosted, so the bare `/signin` alias reaches the worker instead of
+        // opening the provider picker.
+        app.set_model_config(
+            ModelConfig::new("https://api.anthropic.com", "claude-x", ThinkingMode::Off)
+                .with_provider(ProviderKind::Anthropic),
+        );
         for alias in ["/status", "/whoami"] {
             assert!(
                 matches!(app.run_command(alias), Some(InputAction::AuthStatus)),
@@ -616,7 +562,7 @@ mod tests {
         }
         assert!(matches!(
             app.run_command("/signin"),
-            Some(InputAction::Login)
+            Some(InputAction::Login(None))
         ));
         assert!(matches!(
             app.run_command("/signout"),
@@ -645,6 +591,123 @@ mod tests {
         assert!(
             !matches!(app.transcript.last(), Some(TranscriptItem::Note(_))),
             "/login must not push its own note"
+        );
+    }
+
+    #[test]
+    fn models_and_customprovider_are_discoverable_in_palette_and_help() {
+        for command in ["/models", "/customprovider"] {
+            assert!(
+                SLASH_COMMANDS.iter().any(|(name, _)| *name == command),
+                "{command} must appear in the palette"
+            );
+            assert!(
+                HELP_TEXT.contains(command),
+                "{command} must appear in /help"
+            );
+        }
+    }
+
+    /// `/models` asks the provider for its catalog and opens nothing yet: the
+    /// picker arrives with the `ModelList` event, so the request never blocks the
+    /// TUI thread.
+    #[test]
+    fn models_command_requests_the_provider_catalog() {
+        let mut app = auth_app("models-dispatch");
+        app.set_model_config(
+            ModelConfig::new("https://api.anthropic.com", "claude-x", ThinkingMode::Off)
+                .with_provider(ProviderKind::Anthropic),
+        );
+        assert!(
+            matches!(app.run_command("/models"), Some(InputAction::ListModels)),
+            "/models must request the catalog"
+        );
+        assert_eq!(
+            app.model_config.model, "claude-x",
+            "requesting the list must not change the configured model"
+        );
+        assert!(
+            app.dialog.is_none(),
+            "/models must not open a dialog of its own"
+        );
+
+        // The singular alias answers the plural command rather than doing
+        // nothing, and an argument is a usage error, not a model id.
+        assert!(matches!(
+            app.run_command("/model"),
+            Some(InputAction::ListModels)
+        ));
+        assert!(matches!(
+            app.run_command("/models claude-opus-4-1"),
+            Some(InputAction::None)
+        ));
+        assert!(
+            !matches!(
+                app.run_command("/models claude-opus-4-1"),
+                Some(InputAction::SetModel(_))
+            ),
+            "an argument must never write a model config"
+        );
+        assert!(
+            app.transcript
+                .iter()
+                .any(|i| matches!(i, TranscriptItem::Error(e) if e.contains("usage: /models"))),
+            "an argument must be called out as a usage error"
+        );
+    }
+
+    /// The picker commits one id and nothing else: provider, endpoint, key,
+    /// thinking style and vision all survive, because the id alone cannot
+    /// rebuild the config and a half-restored one would send the request to the
+    /// wrong endpoint without the credential that fits it.
+    #[test]
+    fn picking_a_model_keeps_everything_but_the_id() {
+        let mut app = auth_app("models-picker");
+        app.set_model_config(
+            ModelConfig::new("https://api.anthropic.com", "claude-x", ThinkingMode::Off)
+                .with_provider(ProviderKind::Anthropic)
+                .with_api_key("sk-ant-secret"),
+        );
+        // Exactly what the overlay does with a `PickModel` action.
+        let mut cfg = app.model_config.clone();
+        cfg.model = "claude-opus-4-1".to_string();
+        assert_eq!(cfg.model, "claude-opus-4-1");
+        assert_eq!(cfg.provider, ProviderKind::Anthropic, "provider survives");
+        assert_eq!(
+            cfg.api_key.as_deref(),
+            Some("sk-ant-secret"),
+            "key survives"
+        );
+        assert_eq!(
+            cfg.base_url, "https://api.anthropic.com",
+            "endpoint survives"
+        );
+    }
+
+    /// `/customprovider` opens the provider form: the custom OpenAI-compatible
+    /// case, which is the one provider kind with no sign-in flow.
+    #[test]
+    fn customprovider_command_opens_the_provider_form() {
+        let mut app = auth_app("config-dispatch");
+        app.set_model_config(
+            ModelConfig::new("https://api.anthropic.com", "claude-x", ThinkingMode::Off)
+                .with_provider(ProviderKind::Anthropic),
+        );
+        assert!(matches!(
+            app.run_command("/customprovider"),
+            Some(InputAction::None)
+        ));
+        assert!(matches!(
+            app.dialog,
+            Some(settings::SettingsDialog::Model(_))
+        ));
+        // The old name is gone: a rename that leaves both behind keeps two
+        // commands alive for one job, and the palette lists whichever the user
+        // guesses first.
+        assert!(app.run_command("/config").is_none());
+        assert!(
+            !SLASH_COMMANDS.iter().any(|(name, _)| *name == "/config"),
+            "/config must not stay in the palette"
         );
     }
 

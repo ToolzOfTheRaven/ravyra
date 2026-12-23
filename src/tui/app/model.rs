@@ -50,13 +50,79 @@ pub enum UiEvent {
     /// message list. The UI cannot derive this: tool results, the system
     /// prompt and tool schemas never stream through it as deltas.
     ContextUsage { tokens: usize },
+    /// Per-token cost state after a model call. The worker prices every call
+    /// through scoville's catalog (`estimate_cost`); the UI cannot derive any
+    /// of this itself, because pricing never streams through the transcript.
+    /// `last_turn_usd` is the most recent call's cost, `None` when that call
+    /// went unpriced; the counts say how many calls are missing from the
+    /// session total.
+    CostUpdate {
+        session_usd: f64,
+        last_turn_usd: Option<f64>,
+        priced_calls: usize,
+        unpriced_calls: usize,
+    },
     /// Active model configuration changed; the bool is the freshly resolved
     /// image-support flag (probe-aware, resolved worker-side).
     ModelChanged(ModelConfig, bool, usize),
+    /// A device-code sign-in is waiting on the user: open the URL and type the
+    /// code. Raised instead of a plain note because the code is the one thing in
+    /// a login flow a human must transcribe by hand, and a wrapped transcript
+    /// line is exactly where it gets mangled.
+    DeviceCode {
+        message: String,
+        verification_url: String,
+        user_code: Option<String>,
+    },
+    /// The active provider's model catalog, fetched on `/models`.
+    ///
+    /// A dedicated event rather than a transcript note: the list is the picker's
+    /// input, and a wrapped column of ids is exactly the kind of thing nobody
+    /// can copy out of a transcript by hand.
+    ModelList(Vec<String>),
     /// A note to show in the transcript.
     Note(String),
     /// An error occurred.
     Error(String),
+}
+
+/// Per-token cost state reported by the worker's session ledger. The worker
+/// prices every call through scoville's catalog; the UI only stores and draws
+/// what arrives here, because pricing never streams through the transcript.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CostSnapshot {
+    /// Total USD over every priced call this session.
+    pub session_usd: f64,
+    /// USD cost of the most recent call; `None` when that call went unpriced
+    /// or no call has happened yet.
+    pub last_turn_usd: Option<f64>,
+    /// Calls that produced a number.
+    pub priced_calls: usize,
+    /// Calls the catalog could not price — missing from `session_usd`.
+    pub unpriced_calls: usize,
+}
+
+impl CostSnapshot {
+    /// Pre-formatted value for the sidebar's `cost:` line, or `None` when the
+    /// ledger has nothing honest to show: no calls yet at all. An unpriced-only
+    /// ledger reports its count instead of a number — a `$0.000000` there would
+    /// read as "free", which the catalog never claimed.
+    pub fn cost_text(&self) -> Option<String> {
+        if self.priced_calls == 0 {
+            return match self.unpriced_calls {
+                0 => None,
+                n => Some(format!("unpriced ({n} calls)")),
+            };
+        }
+        let mut text = format!("${:.6}", self.session_usd);
+        if let Some(last) = self.last_turn_usd {
+            text.push_str(&format!(" · ${:.6} last", last));
+        }
+        if self.unpriced_calls > 0 {
+            text.push_str(&format!(" · {} unpriced", self.unpriced_calls));
+        }
+        Some(text)
+    }
 }
 
 /// Old/new text of a file edit, for diff rendering. `path` names the mutated
@@ -161,11 +227,16 @@ pub enum InputAction {
     ListModels,
     /// Report the active provider's authentication state (`/auth`).
     AuthStatus,
-    /// Run the active provider's login flow (`/login`).
+    /// Run a provider's login flow (`/login [provider]`).
     ///
     /// Forwarded to the worker because the flow blocks on a vendor CLI and a
     /// credential poll; the TUI thread must stay responsive while it runs.
-    Login,
+    ///
+    /// `Some(name)` names the provider to sign in to, so the worker switches to
+    /// it before authenticating: `/login anthropic` is one command instead of a
+    /// trip through the model dialog. `None` means "the provider already
+    /// configured", which keeps the bare `/login` behaving as before.
+    Login(Option<String>),
     /// Clear the active provider's credentials (`/logout`).
     Logout,
     /// Probe the endpoint, the local backends and the vendor CLI (`/doctor`).
@@ -188,5 +259,59 @@ impl ToolStatus {
             ToolStatus::Ok => (glyphs::ok(), "ok"),
             ToolStatus::Err => (glyphs::err(), "error"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CostSnapshot;
+
+    /// A fresh session has spent nothing and made no calls: the panel must
+    /// stay silent rather than print `$0.000000`, which reads as "free" —
+    /// the one measurement the catalog never claimed.
+    #[test]
+    fn zero_ledger_has_nothing_to_say() {
+        let cost = CostSnapshot::default();
+        assert_eq!(
+            cost.cost_text(),
+            None,
+            "a fresh session must not show a cost line"
+        );
+    }
+
+    #[test]
+    fn unpriced_only_reports_the_count_not_a_fake_zero() {
+        let cost = CostSnapshot {
+            unpriced_calls: 2,
+            ..CostSnapshot::default()
+        };
+        assert_eq!(cost.cost_text().as_deref(), Some("unpriced (2 calls)"));
+    }
+
+    #[test]
+    fn priced_session_shows_total_and_last_turn() {
+        let cost = CostSnapshot {
+            session_usd: 0.0421,
+            last_turn_usd: Some(0.001234),
+            priced_calls: 3,
+            unpriced_calls: 0,
+        };
+        assert_eq!(
+            cost.cost_text().as_deref(),
+            Some("$0.042100 · $0.001234 last")
+        );
+    }
+
+    /// The session total never hides the calls it could not price: the count
+    /// rides along so "$0.50" is never mistaken for the whole bill.
+    #[test]
+    fn unpriced_calls_are_named_beside_the_total() {
+        let cost = CostSnapshot {
+            session_usd: 0.5,
+            last_turn_usd: None,
+            priced_calls: 1,
+            unpriced_calls: 4,
+        };
+        assert_eq!(cost.cost_text().as_deref(), Some("$0.500000 · 4 unpriced"));
     }
 }

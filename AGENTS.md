@@ -187,10 +187,11 @@ src/
     app/           24 modules: state, input, layout, render, transcript, cards,
                    mouse, selection, scroll, palette, commands, events, turn,
                    sessions, images, clipboard, git, status, overlay, editing,
-                   model, text, testkit
+                   model, text, throughput, testkit
     chrome/        theme.rs (5 themes + their symbols), glyphs.rs (ASCII
                    fallback), widgets.rs
-    dialogs/       settings.rs (/model /persona /themes /sessions), preview.rs
+    dialogs/       settings.rs (/models /customprovider /persona /themes
+                   /sessions), preview.rs
                    (Ctrl+D full-file), persona.rs (two-page form)
     render/        markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
@@ -266,7 +267,7 @@ Everything resolves in `src/main.rs` (clap) → `src/config.rs` (`Config`).
 |---|---|---|
 | `--base-url` / `RAVYRA_BASE_URL` | provider default | Inference endpoint; omit it to take the selected `--provider`'s default |
 | `--model` / `RAVYRA_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
-| `--provider` / `RAVYRA_PROVIDER` | `openai_compatible` | `openai_compatible` \| `anthropic` \| `openrouter` \| `copilot` |
+| `--provider` / `RAVYRA_PROVIDER` | `openai_compatible` | `openai_compatible` \| `anthropic` \| `openrouter` \| `copilot` \| `copilot_cli` |
 | `--api-key` / `RAVYRA_API_KEY` | unset | Hosted-provider key; prefer the vendor's own env var — this flag lands in shell history |
 | `--workdir` | `.` | Directory the agent works in |
 | `--home` / `RAVYRA_HOME` | `~/.ravyra` | Settings, sessions, memory, model config |
@@ -354,8 +355,7 @@ vendor shapes are mutually exclusive and a strict OpenAI-compatible server
 rejects unknown body keys: `none` (default — sends no reasoning field at all),
 `openai` (flat `reasoning_effort`), `nested` (`reasoning: { effort }`),
 `chat_template` (llama.cpp's `chat_template_kwargs: { enable_thinking: true }`).
-Exactly one shape per request. Set it with `/model` or
-`/model style <none|openai|nested|chat_template>`.
+Exactly one shape per request. Set it with `/customprovider`.
 
 `token_profile` selects which character-class weights estimate context use:
 `generic` (default) or `conservative` (every class priced 25% higher, for an
@@ -372,12 +372,43 @@ Resolution lives in `compaction::resolve_context_window` — the TUI usage bar
 and the worker's compaction policy share the one resolved value. Don't
 hardcode the fallback back in as the default path.
 
-**Slash commands** (`tui/app/commands.rs`): `/help`, `/clear`, `/model`,
-`/persona`, `/plan on|off|status`, `/sessions`, `/themes`, `/auth`, `/login`,
-`/logout`, `/doctor`, `/quit`.
-Aliases: `/sessions` → `/session` `/resume`; `/themes` → `/theme`; `/auth` →
-`/status` `/whoami`; `/login` → `/signin`; `/logout` → `/signout`; `/doctor` →
-`/health` `/diagnose`. Everything else typed with a leading `/` goes to the model.
+**Slash commands** (`tui/app/commands.rs`): `/help`, `/clear`, `/models`,
+`/customprovider`, `/persona`, `/plan on|off|status`, `/sessions`, `/themes`,
+`/auth`, `/login`, `/logout`, `/doctor`, `/quit`.
+Aliases: `/models` → `/model`; `/customprovider` → `/provider`; `/sessions` →
+`/session` `/resume`; `/themes` → `/theme`; `/auth` → `/status` `/whoami`;
+`/login` → `/signin`; `/logout` → `/signout`; `/doctor` → `/health`
+`/diagnose`. Everything else typed with a leading `/` goes to the model.
+
+**`/models` vs `/customprovider`.** `/models` asks the *active provider* for its
+catalog and opens a single-select picker (`settings::ModelPicker`); the chosen id
+is saved to `models.yaml` like any other model change. Only the id moves —
+provider, endpoint, key, thinking style and vision are cloned from the live
+config, so a switch cannot reset the provider or drop the key. There is no
+`[provider/]id[:thinking]` pattern grammar any more: the picker is the only way
+to choose a model, which is why `model_pattern.rs` is gone. `/model` remains as
+an alias, and an argument to either is a usage error rather than a model id.
+
+`/customprovider` is the provider form, and it is named for exactly what it
+configures: a **custom** OpenAI-compatible provider — an endpoint the user
+points ravyra at with a key they supply. That kind is the one with no sign-in
+flow (`ProviderKind::has_signin_flow`), so `/login` and `/logout` say so instead
+of failing opaquely. Every hosted kind keeps its own flow: switching from a
+custom provider to GitHub Copilot and running `/login` still works, which is why
+the check reads the provider rather than hardcoding a name list.
+A bare `/login` on that kind opens the provider picker instead of bouncing back:
+`ProviderPicker` lists the kinds that *do* have a flow, derived from the same
+`has_signin_flow` predicate rather than a second hardcoded list, and Enter emits
+the very same `InputAction::Login(Some(name))` the `/login <provider>` shortcut
+emits — one sign-in path, not two. Sign-in *state* is not consulted when deciding
+to open it: that answer belongs to the worker, and blocking the input thread on
+it to avoid one dialog would be a worse trade. `provider_picker_draws_hosted_
+providers_and_marks_the_active_one` and `login_on_a_custom_provider_opens_the_
+picker` hold it in place.
+Provider switching is still the one case that clears `api_key` and `base_url`:
+a credential for the old vendor must never be sent to a new endpoint. That has
+been fixed twice; `picking_a_model_keeps_everything_but_the_id` and
+`only_the_custom_provider_lacks_a_signin_flow` keep it fixed.
 
 `/auth`, `/login`, `/logout` and `/doctor` forward to the worker instead of
 answering locally, because each blocks on something outside the process — a
@@ -855,5 +886,5 @@ the `journal` tool, the `sound` tool (synthesis, mix, sequence, cochleagram
 analysis), the `internet` video action over a SOCKS relay, multi-provider
 inference (local OpenAI-compatible, Anthropic, OpenRouter, Copilot), the
 provider auth commands (`/auth` `/login` `/logout`) and the `/doctor` probes,
-the 872-test inline suite, and the layered compaction pipeline with the
+the 899-test inline suite, and the layered compaction pipeline with the
 10-section anchored summary.
