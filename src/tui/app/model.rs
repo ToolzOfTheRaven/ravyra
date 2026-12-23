@@ -117,6 +117,12 @@ pub enum TranscriptItem {
     /// "session stopped" line Esc puts on the chat.
     System(String),
     Note(String),
+    /// A block of markdown run through the transcript renderer — the `/help`
+    /// page. Kept apart from `Note` on purpose: notes are one-line harness
+    /// chatter ("copied", "switching model to …"), and sending every one of
+    /// those through the parser would restyle the whole transcript to serve a
+    /// single page.
+    Markdown(String),
 }
 
 /// Inline-display payload attached to a tool result: decoded PNG bytes,
