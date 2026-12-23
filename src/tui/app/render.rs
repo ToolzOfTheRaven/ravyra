@@ -79,7 +79,7 @@ impl App {
                     thinking: self.thinking.as_deref().unwrap_or("off"),
                     vision: self.vision.label(),
                     context_pct: self.context_percent(),
-                    session_tokens: self.session_tokens,
+                    session_tokens: self.context_tokens(),
                     context_window: self.context_window,
                     tokens_per_sec: rate.as_deref(),
                     offline: tor.offline,

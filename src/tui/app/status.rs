@@ -102,10 +102,19 @@ impl App {
         spans
     }
 
+    /// Tokens the context meter shows right now: the worker's authoritative
+    /// count plus whatever the reply in flight has cost so far.
+    ///
+    /// One accessor because the header percent and the side panel must never
+    /// disagree — they are the same quantity read in two places.
+    pub(super) fn context_tokens(&self) -> usize {
+        self.session_tokens + (self.stream_weighted / 1_000) as usize
+    }
+
     /// Context usage percent (0-100), shown in the header bar.
     pub(super) fn context_percent(&self) -> u8 {
         (self
-            .session_tokens
+            .context_tokens()
             .saturating_mul(100)
             .div_euclid(self.context_window.max(1)))
         .min(100) as u8
