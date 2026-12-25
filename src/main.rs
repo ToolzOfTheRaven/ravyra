@@ -15,14 +15,19 @@ mod settings;
 mod tokens;
 mod tools;
 mod tui;
+mod update;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use std::path::PathBuf;
 
 /// Ravyra's own agent harness — run independently of pi-agent.
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_help = "SUBCOMMANDS\n  update  Install the newest published release over this binary, then start\n          over as it. Uses the same download and checksum path as\n          install.sh, and talks to github.com directly rather than\n          through Tor."
+)]
 struct Cli {
     /// Base URL of the local inference endpoint.
     ///
@@ -74,11 +79,34 @@ struct Cli {
     no_internet: bool,
 
     /// Initial user message; omit for interactive REPL mode
+    ///
+    /// The bare word `update` as the first argument is reserved for the
+    /// self-update subcommand. Shell quoting does not change that — the shell
+    /// strips the quotes before we ever see the argument — so phrase the prompt
+    /// differently (`ravyra "update the readme"`) if you meant the model.
     message: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // `ravyra update` is intercepted before clap ever sees the arguments.
+    //
+    // `Cli` carries a positional `message`, so the bare word `update` would
+    // otherwise parse as the prompt "update" and boot the TUI asking the model
+    // to update. Intercepting here keeps that prompt reachable as
+    // `ravyra "update"` while the bare word does the useful thing.
+    //
+    // Off the runtime thread: updating downloads a release over the network and
+    // can take a while, and this is the one command in the harness that talks to
+    // github.com directly instead of through Tor (see `update`'s module docs).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if update::is_update_request(&args) {
+        return tokio::task::spawn_blocking(move || update::main_entry(&args))
+            .await
+            .context("the update task failed")?
+            .context("update failed");
+    }
+
     // Parse into `ArgMatches` first: the endpoint arguments need their clap
     // value source, which `Cli::parse()` throws away (m3).
     let matches = Cli::command().get_matches();
