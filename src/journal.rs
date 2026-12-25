@@ -96,6 +96,16 @@ pub fn read_entries(home: &Path) -> Vec<Entry> {
     entries
 }
 
+/// How many entries the journal holds.
+///
+/// Counted through the same parser [`read_entries`] uses, so the figure on
+/// screen can never disagree with what was injected into the prompt: a count
+/// that guessed at `##` headings would drift the moment the format did, and
+/// would be wrong in exactly the case someone was looking.
+pub fn count_entries(home: &Path) -> usize {
+    read_entries(home).len()
+}
+
 /// Split markdown into entries on `##` headings.
 fn parse_entries(raw: &str) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
@@ -419,6 +429,22 @@ mod tests {
         let entries = read_entries(&home);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].heading, "Real");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// The panel's number comes from the same parser as the prompt's excerpt, so
+    /// the two can never disagree. Loose prose counts as nothing: it is not an
+    /// entry, and calling it one would overstate the journal to the user.
+    #[test]
+    fn count_entries_matches_what_the_parser_reads() {
+        let home = temp_home("count-entries");
+        assert_eq!(count_entries(&home), 0, "a missing journal counts as zero");
+        std::fs::write(
+            journal_path(&home),
+            "## One\nBody.\n\n## Two\nBody.\n\nloose prose\n",
+        )
+        .unwrap();
+        assert_eq!(count_entries(&home), 2);
         std::fs::remove_dir_all(home).ok();
     }
 

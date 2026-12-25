@@ -2,6 +2,7 @@
 
 use super::git::detect_git_branch;
 use super::model::{AgentState, TranscriptItem};
+use super::recall;
 use super::App;
 impl App {
     pub fn push_user(&mut self, text: &str) {
@@ -24,6 +25,11 @@ impl App {
         self.compacting = false;
         self.compaction_started = None;
         self.git_branch = detect_git_branch(&self.workdir);
+        // Refreshed here rather than per frame, and at the turn boundary so the
+        // Recall section reports what this turn's prompt was actually built from.
+        // A memory written mid-turn shows up on the next one, which is the same
+        // moment it starts affecting the conversation.
+        self.recall = recall::read(&self.home);
     }
 
     /// Remove and return every queued message for delivery to the worker (§6).

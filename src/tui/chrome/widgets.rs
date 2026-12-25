@@ -109,6 +109,21 @@ pub struct SidePanelInfo<'a> {
     /// the frozen startup string cannot: bootstrap progress, readiness, and the
     /// blockage reason. `None` offline or before the first sample.
     pub tor_live: Option<&'a LiveTorInfo>,
+    /// Entries in the journal, counted from the same parser the prompt uses.
+    pub journal_entries: usize,
+    /// What durable memory holds on disk, split into facts and episodes.
+    pub memory: crate::memory::Counts,
+}
+
+/// `"3 entries"` / `"1 entry"`: a count that reads as prose rather than a bare
+/// digit, so the panel never shows `journal: 1` beside `facts: 3` and leaves the
+/// reader to work out what the number counts.
+fn entries_text(count: usize) -> String {
+    if count == 1 {
+        "1 entry".to_string()
+    } else {
+        format!("{count} entries")
+    }
 }
 
 /// Draw the right-side info panel: model/context details and connection status
@@ -178,6 +193,25 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
     lines.push(Line::from(vec![
         Span::styled("█".repeat(filled), theme::ok_text()),
         Span::styled("░".repeat(empty), theme::dim()),
+    ]));
+    lines.push(Line::from(""));
+
+    // Everything durable, as opposed to the context above, which is everything
+    // currently in the window. The two answer different questions and would
+    // read as one number twice if they shared a section: context shrinks on
+    // compaction, recall only ever grows.
+    lines.push(Line::from(Span::styled("Recall", theme::user_label())));
+    lines.push(Line::from(vec![
+        label("journal: "),
+        value(entries_text(info.journal_entries)),
+    ]));
+    lines.push(Line::from(vec![
+        label("facts: "),
+        value(entries_text(info.memory.facts)),
+    ]));
+    lines.push(Line::from(vec![
+        label("episodes: "),
+        value(entries_text(info.memory.episodes)),
     ]));
     lines.push(Line::from(""));
 
@@ -948,12 +982,19 @@ mod tests {
             tor_requests: 0,
             tor_rotations: 0,
             tor_live: None,
+            journal_entries: 0,
+            memory: crate::memory::Counts::default(),
         }
     }
 
     fn side_panel_text(info: &SidePanelInfo) -> String {
         use ratatui::{backend::TestBackend, Terminal};
-        let mut terminal = Terminal::new(TestBackend::new(40, 20)).expect("test backend");
+        // Tall enough for the panel's whole line list, borders included. These
+        // tests assert on Tor and Recall content, so a height that clipped the
+        // bottom would pass by testing nothing. Real geometry clips sooner and
+        // always has: the panel renders every line it is given and lets ratatui
+        // cut what does not fit.
+        let mut terminal = Terminal::new(TestBackend::new(40, 30)).expect("test backend");
         terminal
             .draw(|frame| draw_side_panel(frame, frame.area(), info))
             .expect("draw side panel");
@@ -970,6 +1011,41 @@ mod tests {
     fn side_panel_info_has_tor_fields() {
         let info = sample_info(false);
         assert_eq!(info.tor_state, "not started");
+    }
+
+    /// The Recall section reports what is stored, not what the prompt injected:
+    /// a capped loader would make the figure mean "at least N", and get less
+    /// true as the file grew.
+    #[test]
+    fn side_panel_shows_journal_and_memory_counts() {
+        let mut info = sample_info(false);
+        info.journal_entries = 3;
+        info.memory = crate::memory::Counts {
+            facts: 2,
+            episodes: 1,
+        };
+        let text = side_panel_text(&info);
+        assert!(text.contains("Recall"), "missing Recall header: {text}");
+        assert!(text.contains("journal: 3 entries"), "{text}");
+        assert!(text.contains("facts: 2 entries"), "{text}");
+        // Singular: "1 entries" would read as a bug in the readout itself.
+        assert!(text.contains("episodes: 1 entry"), "{text}");
+    }
+
+    /// Recall belongs under Context and above the connection block. The order is
+    /// what makes it read as a section of the panel rather than a stray line.
+    #[test]
+    fn recall_section_sits_between_context_and_connection() {
+        let mut info = sample_info(false);
+        info.journal_entries = 1;
+        let text = side_panel_text(&info);
+        let context = text.find("Context").expect("Context header");
+        let recall = text.find("Recall").expect("Recall header");
+        let tor = text.find("Tor route").expect("Tor header");
+        assert!(
+            context < recall && recall < tor,
+            "expected Context < Recall < Tor route: {text}"
+        );
     }
 
     #[test]
@@ -1180,6 +1256,13 @@ mod portrait_tor_panel {
             tor_requests: 7,
             tor_rotations: 2,
             tor_live: Some(&live),
+            // Realistic rather than zeroed: this dump is reviewed by eye, and a
+            // Recall section of all zeros would not show how it really reads.
+            journal_entries: 14,
+            memory: crate::memory::Counts {
+                facts: 6,
+                episodes: 3,
+            },
         };
         println!("\n===== ready =====");
         let mut terminal =

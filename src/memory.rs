@@ -84,6 +84,44 @@ pub fn load_recent_episodes(home: &Path) -> Vec<Episode> {
     episodes
 }
 
+/// How much durable memory is stored, split the way it is rendered.
+///
+/// These are the totals on disk, not the slices injected into the prompt:
+/// [`load_recent_facts`] caps at [`MAX_FACTS`] and [`load_recent_episodes`] at
+/// [`MAX_EPISODES`], so a panel reading those would report the cap as though it
+/// were the truth. "20 facts" would then mean "at least 20" and get less true
+/// as the file grew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counts {
+    /// Stored facts, i.e. entries carrying a usable `fact` field.
+    pub facts: usize,
+    /// Stored episodes, i.e. entries with a non-empty `summary`.
+    pub episodes: usize,
+}
+
+/// Count what is stored, applying the same filters the loaders apply.
+///
+/// An entry that neither loader would render is not counted as either: a line
+/// with no `fact` and no `summary` is garbage, and calling it a memory would
+/// inflate the number the user is looking at.
+pub fn counts(home: &Path) -> Counts {
+    let mut counts = Counts::default();
+    for value in read_jsonl(&memory_path(home)) {
+        let is_episode = value["kind"].as_str() == Some("episode");
+        if is_episode {
+            if value["summary"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                counts.episodes += 1;
+            }
+        } else if value["fact"].as_str().is_some() {
+            counts.facts += 1;
+        }
+    }
+    counts
+}
+
 fn memory_path(home: &Path) -> std::path::PathBuf {
     home.join("memory.jsonl")
 }
@@ -288,6 +326,67 @@ mod tests {
         assert_eq!(episodes.len(), 1);
         assert!(episodes[0].summary.chars().count() <= MAX_EPISODE_CHARS);
         assert!(episodes[0].summary.ends_with('…'));
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// The panel's whole point: counts are totals on disk, not the capped slices
+    /// the prompt injects. Reading `load_recent_facts().len()` here would report
+    /// the cap and call it the truth.
+    #[test]
+    fn counts_report_the_total_past_the_prompt_cap() {
+        let home = temp_home("counts-total");
+        let lines: String = (0..25)
+            .map(|i| format!("{{\"fact\":\"fact {i}\"}}\n"))
+            .collect();
+        std::fs::write(home.join("memory.jsonl"), lines).unwrap();
+        // The loader caps at MAX_FACTS; the count must not.
+        assert_eq!(load_recent_facts(&home).len(), MAX_FACTS);
+        assert_eq!(counts(&home).facts, 25);
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Facts and episodes share one file and are counted apart, because they are
+    /// rendered apart. Summing them would hide which kind grew.
+    #[test]
+    fn counts_split_facts_from_episodes() {
+        let home = temp_home("counts-split");
+        std::fs::write(
+            home.join("memory.jsonl"),
+            "{\"fact\":\"a\"}\n\
+             {\"fact\":\"b\"}\n\
+             {\"kind\":\"episode\",\"summary\":\"one\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            counts(&home),
+            Counts {
+                facts: 2,
+                episodes: 1
+            }
+        );
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// Garbage counts as neither. An entry the loaders would drop is not a
+    /// memory, and inflating the number would be a small lie in a readout.
+    #[test]
+    fn counts_ignore_entries_neither_loader_would_render() {
+        let home = temp_home("counts-garbage");
+        std::fs::write(
+            home.join("memory.jsonl"),
+            "{not json}\n{\"nope\":true}\n{\"kind\":\"episode\",\"summary\":\"   \"}\n\n",
+        )
+        .unwrap();
+        assert_eq!(counts(&home), Counts::default());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// A missing store is zero, not an error: the panel shows a first-run
+    /// session its true starting state instead of blanking out.
+    #[test]
+    fn counts_of_a_missing_file_are_zero() {
+        let home = temp_home("counts-missing");
+        assert_eq!(counts(&home), Counts::default());
         std::fs::remove_dir_all(home).ok();
     }
 }
