@@ -17,7 +17,9 @@
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use scoville::providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
-use scoville::types::{ChatRequest, Content, ContentPart, Message, Reasoning, Role, StreamEvent};
+use scoville::types::{
+    ChatRequest, Content, ContentPart, Message, Reasoning, Role, StreamEvent, Usage,
+};
 use scoville::Client;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +47,14 @@ pub struct LlmClient {
     config: Config,
     /// Id the currently registered provider sits under in `inference`.
     provider_id: String,
+    /// The context window this harness is operating under, tagged onto every
+    /// request so scoville echoes it back in `StreamEvent::ContextUsage`.
+    ///
+    /// This is the *effective* window — `RAVYRA_CONTEXT_WINDOW` override, else
+    /// the server-reported one, else the documented fallback — i.e. exactly the
+    /// number the compaction policy enforces. It is harness-supplied metadata:
+    /// scoville never sends it to the provider, and never guesses it itself.
+    context_window: Option<usize>,
 }
 
 /// One assistant turn: either plain text content or a requested tool call.
@@ -59,6 +69,16 @@ pub struct AssistantTurn {
     /// character heuristic can never see image tiles, chat-template overhead or
     /// a tokenizer's quirks; the server's count can.
     pub prompt_tokens: Option<usize>,
+    /// Scoville's typed usage report for this call, when the provider reported
+    /// one (0.2.0's `StreamEvent::ContextUsage`).
+    ///
+    /// Carried alongside `prompt_tokens` rather than replacing it: scoville's
+    /// parser recognizes only `prompt_tokens` and
+    /// `prompt_tokens_details.cached_tokens`, so on an Ollama-shaped server
+    /// (`prompt_eval_count`) this stays `None` while the raw arm still reports.
+    /// `usage.input_tokens()` is the window-occupying count with cache hits
+    /// added back, which is the number a context gauge wants.
+    pub usage: Option<Usage>,
 }
 
 impl LlmClient {
@@ -67,6 +87,7 @@ impl LlmClient {
             inference: Client::new(),
             config,
             provider_id: String::new(),
+            context_window: None,
         };
         client.register_provider();
         client
@@ -156,6 +177,16 @@ impl LlmClient {
         self.config.vision_probe = probe;
         self.config.model_supports_images =
             crate::models::resolve_image_support(self.config.vision, probe);
+    }
+
+    /// Tag the effective context window onto subsequent requests.
+    ///
+    /// Scoville does not discover or guess window sizes; the harness declares
+    /// the one it is enforcing and scoville carries it back on every
+    /// `StreamEvent::ContextUsage`, which is what lets a caller gauge remaining
+    /// context without re-deriving it. It is not part of the wire request.
+    pub fn set_context_window(&mut self, tokens: Option<usize>) {
+        self.context_window = tokens.filter(|tokens| *tokens > 0);
     }
 
     /// Current model configuration.
@@ -261,6 +292,9 @@ impl LlmClient {
         let mut reasoning_open = false;
         // M11: the server's own prompt-token count, when it reports one.
         let mut prompt_tokens = None;
+        // 0.2.0: scoville's typed usage report, which knows the cache buckets
+        // and normalizes them into `input_tokens()`.
+        let mut usage = None;
 
         loop {
             // Race the cancel watcher against one event: Esc breaks out even
@@ -299,6 +333,16 @@ impl LlmClient {
                         prompt_tokens =
                             crate::tokens::parse_prompt_tokens(&value).or(prompt_tokens);
                     }
+                    // 0.2.0: the typed counterpart of the raw `Metadata` above.
+                    // Kept *in addition to* it, not instead: scoville's usage
+                    // parser recognizes only `prompt_tokens` and
+                    // `prompt_tokens_details.cached_tokens`, while Ravyra's knows
+                    // five spellings (`prompt_eval_count`, `input_tokens`, …).
+                    // Dropping the raw arm would silently blind the estimator on
+                    // every Ollama-shaped server. Last report wins.
+                    StreamEvent::ContextUsage { usage: report, .. } => {
+                        usage = Some(report);
+                    }
                     // Ravyra speaks tool calls as text (see `extract_tool_call`),
                     // so native tool-call deltas are not part of this protocol.
                     StreamEvent::ToolCallDelta { .. } => {}
@@ -319,6 +363,7 @@ impl LlmClient {
             tool_call: extract_tool_call(&full),
             content: full,
             prompt_tokens,
+            usage,
         })
     }
 
@@ -327,6 +372,14 @@ impl LlmClient {
         let request = ChatRequest::new(messages.iter().map(message_from_value).collect())
             .model(self.config.model.clone())
             .temperature(0.7);
+        // Clamping rather than wrapping: a window past `u32::MAX` is not
+        // representable in scoville's field, and "at least this large" is the
+        // honest reading — a wrapped-around tiny window would misreport every
+        // gauge downstream.
+        let request = match self.context_window {
+            Some(window) => request.context_window(u32::try_from(window).unwrap_or(u32::MAX)),
+            None => request,
+        };
         self.with_thinking(request)
     }
 
@@ -1784,6 +1837,56 @@ mod tests {
                 request.extra
             );
         }
+    }
+
+    /// 0.2.0: the effective window is declared on every request, so scoville
+    /// echoes it back on `ContextUsage` and a caller can gauge remaining
+    /// context without re-deriving it.
+    #[test]
+    fn the_tagged_context_window_rides_on_every_request() {
+        let mut client = thinking_client(crate::models::ThinkingMode::Off, Default::default());
+        assert!(
+            client.build_request(&[]).context_window.is_none(),
+            "nothing is tagged until a window is set"
+        );
+
+        client.set_context_window(Some(131_072));
+        assert_eq!(client.build_request(&[]).context_window, Some(131_072));
+
+        // A model switch re-tags rather than accumulating.
+        client.set_context_window(Some(8_192));
+        assert_eq!(client.build_request(&[]).context_window, Some(8_192));
+    }
+
+    /// Zero is not a window — it is the absence of one. Tagging it would make
+    /// every gauge divide by zero or report an instantly full context.
+    #[test]
+    fn a_zero_or_cleared_window_is_not_tagged() {
+        let mut client = thinking_client(crate::models::ThinkingMode::Off, Default::default());
+
+        client.set_context_window(Some(0));
+        assert!(
+            client.build_request(&[]).context_window.is_none(),
+            "a zero window must not be tagged"
+        );
+
+        client.set_context_window(Some(4_096));
+        client.set_context_window(None);
+        assert!(client.build_request(&[]).context_window.is_none());
+    }
+
+    /// `context_window` is `u32` in scoville and `usize` here. A window wider
+    /// than `u32` must clamp to the maximum, not wrap: `u32::MAX + 1` truncates
+    /// to `0`, which would report a context that is already full.
+    #[test]
+    fn an_absurd_window_clamps_instead_of_wrapping_to_zero() {
+        let mut client = thinking_client(crate::models::ThinkingMode::Off, Default::default());
+
+        client.set_context_window(Some(u32::MAX as usize + 1));
+        assert_eq!(client.build_request(&[]).context_window, Some(u32::MAX));
+
+        client.set_context_window(Some(usize::MAX));
+        assert_eq!(client.build_request(&[]).context_window, Some(u32::MAX));
     }
 
     /// The default style sends nothing at all, which is the only shape every
