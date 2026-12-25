@@ -522,7 +522,10 @@ mod tests {
     fn version_comparison_ignores_the_v_prefix() {
         assert_eq!(bare_version("v0.1.8"), "0.1.8");
         assert_eq!(bare_version("0.1.8"), "0.1.8");
-        assert_ne!(bare_version("v0.1.9"), running_version());
+        // The two spellings of a version must compare equal; comparing against
+        // `running_version()` would make the test depend on the version being
+        // built, which is exactly what broke when the binary became 0.1.9.
+        assert_eq!(bare_version("v0.1.9"), bare_version("0.1.9"));
     }
 
     #[test]
