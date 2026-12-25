@@ -673,6 +673,12 @@ impl Worker {
                 diff,
                 image,
             });
+            // A durable store just changed, so the Recall section can move now
+            // instead of waiting for the next turn boundary. Only on success: a
+            // failed `remember` stored nothing.
+            if ok && wrote_durable_store(&tool, &call) {
+                let _ = self.events.send(UiEvent::RecallChanged);
+            }
 
             let result_json =
                 result.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
@@ -773,6 +779,19 @@ impl Worker {
     }
 }
 
+/// Whether a completed tool call changed a store the Recall panel counts.
+///
+/// `remember` always writes when it succeeds. `journal` reads as often as it
+/// writes — `read_recent` is its default action — so it is matched on the action:
+/// a read must not make the panel re-stat two files for nothing.
+fn wrote_durable_store(tool: &str, call: &serde_json::Value) -> bool {
+    match tool {
+        "remember" => true,
+        "journal" => call["action"].as_str().unwrap_or("read_recent") == "append",
+        _ => false,
+    }
+}
+
 /// The context count the meter should learn from this turn.
 ///
 /// The provider's typed report wins when the window is known and the report
@@ -824,12 +843,28 @@ mod tests {
     use super::*;
     use crate::agent::testutil::{no_interjections, temp_config, CONTRACT_VALID_SUMMARY};
     use crate::compaction::{compact_session, count_tokens, CompactionOutcome};
-    use std::sync::atomic::AtomicU32;
-    use std::sync::Arc;
-
     use crate::llm::LlmClient;
     use crate::tools::ToolContext;
     use serde_json::json;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::Arc;
+
+    /// Only tools that write a durable store announce a change. A `journal` read
+    /// is the common case and must stay silent.
+    #[test]
+    fn only_durable_writes_are_announced() {
+        assert!(wrote_durable_store("remember", &json!({"fact": "a"})));
+        assert!(wrote_durable_store("journal", &json!({"action": "append"})));
+        assert!(
+            !wrote_durable_store("journal", &json!({"action": "read_recent"})),
+            "a journal read changes nothing on disk"
+        );
+        assert!(
+            !wrote_durable_store("journal", &json!({})),
+            "default is a read"
+        );
+        assert!(!wrote_durable_store("read", &json!({"file_path": "x"})));
+    }
 
     /// M1: a restore must tear down the outgoing context's OS resources.
     /// Dropping a `Child` does not kill the process, so without an explicit

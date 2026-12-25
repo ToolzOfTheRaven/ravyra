@@ -25,6 +25,17 @@ All notable changes to ravyra. The format follows
   no call extracted) before the message, so a passing test cannot hide a
   mutation that never mutated.
 
+### Changed
+
+- **The Recall panel moves the moment a memory lands.**
+  It was read only at startup and at each turn boundary, so a fact
+  stored mid-turn stayed invisible until the next turn began - long
+  enough to look like the store never took. `remember` and a `journal`
+  append now emit `UiEvent::RecallChanged`, and the panel re-reads both
+  stores on arrival. The event carries no counts: the UI recomputes
+  them, so one definition of a fact remains and the panel cannot drift
+  from the prompt it describes. A journal read stays quiet.
+
 ## [0.1.9] — 2026-12-25
 
 The release that stops asking you to build it.
