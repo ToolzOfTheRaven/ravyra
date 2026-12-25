@@ -38,6 +38,30 @@ those, so a stuck loop cannot spin forever while a productive one is never cut o
 
 ---
 
+## 📦 install
+
+One line, no sudo, no package manager — it drops the latest release into
+`~/.local/bin` and puts that on your `PATH`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ToolzOfTheRaven/ravyra/main/install.sh | sh
+```
+
+Open a new shell, then:
+
+```sh
+ravyra                      # interactive TUI
+ravyra "read src/main.rs and summarize it"   # one-shot
+```
+
+The script verifies the download against the release's `.sha256` and refuses to
+install on a mismatch. Options: `--prefix DIR` (default `~/.local/bin`) and
+`--version TAG` to pin a release. Today the releases carry an `x86_64-linux`
+binary; the script detects your platform and tells you clearly when there is no
+build for it — build from source below in that case.
+
+---
+
 ## 🚀 quick start
 
 ```sh
