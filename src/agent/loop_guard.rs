@@ -342,6 +342,19 @@ pub(crate) fn looks_incomplete_reply(text: &str) -> bool {
 /// not so a model that keeps announcing progress can hold the turn open.
 pub(crate) const MAX_MID_TASK_NUDGES: usize = 3;
 
+/// Retries allowed for a tool block that will not parse, per turn.
+///
+/// Kept separate from [`MAX_MID_TASK_NUDGES`] and from the empty-answer budget
+/// on purpose: these are three unrelated failures, and a single shared counter
+/// let one fumble spend another's allowance. The count is unchanged from the
+/// `> 2` it replaces — the fix is that each retry now says *why* the block was
+/// rejected, so the model can correct instead of resending the same bytes.
+///
+/// Each retry pushes the rejected block into the session, so this budget is
+/// also the bound on how much malformed markup the model can see itself
+/// imitate. Raising it buys nothing if the note stays vague.
+pub(crate) const MAX_UNPARSABLE_TOOL_CALLS: usize = 2;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,6 +4,27 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **A rejected tool call now says *why* it was rejected.** The retry note used to
+  read "resend a valid tool block", which is useless advice when the JSON parsed
+  fine and only the tool *name* was unknown — the model resent the identical
+  block, spent the retry budget, and tripped the loop guard the retry existed to
+  avoid. `unparsable_tool_block_reason` now names the actual failure: an invented
+  tool name gets the real registry plus a `Did you mean \`read\`?` correction, and
+  truncated fences, unparseable bodies and a missing `tool` field are each
+  diagnosed separately instead of sharing one vague message.
+- **Unparsable tool calls and empty answers no longer share one retry budget.**
+  They are unrelated failures, and a single counter let one fumble spend the
+  other's allowance, ending the turn at three without either mistake repeating.
+  Each kind now has its own budget (`MAX_UNPARSABLE_TOOL_CALLS`).
+- Both retry paths — the streaming worker and one-shot mode — carry the same fix,
+  and the diagnosis is covered by tests that assert the premise (block present,
+  no call extracted) before the message, so a passing test cannot hide a
+  mutation that never mutated.
+
 ## [0.1.9] — 2026-12-25
 
 The release that stops asking you to build it.
