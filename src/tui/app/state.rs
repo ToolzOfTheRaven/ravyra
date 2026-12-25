@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use super::git::detect_git_branch;
 use super::model::AgentState;
-use super::throughput::Throughput;
 use super::App;
+use super::{recall, throughput::Throughput};
 impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_vision(
@@ -25,6 +25,9 @@ impl App {
         model_supports_images: bool,
     ) -> Self {
         let context_window = compaction::resolve_context_window(server_context);
+        // Read before `home` is moved into the struct below: the panel's Recall
+        // section needs the same directory the stores live in.
+        let recall = recall::read(&home);
         // Seeded from the display fields so the field is never empty; startup
         // immediately replaces it with the real config via `set_model_config`,
         // which is the one that carries the API key.
@@ -61,6 +64,7 @@ impl App {
             stream_weighted: 0,
             throughput: Throughput::default(),
             git_branch: detect_git_branch(&workdir),
+            recall,
             context_window,
             chat_area: Rect::default(),
             input_area: Rect::default(),

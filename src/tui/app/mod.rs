@@ -21,6 +21,7 @@
 //! - [`mouse`] drag-select, click routing, wheel
 //! - [`overlay`] modal dialogs and the diff preview
 //! - [`palette`] slash-command palette and `@path` completion
+//! - [`recall`] journal and memory sizes for the side panel
 //! - [`render`] frame composition
 //! - [`scroll`] easing, paging, auto-follow
 //! - [`selection`] wrapping, row mapping, highlight styling
@@ -46,6 +47,7 @@ pub mod model;
 pub mod mouse;
 pub mod overlay;
 pub mod palette;
+pub mod recall;
 pub mod render;
 pub mod scroll;
 pub mod selection;
@@ -71,6 +73,7 @@ use crate::tui::dialogs::{preview, settings};
 use crate::tui::render::kitty;
 use model::StreamingBuf;
 pub use model::{AgentState, InputAction, ToolDiff, ToolImage, TranscriptItem, UiEvent};
+use recall::RecallCounts;
 use selection::{PendingDrag, TextSelection};
 use throughput::Throughput;
 
@@ -151,6 +154,13 @@ pub struct App {
     workdir: PathBuf,
     /// Git branch of the workdir, refreshed at turn start.
     git_branch: Option<String>,
+    /// Journal and memory sizes for the side panel's Recall section.
+    ///
+    /// Cached and refreshed at turn start, not read per frame: the panel redraws
+    /// at ~30 fps while these are two files on disk, and nothing changes them
+    /// between turns anyway. A stale count by one turn is the honest trade for
+    /// not parsing the journal sixty times a second.
+    recall: RecallCounts,
     /// Model context window in tokens: RAVYRA_CONTEXT_WINDOW override, else
     /// the server-reported value, else 32K fallback.
     context_window: usize,
