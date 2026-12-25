@@ -118,7 +118,7 @@ resolve_tag() {
 
   say "resolving the latest release"
   fetch "$LATEST_URL" "$WORK/latest.json" \
-    || die "could not reach $LATEST_URL - pin one with --version v0.1.8"
+    || die "could not reach $LATEST_URL - pin one with --version v0.2.0"
 
   TAG=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
     "$WORK/latest.json" | head -n 1)
