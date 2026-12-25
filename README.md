@@ -60,6 +60,28 @@ install on a mismatch. Options: `--prefix DIR` (default `~/.local/bin`) and
 binary; the script detects your platform and tells you clearly when there is no
 build for it — build from source below in that case.
 
+### updating
+
+Once installed, ravyra replaces itself:
+
+```sh
+ravyra update
+```
+
+It downloads the newest release, verifies it against the published `.sha256`,
+renames it over the binary you are running, and starts over as the new version.
+Arguments after `update` are passed through, so `ravyra update --base-url …`
+keeps working across the swap. If you are already current it says so and exits.
+
+Two things worth knowing:
+
+- It swaps the binary by **renaming**, never by writing over it. Linux refuses to
+  open a running executable for writing, so a rename is the only way to replace
+  the binary of a process that is still alive — and it keeps the swap atomic.
+- This is the one command that talks to `github.com` directly instead of through
+  Tor. Bootstrapping a circuit to ask for a version number would be slow, and
+  GitHub rate-limits Tor exits; the payload is checksum-verified either way.
+
 ---
 
 ## 🚀 quick start
