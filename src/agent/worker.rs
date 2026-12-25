@@ -167,6 +167,18 @@ pub async fn worker(
                     tokens: worker.token_meter.messages(&worker.request_messages()),
                 });
             }
+            WorkerCommand::SetSettings(settings) => {
+                // Apply live and re-seed the system message — the same
+                // re-seed the model switch uses — so the toggle takes effect
+                // from the next request without a session restore. The
+                // settings file itself is saved by the TUI (it owns the home
+                // dir writes); here only the live copy moves.
+                worker.tools.config.settings = settings;
+                worker.session.messages[0] = system_message(&worker.tools.config);
+                let _ = worker.events.send(UiEvent::ContextUsage {
+                    tokens: worker.token_meter.messages(&worker.request_messages()),
+                });
+            }
             WorkerCommand::RestoreSession(session) => worker.restore_session(session),
             WorkerCommand::ListModels => match worker.client.fetch_models(&worker.cancel).await {
                 // The whole catalog travels, however long it is: the picker

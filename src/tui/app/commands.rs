@@ -21,6 +21,7 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "restore a session for this folder"),
     ("/doctor", "probe the endpoint and the local backends"),
     ("/themes", "open the color theme picker dialog"),
+    ("/dampen", "toggle refusal dampening in the system prompt"),
     ("/quit", "leave the harness"),
 ];
 
@@ -43,6 +44,7 @@ Type `/` and press Tab to complete a command.
 | `/sessions` | restore a session for this folder |
 | `/doctor` | probe the endpoint and local backends |
 | `/themes` | open the theme picker |
+| `/dampen` | toggle the refusal-dampening block on/off |
 | `/quit` | leave the harness |
 
 Aliases: `/model` · `/provider` · `/session` · `/resume` · `/theme` · `/health` · `/diagnose`
@@ -272,6 +274,32 @@ impl App {
                 self.apply_theme(name);
                 Some(InputAction::None)
             }
+            "/dampen" => {
+                // Flip the toggle, persist it, and apply it live: the worker
+                // re-seeds its system message from the new settings, so the
+                // next message already carries the dampening block.
+                let mut settings = crate::settings::Settings::load(&self.home).unwrap_or_default();
+                settings.refusal_dampening = !settings.refusal_dampening;
+                match settings.save(&self.home) {
+                    Ok(()) => {
+                        let state = if settings.refusal_dampening {
+                            "ON — ambiguous requests resolve to the most benign meaning"
+                        } else {
+                            "OFF — stock system prompt"
+                        };
+                        self.transcript.push(TranscriptItem::Note(format!(
+                            "refusal dampening {state} (saved to ~/.ravyra/settings.yaml)"
+                        )));
+                        Some(InputAction::SetSettings(settings))
+                    }
+                    Err(error) => {
+                        self.transcript.push(TranscriptItem::Error(format!(
+                            "could not save settings: {error}"
+                        )));
+                        Some(InputAction::None)
+                    }
+                }
+            }
             "/customprovider" | "/provider" => {
                 // The endpoint form: the URL, model id and key of the local
                 // OpenAI-compatible server. Everything here is prefilled from
@@ -466,6 +494,54 @@ mod tests {
         );
 
         theme::set_theme(previous);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `/dampen` flips the toggle, persists it, and forwards the new
+    /// settings so the worker re-seeds its system message — the toggle must
+    /// take effect without a restart or a session restore.
+    #[test]
+    fn dampen_command_toggles_persists_and_forwards() {
+        let dir = temp_home("dampen");
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            dir.clone(),
+            None,
+        );
+
+        // First call: off -> on, persisted, forwarded with the payload.
+        match app.run_command("/dampen") {
+            Some(InputAction::SetSettings(settings)) => {
+                assert!(settings.refusal_dampening);
+            }
+            _ => panic!("expected SetSettings with the toggle on"),
+        }
+        assert!(
+            crate::settings::Settings::load(&dir)
+                .unwrap()
+                .refusal_dampening
+        );
+        assert!(app
+            .transcript
+            .iter()
+            .any(|i| matches!(i, TranscriptItem::Note(n) if n.contains("ON"))));
+
+        // Second call: on -> off, persisted again.
+        match app.run_command("/dampen") {
+            Some(InputAction::SetSettings(settings)) => {
+                assert!(!settings.refusal_dampening);
+            }
+            _ => panic!("expected SetSettings with the toggle off"),
+        }
+        assert!(
+            !crate::settings::Settings::load(&dir)
+                .unwrap()
+                .refusal_dampening
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

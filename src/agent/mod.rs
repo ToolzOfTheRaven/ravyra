@@ -37,6 +37,7 @@ use anyhow::Result;
 use crate::config::Config;
 use crate::models::ModelConfig;
 use crate::session::Session;
+use crate::settings::Settings;
 use crate::tools;
 
 pub use prompt::init_session;
@@ -58,6 +59,10 @@ pub enum WorkerCommand {
     SetModel(ModelConfig),
     /// Turn planning mode on or off for this worker lifetime.
     SetPlanMode(bool),
+    /// Apply new durable settings (the `/dampen` toggle): the worker updates
+    /// its live config copy and re-seeds the system message, so the change
+    /// takes effect from the next request. Persistence is the TUI's job.
+    SetSettings(Settings),
     /// Replace the live session with a saved transcript for this workdir.
     RestoreSession(Session),
     /// Fetch available models from the configured local inference server.
