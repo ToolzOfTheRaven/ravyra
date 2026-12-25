@@ -18,7 +18,8 @@ use crate::tui::app::{ToolDiff, UiEvent};
 use super::attach::{parse_user_attachments, resolve_image_paths};
 use super::diff::{build_preview, pre_edit_content};
 use super::loop_guard::{
-    looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES, MAX_UNPARSABLE_TOOL_CALLS,
+    looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES,
+    MAX_UNPARSABLE_TOOL_BLOCKS, MAX_UNPARSABLE_TOOL_CALLS,
 };
 use super::prompt::system_message;
 use super::summarize::{describe_tool, format_tool_result_text, summarize_result};
@@ -531,22 +532,38 @@ impl Worker {
                         "assistant",
                         &crate::llm::text_without_thinking(&turn.content),
                     )?;
-                    if unparsable_tool_calls > MAX_UNPARSABLE_TOOL_CALLS {
+                    // The turn survives this. Ending it here threw away every tool
+                    // result the model had already earned, over a formatting mistake
+                    // it can usually correct once told what broke.
+                    if unparsable_tool_calls > MAX_UNPARSABLE_TOOL_BLOCKS {
                         let _ = self.events.send(UiEvent::Error(
                             "model emitted an unparsable tool call repeatedly".to_string(),
                         ));
                         return Ok(());
                     }
-                    let note = format!(
-                        "SYSTEM_NOTE: Your previous tool call did not run. {reason} Resend it as \
-                         a single valid tool block, or answer the user directly."
-                    );
+                    // Past the retry budget the note changes shape: asking for a
+                    // resend a fourth time is not a correction, it is a loop. Name
+                    // the count and hand the model the way out.
+                    let note = if unparsable_tool_calls > MAX_UNPARSABLE_TOOL_CALLS {
+                        format!(
+                            "SYSTEM_NOTE: Your tool block has failed to parse \
+                             {unparsable_tool_calls} times now. {reason} Do not resend the same \
+                             block. Write it differently, or answer the user directly with what \
+                             you have so far."
+                        )
+                    } else {
+                        format!(
+                            "SYSTEM_NOTE: Your previous tool call did not run. {reason} Resend it \
+                             as a single valid tool block, or answer the user directly."
+                        )
+                    };
                     self.session.push_message(json!({
                         "role": "user",
                         "content": note
                     }))?;
                     let _ = self.events.send(UiEvent::Note(format!(
-                        "model emitted unparsable tool call; requesting retry ({reason})"
+                        "model emitted unparsable tool call; requesting retry \
+                         {unparsable_tool_calls}/{MAX_UNPARSABLE_TOOL_BLOCKS} ({reason})"
                     )));
                     continue;
                 }
@@ -1339,6 +1356,54 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// A server that emits a malformed tool block `bad_blocks` times, then
+    /// answers for real.
+    ///
+    /// The JSON inside the tag is deliberately broken, so `has_tool_block` sees
+    /// a block while extraction fails — the exact path under test. Serving five
+    /// means the turn only completes if it survives past the old limit of two.
+    async fn unparsable_then_answer_server(bad_blocks: usize) -> String {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let mut round = 0u32;
+            loop {
+                let Ok((mut socket, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let _body = drain_request(&mut socket).await;
+                let content = if round < bad_blocks as u32 {
+                    "<tool_call>{\"tool\": \"read\", \"file_path\": }</tool_call>".to_string()
+                } else {
+                    "done".to_string()
+                };
+                round += 1;
+                let payload = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"choices": [{"delta": {"content": content}}]})
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    payload.len()
+                );
+                if socket.write_all(head.as_bytes()).await.is_err()
+                    || socket.write_all(payload.as_bytes()).await.is_err()
+                {
+                    return;
+                }
+                let _ = socket.shutdown().await;
+                if round > bad_blocks as u32 {
+                    return;
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
     /// The nudge budget is per turn, so a model that keeps announcing progress
     /// gets nudged `MAX_MID_TASK_NUDGES` times and then has to be believed.
     ///
@@ -1400,6 +1465,71 @@ mod tests {
             "the TUI must see exactly {MAX_MID_TASK_NUDGES} continuation nudges"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A malformed tool block must not end the turn: the old
+    /// worker stopped at the third and discarded it over a formatting
+    /// mistake.
+    #[tokio::test]
+    async fn an_unparsable_tool_call_does_not_end_the_turn() {
+        let (config, dir) = temp_config();
+        let mut config = config;
+        config.base_url = unparsable_then_answer_server(5).await;
+        config.model = "stub-model".to_string();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut worker = stub_worker(config, events);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            worker.run_turn("read it"),
+        )
+        .await
+        .expect("the turn must end")
+        .expect("a formatting mistake must not fail the turn");
+        assert_eq!(
+            worker.session.messages.last().unwrap()["content"],
+            json!("done")
+        );
+        let mut retries = 0;
+        let mut errored = false;
+        while let Ok(event) = received.try_recv() {
+            match event {
+                UiEvent::Error(_) => errored = true,
+                UiEvent::Note(note) if note.contains("requesting retry") => {
+                    retries += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(!errored, "the turn must not end over bad markup");
+        assert_eq!(retries, 5, "every rejected block is reported to the UI");
+        let escalated = worker.session.messages.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("times now"))
+        });
+        assert!(escalated, "past the retry budget the note must escalate");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A worker pointed at a stub endpoint, with an empty interjection inbox.
+    fn stub_worker(
+        config: crate::config::Config,
+        events: mpsc::UnboundedSender<UiEvent>,
+    ) -> Worker {
+        Worker {
+            client: LlmClient::new(config.clone()),
+            tools: ToolContext::new(config.clone()),
+            session: init_session(&config).unwrap(),
+            policy: None,
+            plan_mode: false,
+            compaction_gate: CompactionGate::default(),
+            token_meter: TokenMeter::new(config.token_profile),
+            events,
+            interject: no_interjections(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            next_tool_id: 1,
+            nudge_count: 0,
+        }
     }
 
     /// The gauge is the gate: silent reports and unknown windows fall through

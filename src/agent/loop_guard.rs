@@ -353,7 +353,25 @@ pub(crate) const MAX_MID_TASK_NUDGES: usize = 3;
 /// Each retry pushes the rejected block into the session, so this budget is
 /// also the bound on how much malformed markup the model can see itself
 /// imitate. Raising it buys nothing if the note stays vague.
+///
+/// Past this point the turn does **not** end — see [`MAX_UNPARSABLE_TOOL_BLOCKS`].
 pub(crate) const MAX_UNPARSABLE_TOOL_CALLS: usize = 2;
+
+/// Hard ceiling on unparsable tool blocks per turn, and the only thing that
+/// ends a turn for this failure.
+///
+/// [`MAX_UNPARSABLE_TOOL_CALLS`] is the *retry* budget: past it the worker
+/// stops asking for a resend and starts telling the model what went wrong and
+/// how many times. This is the ceiling on that conversation, reached only when
+/// the model keeps emitting broken markup after being told exactly why.
+///
+/// A ceiling exists at all because this path runs no tool call, so
+/// [`LoopGuard`] never sees it — the one detector that could have stopped a
+/// hopeless round is blind here. Without this number a model stuck on a
+/// malformed block would spend tokens forever. It is set far above the old
+/// limit of 2, which killed the turn on the third fumble and discarded every
+/// tool result the model had already earned.
+pub(crate) const MAX_UNPARSABLE_TOOL_BLOCKS: usize = 8;
 
 #[cfg(test)]
 mod tests {
