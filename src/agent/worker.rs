@@ -17,7 +17,9 @@ use crate::tui::app::{ToolDiff, UiEvent};
 
 use super::attach::{parse_user_attachments, resolve_image_paths};
 use super::diff::{build_preview, pre_edit_content};
-use super::loop_guard::{looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES};
+use super::loop_guard::{
+    looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES, MAX_UNPARSABLE_TOOL_CALLS,
+};
 use super::prompt::system_message;
 use super::summarize::{describe_tool, format_tool_result_text, summarize_result};
 use super::turn::{compact_if_needed, CompactionCheck, CompactionGate};
@@ -420,6 +422,11 @@ impl Worker {
     /// No artificial round limit: the loop runs until the model answers,
     /// the user cancels, or an error occurs.
     async fn stream_rounds(&mut self) -> Result<()> {
+        // Two separate budgets. A model that fumbles one unparsable tool call
+        // and one empty reply has not looped — it made two different mistakes —
+        // so sharing one counter let unrelated fumbles spend each other's
+        // allowance and end the turn at three.
+        let mut unparsable_tool_calls = 0usize;
         let mut empty_visible_replies = 0usize;
         let mut tool_rounds = 0usize;
         let mut loop_guard = LoopGuard::default();
@@ -514,24 +521,33 @@ impl Worker {
                 // If a tool block was present but unparsable, ask the model to
                 // resend a valid tool call instead of silently dropping the turn.
                 if crate::llm::has_tool_block(&turn.content) && tool_rounds < 200 {
-                    empty_visible_replies += 1;
+                    unparsable_tool_calls += 1;
+                    // Name the actual failure. "Resend valid JSON" is useless
+                    // when the JSON parsed and only the tool name was unknown:
+                    // the model resends the same block, spends the budget, and
+                    // trips the loop guard the retry was meant to avoid.
+                    let reason = crate::llm::unparsable_tool_block_reason(&turn.content);
                     self.session.push(
                         "assistant",
                         &crate::llm::text_without_thinking(&turn.content),
                     )?;
-                    if empty_visible_replies > 2 {
+                    if unparsable_tool_calls > MAX_UNPARSABLE_TOOL_CALLS {
                         let _ = self.events.send(UiEvent::Error(
                             "model emitted an unparsable tool call repeatedly".to_string(),
                         ));
                         return Ok(());
                     }
+                    let note = format!(
+                        "SYSTEM_NOTE: Your previous tool call did not run. {reason} Resend it as \
+                         a single valid tool block, or answer the user directly."
+                    );
                     self.session.push_message(json!({
                         "role": "user",
-                        "content": "SYSTEM_NOTE: Your previous message contained a tool call that could not be parsed. Resend the tool call as a single valid ```tool JSON block, or answer the user directly."
+                        "content": note
                     }))?;
-                    let _ = self.events.send(UiEvent::Note(
-                        "model emitted unparsable tool call; requesting retry".to_string(),
-                    ));
+                    let _ = self.events.send(UiEvent::Note(format!(
+                        "model emitted unparsable tool call; requesting retry ({reason})"
+                    )));
                     continue;
                 }
                 let visible = visible_reply(&turn.content);
@@ -573,6 +589,7 @@ impl Worker {
                 });
                 return Ok(());
             };
+            unparsable_tool_calls = 0;
             empty_visible_replies = 0;
             tool_rounds += 1;
 

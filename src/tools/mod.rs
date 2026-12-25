@@ -555,7 +555,10 @@ pub(crate) fn is_known_tool(name: &str) -> bool {
 
 /// Suggest the closest known tool when the given name is a near-miss
 /// (substring in either direction); empty string otherwise.
-fn near_miss_hint(given: &str) -> String {
+///
+/// Shared with the extractor's retry note: a model that invented a tool name
+/// has to be told which real name it meant, or it resends the invention.
+pub(crate) fn near_miss_hint(given: &str) -> String {
     if given.trim().is_empty() {
         return String::new();
     }

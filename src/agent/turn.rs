@@ -15,7 +15,9 @@ use crate::tools;
 use crate::tools::ToolContext;
 use crate::tui::app::UiEvent;
 
-use super::loop_guard::{looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES};
+use super::loop_guard::{
+    looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES, MAX_UNPARSABLE_TOOL_CALLS,
+};
 use super::vision::tool_result_message;
 
 /// Per-session compaction state.
@@ -58,6 +60,8 @@ pub(crate) async fn conversation_loop(
     let never = AtomicBool::new(false);
     // One-shot mode has no UI: drop compaction progress events on the floor.
     let (events, _sink) = mpsc::unbounded_channel();
+    // Separate budgets per failure kind: see the matching note in `worker.rs`.
+    let mut unparsable_tool_calls = 0usize;
     let mut empty_visible_replies = 0usize;
     // Per turn, never reset by a tool round: see MAX_MID_TASK_NUDGES.
     let mut nudges = 0usize;
@@ -82,17 +86,24 @@ pub(crate) async fn conversation_loop(
 
         let Some(call) = turn.tool_call else {
             if crate::llm::has_tool_block(&turn.content) && tool_rounds < 200 {
-                empty_visible_replies += 1;
+                unparsable_tool_calls += 1;
+                let reason = crate::llm::unparsable_tool_block_reason(&turn.content);
                 session.push(
                     "assistant",
                     &crate::llm::text_without_thinking(&turn.content),
                 )?;
-                if empty_visible_replies > 2 {
-                    anyhow::bail!("model emitted an unparsable tool call after multiple retries");
+                if unparsable_tool_calls > MAX_UNPARSABLE_TOOL_CALLS {
+                    anyhow::bail!(
+                        "model emitted an unparsable tool call after multiple retries ({reason})"
+                    );
                 }
+                let note = format!(
+                    "SYSTEM_NOTE: Your previous tool call did not run. {reason} Resend it as \
+                     a single valid tool block, or answer the user directly."
+                );
                 session.push_message(json!({
                     "role": "user",
-                    "content": "SYSTEM_NOTE: Your previous message contained a tool call that could not be parsed. Resend the tool call as a single valid ```tool JSON block, or answer the user directly."
+                    "content": note
                 }))?;
                 continue;
             }
@@ -125,6 +136,7 @@ pub(crate) async fn conversation_loop(
             println!("{visible}");
             return Ok(());
         };
+        unparsable_tool_calls = 0;
         empty_visible_replies = 0;
         tool_rounds += 1;
 

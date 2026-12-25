@@ -1159,6 +1159,80 @@ fn is_tool_call(value: &Value) -> bool {
         .is_some_and(|name| !name.is_empty() && crate::tools::is_known_tool(name))
 }
 
+/// Why a tool block that [`has_tool_block`] located still produced no call.
+///
+/// The two predicates are allowed to disagree, and that gap is where the old
+/// retry note was useless. `has_tool_block` asks whether a block *marker* is
+/// present; [`extract_tool_call`] asks whether a block *parses into a known
+/// tool*. Telling the model "resend a valid tool block" cannot help when the
+/// JSON was valid and only the tool name was unknown — so it resent the same
+/// block, spent the retry budget, and tripped the loop guard it was meant to
+/// avoid. Naming the actual failure makes recovery one step.
+pub fn unparsable_tool_block_reason(content: &str) -> String {
+    // Mirror `extract_tool_call`'s scan order so the diagnosis describes the
+    // block that actually failed rather than a different one.
+    let mut from = 0usize;
+    let mut unclosed_fence = false;
+    // A parse complaint is the fallback, never the answer: a nameable rejection
+    // (wrong tool, missing field) is the more actionable of the two, and an
+    // unparseable earlier block must not mask it.
+    let mut parse_failure: Option<String> = None;
+    while let Some(found) = content[from..].find(TOOL_FENCE) {
+        let body_start = from + found + TOOL_FENCE.len();
+        let body = &content[body_start..];
+        let Some(closer) = body.find("```") else {
+            unclosed_fence = true;
+            break;
+        };
+        from = body_start + closer;
+        let object = json_object_in(body).unwrap_or(body[..closer].trim());
+        let Some(value) = parse_lenient_json(object) else {
+            parse_failure = Some(format!(
+                "the JSON inside the tool block did not parse: {}",
+                one_line_truncated(object.trim(), 160)
+            ));
+            continue;
+        };
+        // A value passing `is_tool_call` would have been returned by
+        // `extract_tool_call`, so reaching here means it was rejected for a
+        // nameable reason.
+        if let Some(reason) = rejected_tool_call_reason(&value) {
+            return reason;
+        }
+    }
+    if let Some(reason) = parse_failure {
+        return reason;
+    }
+    if unclosed_fence {
+        return "the ```tool block was never closed — it was cut off mid-write, so its arguments are truncated".to_string();
+    }
+    // Tag or wrapper style: a marker is present but never yielded a call.
+    "the tool block was incomplete — resend the whole call as one complete ```tool {\"tool\": \"…\", …} block".to_string()
+}
+
+/// The nameable reason a parsed tool-call object was rejected, or `None` when
+/// [`is_tool_call`] would have accepted it.
+fn rejected_tool_call_reason(value: &Value) -> Option<String> {
+    match value.get("tool").and_then(Value::as_str) {
+        None => Some(
+            "the tool block has no \"tool\" field — the JSON must name the tool, \
+             e.g. {\"tool\": \"bash\", \"command\": \"ls\"}"
+                .to_string(),
+        ),
+        Some(name) if name.trim().is_empty() => {
+            Some("the tool block's \"tool\" field is empty".to_string())
+        }
+        // The registry gate `extract_tool_call` itself uses. Without this arm the
+        // diagnosis contradicts the extractor and calls a working `bash` broken.
+        Some(name) if crate::tools::is_known_tool(name) => None,
+        Some(name) => Some(format!(
+            "there is no tool named '{name}'. Available tools: {}.{}",
+            crate::tools::KNOWN_TOOLS.join(", "),
+            crate::tools::near_miss_hint(name)
+        )),
+    }
+}
+
 /// Parse JSON tolerating raw control characters (literal newlines/tabs) inside
 /// string values — a common model deviation when embedding multi-line file
 /// content. Strict parse first; on failure, escape the raw control bytes and
@@ -1324,10 +1398,11 @@ fn json_object_in(text: &str) -> Option<&str> {
 mod tests {
     use super::MAX_REDIRECTS;
     use super::{
-        close_reasoning, extract_tool_call, finish_reason_warning, human_size, json_object_in,
-        message_from_value, open_reasoning, parse_model_supports_images, pick_catalog_model,
-        salvage_live_tool_call, sorted_catalog, split_tool_block, text_without_tool_call,
-        tool_args_summary_of, Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN,
+        close_reasoning, extract_tool_call, finish_reason_warning, has_tool_block, human_size,
+        json_object_in, message_from_value, open_reasoning, parse_model_supports_images,
+        pick_catalog_model, rejected_tool_call_reason, salvage_live_tool_call, sorted_catalog,
+        split_tool_block, text_without_tool_call, tool_args_summary_of,
+        unparsable_tool_block_reason, Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
     use scoville::types::ModelInfo;
     use serde_json::json;
@@ -2315,5 +2390,146 @@ mod tests {
             served <= MAX_REDIRECTS + 1,
             "the endpoint was followed {served} times; the shared budget is {MAX_REDIRECTS} hops"
         );
+    }
+
+    /// The diagnosis has to name the failure the model can actually act on.
+    ///
+    /// `is_tool_call` checks the name against the registry, so valid JSON naming
+    /// an invented tool parses fine and still yields `None` from
+    /// `extract_tool_call`. The old note said "resend valid JSON" — which the
+    /// model had already sent — so it resent the same block until the loop guard
+    /// stopped the turn. This is the case that fix exists for.
+    #[test]
+    fn an_invented_tool_name_is_named_with_the_real_registry() {
+        let content = "```tool\n{\"tool\": \"run_command\", \"command\": \"ls\"}\n```";
+        // The premise: the block is there, but no call comes out of it.
+        assert!(has_tool_block(content));
+        assert!(extract_tool_call(content).is_none());
+
+        let reason = unparsable_tool_block_reason(content);
+        assert!(reason.contains("run_command"), "actual: {reason}");
+        assert!(
+            reason.contains("Available tools:"),
+            "the registry must be listed so recovery is one step: {reason}"
+        );
+        assert!(
+            reason.contains("read") && reason.contains("bash"),
+            "the listed tools must be the real ones: {reason}"
+        );
+    }
+
+    /// A near-miss name gets the correction, not just a rejection: `read_file`
+    /// is one edit away from `read`, and the hint is what makes that edit.
+    #[test]
+    fn a_near_miss_tool_name_suggests_the_real_one() {
+        let reason = unparsable_tool_block_reason("```tool\n{\"tool\": \"read_file\"}\n```");
+        assert!(reason.contains("read_file"), "actual: {reason}");
+        assert!(
+            reason.contains("Did you mean `read`?"),
+            "a near miss must be corrected, not merely refused: {reason}"
+        );
+    }
+
+    /// A truncated fence is a different failure with a different remedy: the
+    /// arguments were cut off, so resending the same text cannot help.
+    #[test]
+    fn an_unclosed_fence_is_reported_as_truncated() {
+        let content = "```tool\n{\"tool\": \"bash\", \"command\": \"ls\"";
+        assert!(has_tool_block(content));
+        let reason = unparsable_tool_block_reason(content);
+        assert!(reason.contains("never closed"), "actual: {reason}");
+    }
+
+    /// A block whose body is not JSON at all must say so, rather than blaming
+    /// the tool name.
+    #[test]
+    fn a_non_json_body_is_reported_as_a_parse_failure() {
+        let reason = unparsable_tool_block_reason("```tool\nnot json at all\n```");
+        assert!(reason.contains("did not parse"), "actual: {reason}");
+    }
+
+    /// A parsed object with no `tool` key is a shape error, and the remedy has
+    /// to show the shape.
+    #[test]
+    fn a_missing_tool_field_shows_the_expected_shape() {
+        let reason = unparsable_tool_block_reason("```tool\n{\"command\": \"ls\"}\n```");
+        assert!(reason.contains("no \"tool\" field"), "actual: {reason}");
+        assert!(
+            reason.contains("\"tool\""),
+            "the note must show the shape it wants: {reason}"
+        );
+    }
+
+    /// An empty name is its own case: the field is present, so "no tool field"
+    /// would be a lie.
+    #[test]
+    fn an_empty_tool_name_is_not_reported_as_a_missing_field() {
+        let reason = unparsable_tool_block_reason("```tool\n{\"tool\": \"\", \"x\": 1}\n```");
+        assert!(reason.contains("empty"), "actual: {reason}");
+        assert!(
+            !reason.contains("no \"tool\" field"),
+            "the field is present; saying otherwise misdirects the retry: {reason}"
+        );
+    }
+
+    /// The diagnosis must never fire on a call that actually works — a wrong
+    /// complaint here would send the model to fix a call that already ran.
+    #[test]
+    fn a_working_tool_call_is_never_diagnosed_as_broken() {
+        let content = "```tool\n{\"tool\": \"bash\", \"command\": \"ls\"}\n```";
+        let call = extract_tool_call(content).expect("this call must parse");
+        assert_eq!(call["tool"].as_str(), Some("bash"));
+        // `rejected_tool_call_reason` is the gate; a known name must pass it.
+        assert_eq!(rejected_tool_call_reason(&call), None);
+    }
+
+    /// A quoted example in prose must not be mistaken for the real failure.
+    /// `extract_tool_call` scans past examples on purpose; the diagnosis has to
+    /// agree, or it names a block the extractor already skipped.
+    #[test]
+    fn a_quoted_example_does_not_mask_the_real_call() {
+        let content =
+            "Here is an example:\n```tool\n{\"tool\": \"nope\", \"a\": 1}\n```\n\nNow:".to_string();
+        // No real call follows, so the example is the only block: it is named.
+        assert!(extract_tool_call(&content).is_none());
+        let reason = unparsable_tool_block_reason(&content);
+        assert!(reason.contains("nope"), "actual: {reason}");
+    }
+
+    /// A tag-style block never yields a call, and the fallback has to still say
+    /// something actionable rather than an empty string.
+    #[test]
+    fn a_tag_block_that_yields_no_call_still_gets_a_reason() {
+        let reason = unparsable_tool_block_reason("<function=bash><parameter=command>ls");
+        assert!(
+            !reason.trim().is_empty(),
+            "the retry note must never be blank"
+        );
+        assert!(
+            has_tool_block("<function=bash><parameter=command>ls"),
+            "the premise: a marker is present"
+        );
+    }
+
+    /// The reason is interpolated into a SYSTEM_NOTE the model reads, so it must
+    /// stay one line — a newline would break the note's framing.
+    #[test]
+    fn the_reason_is_always_a_single_line() {
+        let cases = [
+            "```tool\n{\"tool\": \"run_command\"}\n```",
+            "```tool\n{\"tool\": \"\"}\n```",
+            "```tool\n{\"a\": 1}\n```",
+            "```tool\n{\"tool\": \"bash\", \"command\": \"ls\"",
+            "```tool\n{\"tool\": \"bash\", \"command\": \"line1\\nline2\"}\n```",
+            "<function=bash><parameter=command>ls",
+        ];
+        for content in cases {
+            let reason = unparsable_tool_block_reason(content);
+            assert!(
+                !reason.contains('\n'),
+                "reason for {content:?} spans lines: {reason}"
+            );
+            assert!(!reason.trim().is_empty(), "blank reason for {content:?}");
+        }
     }
 }
