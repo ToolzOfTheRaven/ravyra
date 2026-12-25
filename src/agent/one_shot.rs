@@ -13,7 +13,7 @@ use super::turn::conversation_loop;
 
 /// Buffered single-shot mode: print the final answer and exit.
 pub(crate) async fn run(config: Config, mut ctx: ToolContext, message: String) -> Result<()> {
-    let client = LlmClient::new(config.clone());
+    let mut client = LlmClient::new(config.clone());
     // Best-effort probe so one-shot and TUI share the same capability/context
     // behavior. It MUST resolve before the session is seeded: the system message
     // carries the tool schemas, and `view_image` is only advertised when the
@@ -31,6 +31,9 @@ pub(crate) async fn run(config: Config, mut ctx: ToolContext, message: String) -
     let mut session = init_session(&ctx.config)?;
     session.push("user", &message)?;
     let context_window = compaction::resolve_context_window(client.fetch_context_window().await);
+    // Tag the window this run enforces so scoville echoes it back on
+    // `ContextUsage`, matching what the TUI path does.
+    client.set_context_window(Some(context_window));
     let policy = CompactionPolicy::for_window(context_window);
     let result = conversation_loop(&client, &mut ctx, &mut session, policy).await;
     // Review 2.1: one-shot mode is scripted/CI-facing, so leaked children are

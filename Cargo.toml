@@ -18,7 +18,12 @@ futures-util = "0.3"
 # already a dep. Since 0.1.8 scoville is local-only: the cloud providers
 # (Anthropic, OpenRouter, Copilot) and the catalog/pricing machinery are gone,
 # and with them the `copilot` feature this harness used to request.
-scoville = { version = "0.1.8", features = ["streaming", "local"] }
+#
+# 0.2.0 splits scoville into a clean-architecture workspace (domain /
+# application / infrastructure) behind an unchanged facade, and adds
+# `StreamEvent::ContextUsage` — typed token usage plus the harness-supplied
+# context window — which is what the session's context gauge reads from now.
+scoville = { version = "0.2.0", features = ["streaming", "local"] }
 ratatui = "0.29"
 crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }

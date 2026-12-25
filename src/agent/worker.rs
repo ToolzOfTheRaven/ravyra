@@ -227,6 +227,9 @@ impl Worker {
         // re-applies any RAVYRA_CONTEXT_WINDOW override.
         let context_window =
             compaction::resolve_context_window(self.client.fetch_context_window().await);
+        // Tag the new model's window onto requests so scoville echoes it back
+        // on `ContextUsage` instead of carrying the previous model's.
+        self.client.set_context_window(Some(context_window));
         self.policy = CompactionPolicy::for_window(context_window);
         // Exhaustion was decided against the old policy. A different window
         // (or even a changed system prompt) can make compaction viable again,
@@ -478,7 +481,21 @@ impl Worker {
                     let _ = stream_events.send(UiEvent::Delta(delta.to_string()));
                 })
                 .await?;
-            if let Some(reported) = turn.prompt_tokens {
+            // Prefer scoville's typed report: `input_tokens()` adds the cached
+            // buckets back, so it is the count that actually occupies the
+            // window. A server whose usage shape scoville does not recognize
+            // (Ollama's `prompt_eval_count`) reports nothing typed, and the
+            // raw parse still covers it.
+            let reported = turn
+                .usage
+                .as_ref()
+                .map(|usage| usage.input_tokens())
+                .filter(|tokens| *tokens > 0)
+                // Lossless: every platform this harness builds for has a
+                // `usize` at least as wide as `u32`.
+                .map(|tokens| tokens as usize)
+                .or(turn.prompt_tokens);
+            if let Some(reported) = reported {
                 self.token_meter.observe(estimated, reported);
             }
 

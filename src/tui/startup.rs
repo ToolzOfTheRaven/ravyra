@@ -41,9 +41,13 @@ pub async fn boot(
     mut tools: ToolContext,
     graphics_enabled: bool,
 ) -> Result<Runtime> {
-    let client = LlmClient::new(config.clone());
+    let mut client = LlmClient::new(config.clone());
     let server_context = client.fetch_context_window().await;
     let context_window = compaction::resolve_context_window(server_context);
+    // Tag the effective window onto every request so scoville echoes it back on
+    // `ContextUsage`. This is the window the compaction policy enforces, not a
+    // claim about what the server reported.
+    client.set_context_window(Some(context_window));
 
     // Resolve image/vision capability through the single rule in models.rs:
     // explicit On/Off wins without a probe; Auto probes /models once and the
