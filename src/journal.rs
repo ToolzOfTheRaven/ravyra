@@ -106,6 +106,24 @@ pub fn count_entries(home: &Path) -> usize {
     read_entries(home).len()
 }
 
+/// Delete the journal, returning how many entries it held.
+///
+/// The file is removed rather than truncated to empty: a wiped journal and a
+/// journal never written are the same state to every reader here, and leaving a
+/// zero-byte file behind would imply a distinction that does not exist. A
+/// missing file is not an error — there was nothing to delete.
+///
+/// This is irreversible. There is no trash and no undo, which is why the only
+/// caller is a command that makes the user name what they are deleting.
+pub fn clear(home: &Path) -> anyhow::Result<usize> {
+    let held = count_entries(home);
+    match std::fs::remove_file(journal_path(home)) {
+        Ok(()) => Ok(held),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(held),
+        Err(err) => Err(err).with_context(|| format!("removing {}", journal_path(home).display())),
+    }
+}
+
 /// Split markdown into entries on `##` headings.
 fn parse_entries(raw: &str) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();

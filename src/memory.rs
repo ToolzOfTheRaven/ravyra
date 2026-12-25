@@ -126,6 +126,27 @@ fn memory_path(home: &Path) -> std::path::PathBuf {
     home.join("memory.jsonl")
 }
 
+/// Delete the memory file, returning what it held.
+///
+/// Same reasoning as [`crate::journal::clear`]: the file goes rather than being
+/// truncated, so a wiped store and an unwritten one are the same state to every
+/// reader, and a missing file is not an error.
+///
+/// This drops facts *and* episodes together. They share one file, and splitting
+/// the deletion would mean rewriting the survivor line by line — a second way to
+/// lose data in the name of clearing it.
+pub fn clear(home: &Path) -> anyhow::Result<Counts> {
+    let held = counts(home);
+    match std::fs::remove_file(memory_path(home)) {
+        Ok(()) => Ok(held),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(held),
+        Err(err) => Err(anyhow::anyhow!(
+            "removing {}: {err}",
+            memory_path(home).display()
+        )),
+    }
+}
+
 /// Parse every well-formed JSONL line, skipping blanks and garbage.
 fn read_jsonl(path: &Path) -> Vec<Value> {
     let Ok(raw) = std::fs::read_to_string(path) else {
