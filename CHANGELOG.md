@@ -6,6 +6,24 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-25
+
+### Added
+
+- **`/forget` — clear the journal and memory stores.** Recall was the one thing
+  that outlives a session with no way to empty it. `/forget` names the store it
+  clears — journal, memory, or all — and reports what it held. A bare `/forget`
+  reports the counts and deletes nothing, because choosing which file to remove
+  on the user's behalf is how data dies; an unknown target is a usage error
+  rather than a fallback to wiping everything. The panel's counts are re-read
+  immediately, and the help page now documents both store files under "Where
+  things live".
+- **The side panel shows what the session carries between sessions.** A new
+  Recall section under Context reports journal entries and memory split into
+  facts and episodes — totals on disk read through the same parsers the prompt
+  uses, so the panel cannot disagree with what was injected (`load_recent_*`
+  caps would have printed the cap and called it the truth).
+
 ### Fixed
 
 - **A rejected tool call no longer ends the turn.** Three unparsable tool blocks
@@ -42,6 +60,24 @@ All notable changes to ravyra. The format follows
   stores on arrival. The event carries no counts: the UI recomputes
   them, so one definition of a fact remains and the panel cannot drift
   from the prompt it describes. A journal read stays quiet.
+- **The panel keeps its diagnostics when it runs out of room.** Truncation was
+  positional, so on an 80x24 terminal the bottom rows — including `stuck:`, the
+  one line explaining why the network was dead — were the rows that disappeared.
+  The panel now rebuilds without the rows describing the session's *surroundings*
+  (capabilities, rate, static route description, last request) instead, and
+  keeps `state`, `boot` and `stuck`. With room to spare every row comes back.
+- **Background jobs are bounded end to end.** Every job script is capped with
+  `ulimit -f` (SIGXFSZ past 64 MiB); timeout/cancel SIGTERMs the whole process
+  group, waits a 2 s grace, then SIGKILLs it, and remedies only claim "killed"
+  when confirmed. Full outputs land in `<workdir>/.ravyra/tmp/` (0600, O_EXCL)
+  where the read tool can open them. Job ids are structurally unique, exited
+  children are reaped before allocation, signal-killed processes normalize to
+  128+signal in one helper, and timeouts validate before any filesystem side
+  effect — the cap-less flag was inverted, letting an orphaned `yes` fill /tmp.
+
+### Notes
+
+- 925 tests pass, 7 ignored; release build green.
 
 ## [0.1.9] — 2026-12-25
 
@@ -117,4 +153,5 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.2.0]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.2.0
 [0.1.9]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.1.9
