@@ -365,8 +365,12 @@ change.
 
 **Context window discovery.** At TUI startup `tui/startup.rs` calls
 `LlmClient::fetch_context_window()`, a best-effort `GET {base_url}/models`
-(short timeout) that parses the first hit among `/context_length`,
-`/max_model_len`, `/max_context_length`, `/meta/n_ctx`, `/limit/context`.
+(short timeout) whose window is parsed by scoville's `ModelInfo` — the typed
+entry carries `context_window`, resolved from the preference chain
+`max_model_len`, `context_length`, `max_context_length`, `n_ctx`,
+`meta.n_ctx`, `limit.context` (zeros rejected as unknown). Ravyra only picks
+the entry for the configured model (single-entry exception) and reads the
+typed field; don't re-parse the raw JSON again.
 Precedence: `RAVYRA_CONTEXT_WINDOW` env → server-reported → 32_768 fallback.
 Resolution lives in `compaction::resolve_context_window` — the TUI usage bar
 and the worker's compaction policy share the one resolved value. Don't

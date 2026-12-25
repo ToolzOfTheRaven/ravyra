@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use scoville::providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use scoville::types::{
-    ChatRequest, Content, ContentPart, Message, Reasoning, Role, StreamEvent, Usage,
+    ChatRequest, Content, ContentPart, Message, ModelInfo, Reasoning, Role, StreamEvent, Usage,
 };
 use scoville::Client;
 use serde_json::{json, Value};
@@ -194,17 +194,17 @@ impl LlmClient {
         self.config.model_config()
     }
 
-    /// Fetch the server's model catalog as the raw `/models` entries.
+    /// Fetch the server's model catalog as scoville's typed `ModelInfo`s.
     ///
-    /// Ravyra's capability rules read provider-specific fields that scoville's
-    /// `ModelInfo` does not model (Strata's `architecture.modalities`,
-    /// llama.cpp's `context_length`), so the raw entries are kept and re-wrapped
-    /// into the shape those rules already parse. Dropping them here would mean
-    /// losing vision auto-detect and context-window discovery.
+    /// Scoville parses the advertised fields we care about — context window and
+    /// vision capability included — so those are read off the typed model. The
+    /// original `/models` entry rides along in `ModelInfo::raw` for the vision
+    /// probe, whose capability rules still read provider-specific keys that
+    /// `ModelInfo` does not model.
     ///
     /// m1: bounded by `METADATA_TIMEOUT` and raced against Esc, so a wedged
     /// server cannot outlive the cancel key.
-    async fn model_catalog(&self, cancel: &AtomicBool) -> Result<Vec<Value>> {
+    async fn model_catalog(&self, cancel: &AtomicBool) -> Result<Vec<ModelInfo>> {
         let models = tokio::select! {
             _ = wait_for_cancel(cancel) => anyhow::bail!("cancelled while listing models"),
             result = tokio::time::timeout(
@@ -214,19 +214,23 @@ impl LlmClient {
         }
         .context("requesting /models")?
         .context("reading /models response")?;
-        Ok(models
-            .iter()
-            .filter_map(|model| model.raw.clone())
-            .collect())
+        Ok(models)
     }
 
     /// Best-effort lookup of the server-reported context window for the
     /// configured model, via the OpenAI-compatible `GET /models` endpoint.
+    ///
+    /// The window is scoville's: `ModelInfo::from_list_entry` already walks the
+    /// preference chain (`max_model_len`, `context_length`, `max_context_length`,
+    /// `n_ctx`, `meta.n_ctx`, `limit.context`) and rejects zeros, so this only
+    /// picks the entry and reads the typed field.
     /// Returns `None` on any error or missing metadata.
     pub async fn fetch_context_window(&self) -> Option<usize> {
         let never = AtomicBool::new(false);
         let catalog = self.model_catalog(&never).await.ok()?;
-        parse_context_window(&catalog_body(&catalog), &self.config.model)
+        pick_catalog_model(&catalog, &self.config.model)
+            .and_then(|info| info.context_window)
+            .and_then(|window| usize::try_from(window).ok())
     }
 
     /// Fetch available model ids from the server (`GET /models`).
@@ -236,7 +240,7 @@ impl LlmClient {
         let catalog = self.model_catalog(cancel).await?;
         let mut models = catalog
             .iter()
-            .filter_map(|m| m["id"].as_str().map(str::to_string))
+            .map(|info| info.id.clone())
             .collect::<Vec<_>>();
         models.sort();
         models.dedup();
@@ -248,7 +252,8 @@ impl LlmClient {
     pub async fn fetch_model_supports_images(&self) -> Option<bool> {
         let never = AtomicBool::new(false);
         let catalog = self.model_catalog(&never).await.ok()?;
-        parse_model_supports_images(&catalog_body(&catalog), &self.config.model)
+        let body = catalog_body(&raw_catalog_entries(&catalog));
+        parse_model_supports_images(&body, &self.config.model)
     }
 
     /// Buffered chat: send messages, return the complete assistant turn.
@@ -418,6 +423,26 @@ fn catalog_body(entries: &[Value]) -> Value {
     json!({ "data": entries })
 }
 
+/// The original `/models` entries behind typed models that carry one.
+fn raw_catalog_entries(models: &[ModelInfo]) -> Vec<Value> {
+    models
+        .iter()
+        .filter_map(|model| model.raw.clone())
+        .collect()
+}
+
+/// Pick the catalog entry describing the configured model: exact id match,
+/// with a single-entry exception — a lone advertised model is assumed to be
+/// the one in use. Borrowing metadata from an unrelated entry is worse than
+/// falling back: a typo'd alias must not inherit another model's context
+/// window or capability flags.
+fn pick_catalog_model<'a>(models: &'a [ModelInfo], model: &str) -> Option<&'a ModelInfo> {
+    models
+        .iter()
+        .find(|info| info.id == model)
+        .or_else(|| (models.len() == 1).then_some(&models[0]))
+}
+
 /// Translate a scoville error into the harness's error text.
 ///
 /// M12: the verdict comes from the shared status rule, so the message says
@@ -549,7 +574,7 @@ pub(crate) async fn wait_for_cancel(cancel: &AtomicBool) {
 /// M4: the entry must be the configured model. Falling back to `data.first()`
 /// lets a typo or stale alias borrow vision from an unrelated model, which
 /// advertises `view_image` and sends image payloads a text-only endpoint
-/// rejects. The single-entry exception mirrors `parse_context_window`; explicit
+/// rejects. The single-entry exception mirrors `pick_catalog_model`; explicit
 /// `VisionMode::On/Off` stays the override path.
 fn parse_model_supports_images(body: &Value, model: &str) -> Option<bool> {
     let data = body["data"].as_array()?;
@@ -631,32 +656,6 @@ fn parse_model_supports_images(body: &Value, model: &str) -> Option<bool> {
         return Some(true);
     }
     None
-}
-
-/// Pull the context length out of a `/models` response body. Looks up the
-/// configured model in `data[]` and tries the field names seen across
-/// OpenAI-compatible servers (vLLM, llama.cpp, LM Studio). If the configured
-/// id is absent, a lone advertised model is assumed to be the one in use —
-/// borrowing a context window from an unrelated entry is worse than falling
-/// back to the conservative default.
-fn parse_context_window(body: &Value, model: &str) -> Option<usize> {
-    let data = body["data"].as_array()?;
-    let entry = match data.iter().find(|m| m["id"].as_str() == Some(model)) {
-        Some(entry) => entry,
-        None if data.len() == 1 => data.first()?,
-        None => return None,
-    };
-    [
-        "/context_length",
-        "/max_model_len",
-        "/max_context_length",
-        "/meta/n_ctx",
-        "/limit/context",
-    ]
-    .iter()
-    .filter_map(|path| entry.pointer(path)?.as_u64())
-    .find(|v| *v > 0)
-    .and_then(|v| usize::try_from(v).ok())
 }
 
 /// The fence that opens a harness tool-call block.
@@ -1266,10 +1265,11 @@ mod tests {
     use super::MAX_REDIRECTS;
     use super::{
         close_reasoning, extract_tool_call, human_size, json_object_in, message_from_value,
-        open_reasoning, parse_context_window, parse_model_supports_images, salvage_live_tool_call,
+        open_reasoning, parse_model_supports_images, pick_catalog_model, salvage_live_tool_call,
         split_tool_block, text_without_tool_call, tool_args_summary_of, Config, LlmClient,
         WRAPPER_CLOSE, WRAPPER_OPEN,
     };
+    use scoville::types::ModelInfo;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1690,31 +1690,46 @@ mod tests {
         assert_eq!(json_object_in("{\"unterminated"), None);
     }
 
+    /// A typed catalog entry from a raw `/models` object, for the picker tests.
+    fn model_entry(entry: serde_json::Value) -> ModelInfo {
+        ModelInfo::from_list_entry(entry).expect("entry with an id")
+    }
+
     #[test]
-    fn reads_context_length_for_configured_model() {
-        let body = json!({"data": [{"id": "other", "context_length": 8192},
-                                   {"id": "mine", "context_length": 131072}]});
-        assert_eq!(parse_context_window(&body, "mine"), Some(131_072));
+    fn reads_context_window_for_configured_model() {
+        let models = vec![
+            model_entry(json!({"id": "other", "max_model_len": 8192})),
+            model_entry(json!({"id": "mine", "max_model_len": 131072})),
+        ];
+        let picked = pick_catalog_model(&models, "mine").expect("configured model");
+        assert_eq!(picked.context_window, Some(131_072));
     }
 
     #[test]
     fn falls_back_only_when_one_model_and_llama_cpp_fields() {
-        let body = json!({"data": [{"id": "x", "meta": {"n_ctx": 131072}}]});
-        assert_eq!(parse_context_window(&body, "missing"), Some(131_072));
+        let models = vec![model_entry(json!({"id": "x", "meta": {"n_ctx": 131072}}))];
+        assert_eq!(
+            pick_catalog_model(&models, "missing").and_then(|info| info.context_window),
+            Some(131_072)
+        );
     }
 
     #[test]
     fn does_not_borrow_a_context_window_from_an_unrelated_model() {
-        let body = json!({"data": [{"id": "other", "context_length": 8192},
-                                   {"id": "third", "context_length": 131072}]});
-        assert_eq!(parse_context_window(&body, "missing"), None);
+        let models = vec![
+            model_entry(json!({"id": "other", "max_model_len": 8192})),
+            model_entry(json!({"id": "third", "max_model_len": 131072})),
+        ];
+        assert!(pick_catalog_model(&models, "missing").is_none());
     }
 
     #[test]
     fn none_when_server_reports_nothing() {
-        let body = json!({"data": [{"id": "x"}]});
-        assert_eq!(parse_context_window(&body, "x"), None);
-        assert_eq!(parse_context_window(&json!({}), "x"), None);
+        let models = vec![model_entry(json!({"id": "x"}))];
+        assert_eq!(
+            pick_catalog_model(&models, "x").and_then(|info| info.context_window),
+            None
+        );
     }
 
     #[test]
@@ -1756,7 +1771,7 @@ mod tests {
     }
 
     /// With exactly one advertised model there is nothing to borrow from, so
-    /// the single-entry exception still applies (mirrors parse_context_window).
+    /// the single-entry exception still applies (mirrors `pick_catalog_model`).
     #[test]
     fn vision_probe_accepts_the_only_advertised_model() {
         let body = json!({"data": [{"id": "only", "supports_vision": true}]});
