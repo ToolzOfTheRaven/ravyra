@@ -6,6 +6,7 @@ use crate::tui::dialogs::settings;
 use std::time::Instant;
 
 use super::model::{AgentState, StreamingBuf, ToolCard, ToolStatus, TranscriptItem, UiEvent};
+use super::recall;
 use super::text::split_thinking;
 use super::App;
 impl App {
@@ -122,6 +123,12 @@ impl App {
                         thinking_open: false,
                     });
                 }
+            }
+            UiEvent::RecallChanged => {
+                // The worker just wrote to `memory.jsonl` or `journal.md`. Refresh
+                // the panel now instead of at the next turn boundary, so a fact
+                // stored mid-turn is visible while the turn is still running.
+                self.recall = recall::read(&self.home);
             }
             UiEvent::ContextUsage { tokens } => {
                 self.session_tokens = tokens;
@@ -353,6 +360,30 @@ mod tests {
             assistants, 1,
             "assistant message landed in the transcript twice"
         );
+    }
+
+    /// A durable write moves the panel while the turn is still running — the
+    /// whole point of `RecallChanged`.
+    #[test]
+    fn a_durable_write_moves_the_panel_mid_turn() {
+        let dir = temp_home("recall-live");
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            dir.clone(),
+            None,
+        );
+        assert_eq!(app.recall.journal, 0, "the store starts empty");
+        crate::journal::append(&dir, "## Today\nA thought.").unwrap();
+        std::fs::write(dir.join("memory.jsonl"), "{\"fact\":\"a\"}\n").unwrap();
+
+        app.apply_event(UiEvent::RecallChanged);
+
+        assert_eq!(app.recall.journal, 1, "the journal entry is counted");
+        assert_eq!(app.recall.memory.facts, 1, "the fact is counted");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Reasoning must reach the transcript: everything streamed except tool

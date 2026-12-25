@@ -1,6 +1,11 @@
 //! The durable stores behind the side panel's Recall section: how much the
-//! journal and memory hold, read once per turn rather than once per frame — and
-//! the wipe that empties them (`/forget`).
+//! journal and memory hold — and the wipe that empties them (`/forget`).
+//!
+//! Read at startup, at each turn boundary, and whenever the worker reports a
+//! durable write (`UiEvent::RecallChanged`), so a fact stored mid-turn is on the
+//! panel while the turn is still running. Never per frame: the stores change on
+//! disk, not on a timer, and re-statting two files sixty times a second would be
+//! work with nothing to show for it.
 
 use std::path::Path;
 

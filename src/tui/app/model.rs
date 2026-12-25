@@ -51,6 +51,15 @@ pub enum UiEvent {
     /// message list. The UI cannot derive this: tool results, the system
     /// prompt and tool schemas never stream through it as deltas.
     ContextUsage { tokens: usize },
+    /// A durable store changed on disk: `remember` stored a fact, or `journal`
+    /// appended an entry.
+    ///
+    /// A signal rather than a payload — it carries no counts, because the UI
+    /// recomputes them with `recall::read`. Sending numbers from the worker
+    /// would mean two places decide what a "fact" is, and the panel could then
+    /// disagree with the prompt it claims to describe. The worker announces the
+    /// write it just made; the UI goes and looks.
+    RecallChanged,
     /// Active model configuration changed; the bool is the freshly resolved
     /// image-support flag (probe-aware, resolved worker-side).
     ModelChanged(ModelConfig, bool, usize),

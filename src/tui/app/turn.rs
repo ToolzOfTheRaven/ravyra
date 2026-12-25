@@ -25,10 +25,10 @@ impl App {
         self.compacting = false;
         self.compaction_started = None;
         self.git_branch = detect_git_branch(&self.workdir);
-        // Refreshed here rather than per frame, and at the turn boundary so the
-        // Recall section reports what this turn's prompt was actually built from.
-        // A memory written mid-turn shows up on the next one, which is the same
-        // moment it starts affecting the conversation.
+        // Refreshed at the turn boundary as well as on every durable write
+        // (`UiEvent::RecallChanged`), so a store changed outside a tool call —
+        // a hand-trimmed file, another window — is still picked up even when no
+        // event announced it.
         self.recall = recall::read(&self.home);
     }
 
