@@ -72,12 +72,13 @@ pub struct AssistantTurn {
     /// Scoville's typed usage report for this call, when the provider reported
     /// one (0.2.0's `StreamEvent::ContextUsage`).
     ///
-    /// Carried alongside `prompt_tokens` rather than replacing it: scoville's
-    /// parser recognizes only `prompt_tokens` and
-    /// `prompt_tokens_details.cached_tokens`, so on an Ollama-shaped server
-    /// (`prompt_eval_count`) this stays `None` while the raw arm still reports.
-    /// `usage.input_tokens()` is the window-occupying count with cache hits
-    /// added back, which is the number a context gauge wants.
+    /// Carried alongside `prompt_tokens` rather than replacing it: scoville
+    /// 0.2.2's parser reads the same token-spelling chains (Ollama's
+    /// `prompt_eval_count`, Anthropic-style `input_tokens`, …), but Ravyra's
+    /// raw arm stays as a second reader — it knows one more spelling
+    /// (`input_token_count`) and rejects zero counts. `usage.input_tokens()`
+    /// is the window-occupying count with cache hits added back, which is the
+    /// number a context gauge wants.
     pub usage: Option<Usage>,
 }
 
@@ -328,23 +329,21 @@ impl LlmClient {
                         full.push_str(&delta);
                     }
                     // M11: scoville hands over the *raw* usage object here, so
-                    // Ravyra's own `parse_prompt_tokens` reads it — that rule
-                    // knows five spellings (`input_tokens`,
-                    // `prompt_eval_count`, …) where scoville's narrower one
-                    // knows only `prompt_tokens`. Ollama-shaped servers would
-                    // otherwise report nothing and the estimator would fall
-                    // back to guessing.
+                    // Ravyra's own `parse_prompt_tokens` reads it. Since 0.2.2
+                    // scoville's typed parser knows the same preference chains
+                    // (Ollama's `prompt_eval_count`, Anthropic-style
+                    // `input_tokens`, …), but this arm stays as a second
+                    // reader: it knows one more spelling (`input_token_count`)
+                    // and skips zero counts. 0.2.2 also filters trailing
+                    // `"usage": null` chunks upstream, so no null ever lands here.
                     StreamEvent::Metadata { value } => {
                         prompt_tokens =
                             crate::tokens::parse_prompt_tokens(&value).or(prompt_tokens);
                     }
                     // 0.2.0: the typed counterpart of the raw `Metadata` above.
-                    // Kept *in addition to* it, not instead: scoville's usage
-                    // parser recognizes only `prompt_tokens` and
-                    // `prompt_tokens_details.cached_tokens`, while Ravyra's knows
-                    // five spellings (`prompt_eval_count`, `input_tokens`, …).
-                    // Dropping the raw arm would silently blind the estimator on
-                    // every Ollama-shaped server. Last report wins.
+                    // Kept *in addition to* it, not instead: this one carries the
+                    // cache buckets and normalizes them into `input_tokens()`,
+                    // which the raw arm cannot express. Last report wins.
                     StreamEvent::ContextUsage { usage: report, .. } => {
                         usage = Some(report);
                     }
