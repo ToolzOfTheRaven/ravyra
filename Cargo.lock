@@ -3851,9 +3851,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scoville"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d968206d6d8627b26485ed2b7e3b9ef70d78a1a363626a5451ae07b3b92c53cf"
+checksum = "b8ee7cb87c938a2ed143ddbcaeb4b9f5d8d2cf6845214d6c6c6a1eb5a3b022d4"
 dependencies = [
  "scoville-application",
  "scoville-domain",
@@ -3863,9 +3863,9 @@ dependencies = [
 
 [[package]]
 name = "scoville-application"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aadf5f0e4503628a2bdb7202ef1e7a48bf397c0fe9a91d6656e9551267c689a"
+checksum = "3e19e84832386d58e377179741b6784cba594992f1bde7011b6200ddf8ded8ae"
 dependencies = [
  "scoville-domain",
  "serde",
@@ -3873,9 +3873,9 @@ dependencies = [
 
 [[package]]
 name = "scoville-domain"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9418f4ea2af339573fe2bfd387d67be1f070725cd7bc48ac1534e605d49a964"
+checksum = "fd80e896daf79ea3b4dd9e3b182b247f845485f5de0641a8bd1dc25318f6e134"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -3886,9 +3886,9 @@ dependencies = [
 
 [[package]]
 name = "scoville-infrastructure"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7967cc4364140d2e3accb4f4b40f8e8d0f7e73e6728498bc0841a37545546c4c"
+checksum = "d27d5824166891580fc905e8acd620d05a2a65ce71e7e79b16227b84bcd0ece4"
 dependencies = [
  "async-stream",
  "async-trait",

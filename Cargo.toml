@@ -23,7 +23,14 @@ futures-util = "0.3"
 # application / infrastructure) behind an unchanged facade, and adds
 # `StreamEvent::ContextUsage` — typed token usage plus the harness-supplied
 # context window — which is what the session's context gauge reads from now.
-scoville = { version = "0.2.1", features = ["streaming", "local"] }
+#
+# 0.2.2 hardens that usage path: trailing `"usage": null` chunks no longer
+# clobber a captured report, `parse_usage` recognizes non-OpenAI spellings
+# (Ollama's `prompt_eval_count`, Anthropic-style `input_tokens`, vLLM's
+# `prompt_eval_length`) into the typed `ContextUsage`, and a strict endpoint
+# that 400s on the injected `stream_options` gets one transparent retry
+# without the field (usage goes blind on that stream only).
+scoville = { version = "0.2.2", features = ["streaming", "local"] }
 ratatui = "0.29"
 crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
