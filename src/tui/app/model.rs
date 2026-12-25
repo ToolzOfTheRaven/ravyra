@@ -2,6 +2,7 @@
 
 use crate::models::ModelConfig;
 use crate::session::Session;
+use crate::settings::Settings;
 use crate::tui::chrome::glyphs;
 use scoville::types::ModelInfo;
 use std::time::Instant;
@@ -181,6 +182,9 @@ pub enum InputAction {
     SetModel(ModelConfig),
     /// Turn planning mode on/off in the agent worker.
     SetPlanMode(bool),
+    /// Apply new durable settings (the `/dampen` toggle); forwarded to the
+    /// worker, which re-seeds its system message.
+    SetSettings(Settings),
     ListModels,
     /// Probe the endpoint and the local backends (`/doctor`).
     ///
