@@ -5,11 +5,12 @@ use crate::tui::chrome::theme;
 use crate::tui::dialogs::settings;
 
 use super::model::{InputAction, TranscriptItem};
-use super::App;
+use super::{recall, App};
 /// Local slash commands shown in the palette (§7).
 pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show the key & command help"),
     ("/clear", "wipe the transcript"),
+    ("/forget", "clear the journal and memory stores"),
     ("/models", "pick a model from the local endpoint's list"),
     (
         "/customprovider",
@@ -34,6 +35,7 @@ Type `/` and press Tab to complete a command.
 | --- | --- |
 | `/help` | this page |
 | `/clear` | wipe the transcript |
+| `/forget` | clear the journal and memory stores |
 | `/models` | pick a model from the endpoint's list |
 | `/customprovider` | endpoint form: url, key, style, vision |
 | `/persona` | your profile and ravyra's persona |
@@ -84,7 +86,11 @@ Each turn keeps its **own** thinking box, so a long session reads as a stack of 
 | `~/.ravyra/settings.yaml` | theme and settings |
 | `~/.ravyra/persona.yaml` | your profile and ravyra's persona |
 | `~/.ravyra/sessions/` | transcripts, tagged by working directory |
-| `PLAN.md` | the plan `/plan on` re-reads every turn |"#;
+| `PLAN.md` | the plan `/plan on` re-reads every turn |
+| `~/.ravyra/journal.md` | ravyra's own journal |
+| `~/.ravyra/memory.jsonl` | stored facts and episodes |
+
+`/forget` deletes the last two outright — no trash, no undo. The running session keeps what its prompt was already built from; a new session starts empty."#;
 
 /// Case-insensitive subsequence match for the palette (§7 fuzzy match).
 pub(super) fn fuzzy_match(query: &str, candidate: &str) -> bool {
@@ -296,8 +302,89 @@ impl App {
                 ));
                 Some(InputAction::ListModels)
             }
+            "/forget" => {
+                // Recall is the only thing here that outlives the session, and
+                // deleting it has no undo — so the store has to be named. A bare
+                // `/forget` reports what is held instead of guessing, because
+                // picking a file to remove on the user's behalf is how data dies.
+                match recall::Target::parse(arg) {
+                    // No target: report what is held. Nothing is removed, because
+                    // picking a file to delete on the user's behalf is how data
+                    // dies — the store has to be named.
+                    None if arg.is_empty() => {
+                        let held = recall::read(&self.home);
+                        self.transcript.push(TranscriptItem::Note(format!(
+                            "recall holds {} · {} · {}.\n\
+                             usage: /forget journal | /forget memory | /forget all",
+                            count_phrase(held.journal, "journal entry", "journal entries"),
+                            count_phrase(held.memory.facts, "fact", "facts"),
+                            count_phrase(held.memory.episodes, "episode", "episodes"),
+                        )));
+                    }
+                    // A target that names no store is an error, not a report:
+                    // `/forget everything` was meant as a wipe, and answering it
+                    // with a count would look like it worked.
+                    None => self.transcript.push(TranscriptItem::Error(format!(
+                        "usage: /forget {{journal|memory|all}} — got '{arg}'"
+                    ))),
+                    Some(target) => match recall::clear(&self.home, target) {
+                        Ok(cleared) => {
+                            // The panel is read at the turn boundary, so it would
+                            // keep showing the pre-clear figures until the next
+                            // message. Re-read here: a count for entries that no
+                            // longer exist is a small lie on screen.
+                            self.recall = recall::read(&self.home);
+                            self.transcript.push(TranscriptItem::Note(format!(
+                                "{}\n\
+                                 The running session keeps what its prompt was already \
+                                 built from; a new session starts empty.",
+                                cleared_text(&cleared),
+                            )));
+                        }
+                        Err(error) => self.transcript.push(TranscriptItem::Error(format!(
+                            "could not clear recall: {error}"
+                        ))),
+                    },
+                }
+                Some(InputAction::None)
+            }
             _ => None,
         }
+    }
+}
+
+/// "1 fact" / "3 facts": a readout should read as English, not as a format.
+fn count_phrase(count: usize, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("{count} {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+/// What a cleared set of stores held, in words.
+///
+/// "Cleared 0 entries" is true and useless, so a wipe that found nothing says so
+/// plainly instead of counting zero things.
+fn cleared_text(cleared: &recall::RecallCounts) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if cleared.journal > 0 {
+        parts.push(count_phrase(
+            cleared.journal,
+            "journal entry",
+            "journal entries",
+        ));
+    }
+    if cleared.memory.facts > 0 {
+        parts.push(count_phrase(cleared.memory.facts, "fact", "facts"));
+    }
+    if cleared.memory.episodes > 0 {
+        parts.push(count_phrase(cleared.memory.episodes, "episode", "episodes"));
+    }
+    if parts.is_empty() {
+        "recall was already empty".to_string()
+    } else {
+        format!("cleared {}", parts.join(", "))
     }
 }
 
@@ -631,6 +718,127 @@ mod tests {
         match app.transcript.last() {
             Some(TranscriptItem::Note(note)) => {
                 assert!(note.contains("probing"), "note: {note}");
+            }
+            _other => panic!("expected a note, got something else"),
+        }
+    }
+
+    /// An app whose home is `dir`, for the tests that seed files first.
+    fn forget_app(dir: PathBuf) -> App {
+        App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            crate::models::ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            dir,
+            None,
+        )
+    }
+
+    /// A bare `/forget` reports what is stored and deletes nothing: the word
+    /// names no store, and guessing which file to remove is how data is lost.
+    #[test]
+    fn a_bare_forget_reports_the_stores_and_deletes_nothing() {
+        let dir = temp_home("forget-report");
+        crate::journal::append(&dir, "## Today\nA thought.").unwrap();
+        std::fs::write(dir.join("memory.jsonl"), "{\"fact\":\"a\"}\n").unwrap();
+        let mut app = forget_app(dir.clone());
+
+        assert!(matches!(
+            app.run_command("/forget"),
+            Some(InputAction::None)
+        ));
+        match app.transcript.last() {
+            Some(TranscriptItem::Note(note)) => {
+                assert!(note.contains("1 journal entry"), "{note}");
+                assert!(note.contains("1 fact"), "{note}");
+                assert!(note.contains("/forget all"), "{note}");
+            }
+            _other => panic!("expected a note, got something else"),
+        }
+        assert!(dir.join("journal.md").exists(), "nothing was deleted");
+        assert!(dir.join("memory.jsonl").exists(), "nothing was deleted");
+    }
+
+    /// `/forget all` empties both stores, says what it held, and refreshes the
+    /// panel — the figure on screen must not still claim entries that are gone.
+    #[test]
+    fn forget_all_empties_both_stores_and_refreshes_the_panel() {
+        let dir = temp_home("forget-all");
+        crate::journal::append(&dir, "## Today\nA thought.").unwrap();
+        std::fs::write(
+            dir.join("memory.jsonl"),
+            "{\"fact\":\"a\"}\n{\"kind\":\"episode\",\"summary\":\"b\"}\n",
+        )
+        .unwrap();
+        let mut app = forget_app(dir.clone());
+
+        assert!(matches!(
+            app.run_command("/forget all"),
+            Some(InputAction::None)
+        ));
+        match app.transcript.last() {
+            Some(TranscriptItem::Note(note)) => {
+                assert!(note.contains("1 journal entry"), "{note}");
+                assert!(note.contains("1 fact"), "{note}");
+                assert!(note.contains("1 episode"), "{note}");
+            }
+            _other => panic!("expected a note, got something else"),
+        }
+        assert!(!dir.join("journal.md").exists(), "journal is gone");
+        assert!(!dir.join("memory.jsonl").exists(), "memory is gone");
+        assert_eq!(app.recall.journal, 0, "the panel stops claiming entries");
+        assert_eq!(app.recall.memory.facts, 0);
+    }
+
+    /// Naming one store clears only that one.
+    #[test]
+    fn forget_journal_leaves_memory_alone() {
+        let dir = temp_home("forget-journal");
+        crate::journal::append(&dir, "## Today\nA thought.").unwrap();
+        std::fs::write(dir.join("memory.jsonl"), "{\"fact\":\"a\"}\n").unwrap();
+        let mut app = forget_app(dir.clone());
+
+        app.run_command("/forget journal");
+
+        assert!(!dir.join("journal.md").exists(), "journal is gone");
+        assert!(dir.join("memory.jsonl").exists(), "memory survived");
+        assert_eq!(app.recall.memory.facts, 1);
+    }
+
+    /// An unknown target is a usage error, and it must not fall back to clearing
+    /// everything — the destructive reading of a typo is the worst one.
+    #[test]
+    fn forget_with_an_unknown_target_is_a_usage_error() {
+        let dir = temp_home("forget-bad");
+        crate::journal::append(&dir, "## Today\nA thought.").unwrap();
+        let mut app = forget_app(dir.clone());
+
+        assert!(matches!(
+            app.run_command("/forget everything"),
+            Some(InputAction::None)
+        ));
+        match app.transcript.last() {
+            Some(TranscriptItem::Error(error)) => {
+                assert!(error.contains("usage: /forget"), "{error}");
+            }
+            _other => panic!("expected a usage error, got something else"),
+        }
+        assert!(dir.join("journal.md").exists(), "nothing was deleted");
+    }
+
+    /// A first-run session has nothing stored. Clearing it is still a success,
+    /// and says so plainly instead of claiming zero things were removed.
+    #[test]
+    fn forgetting_an_empty_recall_reports_that_it_was_already_empty() {
+        let dir = temp_home("forget-empty");
+        let mut app = forget_app(dir.clone());
+
+        app.run_command("/forget all");
+
+        match app.transcript.last() {
+            Some(TranscriptItem::Note(note)) => {
+                assert!(note.contains("already empty"), "{note}");
             }
             _other => panic!("expected a note, got something else"),
         }
