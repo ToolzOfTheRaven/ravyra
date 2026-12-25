@@ -16,7 +16,8 @@ use crate::tools::ToolContext;
 use crate::tui::app::UiEvent;
 
 use super::loop_guard::{
-    looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES, MAX_UNPARSABLE_TOOL_CALLS,
+    looks_incomplete_reply, LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES,
+    MAX_UNPARSABLE_TOOL_BLOCKS, MAX_UNPARSABLE_TOOL_CALLS,
 };
 use super::vision::tool_result_message;
 
@@ -92,15 +93,27 @@ pub(crate) async fn conversation_loop(
                     "assistant",
                     &crate::llm::text_without_thinking(&turn.content),
                 )?;
-                if unparsable_tool_calls > MAX_UNPARSABLE_TOOL_CALLS {
+                // The turn survives this: ending it here discards every tool
+                // result already earned, over a formatting mistake.
+                if unparsable_tool_calls > MAX_UNPARSABLE_TOOL_BLOCKS {
                     anyhow::bail!(
                         "model emitted an unparsable tool call after multiple retries ({reason})"
                     );
                 }
-                let note = format!(
-                    "SYSTEM_NOTE: Your previous tool call did not run. {reason} Resend it as \
-                     a single valid tool block, or answer the user directly."
-                );
+                // Past the retry budget, asking for a resend again is not a
+                // correction, it is a loop. Name the count, offer the way out.
+                let note = if unparsable_tool_calls > MAX_UNPARSABLE_TOOL_CALLS {
+                    format!(
+                        "SYSTEM_NOTE: Your tool block has failed to parse \
+                         {unparsable_tool_calls} times now. {reason} Do not resend the same \
+                         block. Write it differently, or answer the user directly."
+                    )
+                } else {
+                    format!(
+                        "SYSTEM_NOTE: Your previous tool call did not run. {reason} Resend it \
+                         as a single valid tool block, or answer the user directly."
+                    )
+                };
                 session.push_message(json!({
                     "role": "user",
                     "content": note

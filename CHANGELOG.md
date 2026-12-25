@@ -8,6 +8,13 @@ All notable changes to ravyra. The format follows
 
 ### Fixed
 
+- **A rejected tool call no longer ends the turn.** Three unparsable tool blocks
+  used to stop the turn outright — an error event in the worker, `anyhow::bail!` in
+  one-shot mode — discarding every tool result the model had already earned over a
+  formatting mistake. The turn now keeps going: past the retry budget the note stops
+  asking for a resend and instead names how many times the block failed and offers
+  the way out. A hard ceiling (`MAX_UNPARSABLE_TOOL_BLOCKS`) still ends it, because
+  this path runs no tool call and `LoopGuard` never sees it.
 - **A rejected tool call now says *why* it was rejected.** The retry note used to
   read "resend a valid tool block", which is useless advice when the JSON parsed
   fine and only the tool *name* was unknown — the model resent the identical
