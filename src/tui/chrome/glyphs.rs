@@ -105,6 +105,12 @@ pub fn err() -> &'static str {
     pick("✗", "x")
 }
 
+/// Caution glyph for a warning block. The ASCII fallback stays shouty rather
+/// than collapsing to a bare `!`, which reads as punctuation mid-sentence.
+pub fn warning() -> &'static str {
+    pick("⚠", "[!]")
+}
+
 /// Cancelled-turn glyph.
 pub fn cancelled() -> &'static str {
     pick("⏹", "[x]")
