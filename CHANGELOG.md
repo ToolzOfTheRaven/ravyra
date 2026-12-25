@@ -1,0 +1,81 @@
+# Changelog
+
+All notable changes to ravyra. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[SemVer](https://semver.org/).
+
+## [0.1.9] — 2026-12-25
+
+The release that stops asking you to build it.
+
+### Added
+
+- **One-line install.** `install.sh` resolves the newest release, picks the
+  asset for your platform, verifies it against the published `.sha256`, and
+  moves it into `~/.local/bin` — no sudo, no cargo, no package manager.
+  It appends that directory to your shell rc only when it is not already on
+  `PATH`, and leaves the file alone when it already mentions `.local/bin`, so
+  re-running never stacks duplicates.
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/ToolzOfTheRaven/ravyra/main/install.sh | sh
+  ```
+
+- **`ravyra update` — self-update.** Downloads the newest release, verifies it,
+  renames it over the binary you are running, and starts over as the new
+  version. Arguments after `update` are forwarded, so `ravyra update --base-url …`
+  keeps working across the swap. Says so and exits when you are already current.
+
+  The swap is a **rename**, never a write: Linux refuses to open a running
+  executable for writing (`ETXTBSY`), so renaming over the path is the only way
+  to replace the binary of a live process — and it keeps the swap atomic.
+
+  This is also the one command that talks to `github.com` directly instead of
+  through Tor. Bootstrapping a circuit to ask for a version number is slow, and
+  GitHub rate-limits Tor exits; the payload is checksum-verified either way.
+
+- **Context window tagged onto every request.** The harness now declares the
+  window it believes it has from all three entry points (TUI startup, worker
+  model switch, one-shot), so scoville echoes it back on `StreamEvent::ContextUsage`
+  and remaining context can be gauged without re-deriving it. A model switch
+  re-tags rather than carrying the previous model's number. Absurd windows clamp
+  at `u32::MAX` instead of wrapping — `u32::MAX + 1` truncates to `0`, which
+  would report a context that is already full.
+
+- **`Done` reports why it stopped.** `finish_reason` warns on `Length` and
+  `ContentFilter` endings instead of a silent truncation, and its usage fills in
+  when `ContextUsage` never fired.
+
+### Changed
+
+- **scoville 0.1.9 → 0.2.2.** 0.2.0 splits scoville into a domain / application /
+  infrastructure workspace behind an unchanged facade; 0.2.1 and 0.2.2 harden the
+  streaming usage path this harness reads from.
+- **The hand-rolled `/models` JSON parser is retired.** `ModelInfo::from_list_entry`
+  resolves the context window from a preference chain (`max_model_len`,
+  `context_length`, `n_ctx`, …, rejecting zeros), so the picker now reads a typed
+  field and shows each model's published output ceiling.
+- **Token counting survives non-OpenAI spellings.** `prompt_eval_count` (Ollama),
+  `input_tokens` (Anthropic-style) and `prompt_eval_length` (vLLM) are recognised,
+  and a server emitting `prompt_tokens: 0` next to its real count under another
+  name no longer blinds the estimator — unusable counts are skipped rather than
+  ending the search.
+- **Every turn is capped at the room left in the window** after compaction's
+  reserve (floor 256), so a long reply cannot overshoot mid-stream.
+- **`/doctor`'s backend sweep** is `discover_local_ready()`'s filtered list, and
+  the quiet count is derived from `LocalBackend::all()`, so a probe that never
+  completed still counts as down rather than vanishing.
+
+### Fixed
+
+- Trailing `"usage": null` chunks no longer clobber a captured usage report.
+- A strict endpoint that 400s on the injected `stream_options` gets one
+  transparent retry without the field.
+
+### Notes
+
+- 877 tests pass, 7 ignored; `fmt` and `clippy` clean; release build green.
+- Releases currently carry an `x86_64-linux` binary. The installer and updater
+  detect your platform and say so plainly when there is no build for it.
+
+[0.1.9]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.1.9
