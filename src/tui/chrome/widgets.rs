@@ -145,6 +145,33 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
         return;
     }
 
+    let max = inner.height as usize;
+    let mut lines = panel_lines(info, inner, false);
+    // Too long to show in full: rebuild without the rows that describe the
+    // session's surroundings rather than its state. Truncating positionally
+    // would cut whatever sits at the bottom, and that is exactly where the
+    // diagnostics land once Tor has something to report. A stuck circuit is the
+    // one row here that must not be the one that vanishes.
+    if lines.len() > max {
+        let compact = panel_lines(info, inner, true);
+        if compact.len() < lines.len() {
+            lines = compact;
+        }
+    }
+    if lines.len() > max {
+        lines.truncate(max);
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Build the panel's rows, in the order they read.
+///
+/// `compact` omits the rows that say what the session's surroundings are: the
+/// model's capabilities, the static facts about the Tor route. Every row that
+/// answers "is this working right now" stays, because those are the ones worth a
+/// scarce line, and dropping the surroundings first is what keeps a diagnostic
+/// on screen when the panel runs out of room.
+fn panel_lines(info: &SidePanelInfo, inner: Rect, compact: bool) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let label = |s: &str| Span::styled(s.to_string(), theme::tool_text());
     let value = |s: String| Span::styled(s, theme::body_text());
@@ -158,19 +185,28 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
             inner.width.saturating_sub(6) as usize,
         )),
     ]));
-    lines.push(Line::from(vec![
-        label("think: "),
-        value(info.thinking.to_string()),
-    ]));
-    lines.push(Line::from(vec![
-        label("image: "),
-        value(info.vision.to_string()),
-    ]));
+    // Capabilities, not state: the name is what identifies the session, but how
+    // it thinks and whether it sees images are fixed for the whole run and can
+    // wait for room.
+    if !compact {
+        lines.push(Line::from(vec![
+            label("think: "),
+            value(info.thinking.to_string()),
+        ]));
+        lines.push(Line::from(vec![
+            label("image: "),
+            value(info.vision.to_string()),
+        ]));
+    }
     // The one line that answers "is it generating, or is it wedged?". Only
     // drawn once measured, matching the panel's rule for every other line that
-    // would otherwise advertise machinery the session has not used.
-    if let Some(rate) = info.tokens_per_sec {
-        lines.push(Line::from(vec![label("speed: "), value(rate.to_string())]));
+    // would otherwise advertise machinery the session has not used. Droppable
+    // anyway: it is a rate, and a rate is the least actionable thing on the panel
+    // when the room is short.
+    if !compact {
+        if let Some(rate) = info.tokens_per_sec {
+            lines.push(Line::from(vec![label("speed: "), value(rate.to_string())]));
+        }
     }
     lines.push(Line::from(""));
 
@@ -283,27 +319,34 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
                 ]));
             }
         }
-        lines.push(Line::from(vec![
-            label("net: "),
-            dim("embedded Arti Tor".to_string()),
-        ]));
-        lines.push(Line::from(vec![
-            label("route: "),
-            dim("per-stream circuit".to_string()),
-        ]));
-        lines.push(Line::from(vec![
-            label("reqs: "),
-            value(info.tor_requests.to_string()),
-        ]));
-        // Only worth a line once something actually rotated: a permanent "0"
-        // would advertise retry machinery that is simply unused.
-        if info.tor_rotations > 0 {
+        // The route's description and its tally: true, useful, and fixed for the
+        // whole run. `state`, `boot` and `stuck` above are the rows that say
+        // whether the connection is working, so those stay and these go first.
+        if !compact {
             lines.push(Line::from(vec![
-                label("rotations: "),
-                value(info.tor_rotations.to_string()),
+                label("net: "),
+                dim("embedded Arti Tor".to_string()),
             ]));
+            lines.push(Line::from(vec![
+                label("route: "),
+                dim("per-stream circuit".to_string()),
+            ]));
+            lines.push(Line::from(vec![
+                label("reqs: "),
+                value(info.tor_requests.to_string()),
+            ]));
+            // Only worth a line once something actually rotated: a permanent "0"
+            // would advertise retry machinery that is simply unused.
+            if info.tor_rotations > 0 {
+                lines.push(Line::from(vec![
+                    label("rotations: "),
+                    value(info.tor_rotations.to_string()),
+                ]));
+            }
         }
-        if !info.tor_last_action.is_empty() {
+        // What the last request did: history, not state. `stuck` above already
+        // carries the live failure, so these are the first rows to give up room.
+        if !compact && !info.tor_last_action.is_empty() {
             lines.push(Line::from(vec![
                 label("last: "),
                 value(truncate_chars(
@@ -312,7 +355,7 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
                 )),
             ]));
         }
-        if !info.tor_last_target.is_empty() {
+        if !compact && !info.tor_last_target.is_empty() {
             lines.push(Line::from(vec![
                 label("target: "),
                 dim(truncate_chars(
@@ -321,7 +364,7 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
                 )),
             ]));
         }
-        if !info.tor_last_result.is_empty() {
+        if !compact && !info.tor_last_result.is_empty() {
             let rstyle = if info.tor_last_result.starts_with("error") {
                 theme::error_text()
             } else {
@@ -337,12 +380,7 @@ pub fn draw_side_panel(frame: &mut Frame, area: Rect, info: &SidePanelInfo) {
         }
     }
 
-    // Trim to available height.
-    let max = inner.height as usize;
-    if lines.len() > max {
-        lines.truncate(max);
-    }
-    frame.render_widget(Paragraph::new(lines), inner);
+    lines
 }
 
 /// Draw the chat history as a scrollable, bordered viewport.
@@ -1046,6 +1084,108 @@ mod tests {
             context < recall && recall < tor,
             "expected Context < Recall < Tor route: {text}"
         );
+    }
+
+    /// Render the panel into an area of exactly `width` x `height` and return the
+    /// text. The panel's own rect decides how much fits, so the area is passed
+    /// directly rather than inferred from a terminal size.
+    fn panel_at(info: &SidePanelInfo, width: u16, height: u16) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        terminal
+            .draw(|frame| draw_side_panel(frame, frame.area(), info))
+            .expect("draw side panel");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    }
+
+    /// The busiest panel there is: every optional row present.
+    fn crowded_info<'a>(live: &'a LiveTorInfo) -> SidePanelInfo<'a> {
+        let mut info: SidePanelInfo<'a> = sample_info(false);
+        info.tokens_per_sec = Some("42.3 tok/s");
+        info.tor_live = Some(live);
+        info.tor_rotations = 2;
+        info.tor_last_action = "fetch";
+        info.tor_last_target = "https://example.org/page";
+        info.tor_last_result = "error: timeout";
+        info.journal_entries = 3;
+        info.memory = crate::memory::Counts {
+            facts: 3,
+            episodes: 0,
+        };
+        info
+    }
+
+    /// The panel truncated positionally, so the rows lost first were the ones at
+    /// the bottom. Once Arti reports a blockage the diagnostic *is* at the bottom:
+    /// on an 80x24 terminal the panel's rect is 20 rows, leaving 18 inner rows
+    /// against a 27-line list, so the one line explaining why the network was dead
+    /// was the line that disappeared.
+    #[test]
+    fn a_stuck_circuit_survives_when_the_panel_is_out_of_room() {
+        let live = LiveTorInfo {
+            progress_frac: 0.3,
+            ready: false,
+            blocked: "no directory mirrors reachable".to_string(),
+        };
+        let info = crowded_info(&live);
+        let text = panel_at(&info, 80, 20);
+        assert!(
+            text.contains("stuck:"),
+            "blockage report was dropped: {text}"
+        );
+        assert!(
+            text.contains("boot:"),
+            "bootstrap progress was dropped: {text}"
+        );
+        assert!(text.contains("state:"), "tor state was dropped: {text}");
+        assert!(
+            text.contains("Recall"),
+            "recall section was dropped: {text}"
+        );
+        // The surroundings are what give up their rows instead.
+        assert!(
+            !text.contains("per-stream circuit"),
+            "a static row outlived the diagnostic: {text}"
+        );
+        assert!(
+            !text.contains("think:"),
+            "capabilities survived over state: {text}"
+        );
+    }
+
+    /// Compaction is a fallback for a short panel, not a permanent reduced mode:
+    /// with room to spare every row comes back, diagnostics included.
+    #[test]
+    fn a_panel_with_room_shows_every_row() {
+        let live = LiveTorInfo {
+            progress_frac: 0.3,
+            ready: false,
+            blocked: String::new(),
+        };
+        let info = crowded_info(&live);
+        let text = panel_at(&info, 80, 40);
+        for label in [
+            "think:",
+            "image:",
+            "speed:",
+            "Recall",
+            "state:",
+            "net:",
+            "route:",
+            "reqs:",
+            "rotations:",
+            "last:",
+            "target:",
+            "result:",
+        ] {
+            assert!(text.contains(label), "tall panel lost {label:?}: {text}");
+        }
     }
 
     #[test]
