@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use super::{
-    kill_process_group, read_bounded_output, truncate_output, ToolContext, MAX_RAW_OUTPUT_BYTES,
+    compose_prompt_output, kill_process_group, read_bounded_output, truncate_output, ToolContext,
+    MAX_RAW_OUTPUT_BYTES,
 };
 
 /// Lines of job output shown per poll/list entry.
@@ -105,7 +106,7 @@ fn prune_jobs(ctx: &mut ToolContext) -> Result<Value> {
 fn job_status(job: &mut super::JobRecord) -> (bool, Option<i32>) {
     match job.child.try_wait() {
         Ok(None) => (true, None),
-        Ok(Some(status)) => (false, status.code()),
+        Ok(Some(status)) => (false, super::observed_exit_code(&status)),
         Err(_) => (false, None), // already reaped or vanished
     }
 }
@@ -138,10 +139,10 @@ fn tail_output(path: &std::path::Path) -> JobOutput {
         let hidden = lines.len() - OUTPUT_TAIL_LINES;
         format!("[... {hidden} earlier lines omitted ...]\n{tail}")
     };
-    // The cap marker is prepended rather than left where the byte reader put it:
-    // a huge output usually still has more than `OUTPUT_TAIL_LINES` lines, so a
-    // mid-file marker would be windowed away and the observation would look
-    // complete while silently missing gigabytes.
+    // The cap marker is prepended here rather than left to the byte reader,
+    // which stamps none (Review N6): a huge output usually still has more than
+    // `OUTPUT_TAIL_LINES` lines, so any mid-file marker would be windowed away
+    // and the observation would look complete while silently missing gigabytes.
     if capped {
         text = format!(
             "[... output capped at {} MiB of {} bytes total, middle skipped ...]\n{text}",
@@ -149,6 +150,9 @@ fn tail_output(path: &std::path::Path) -> JobOutput {
             total_bytes
         );
     }
+    // M5: the same prompt-side ceiling as `bash`, so a `jobs poll` cannot ship
+    // 8 MiB into the transcript either.
+    let (text, _) = compose_prompt_output(&text, &[], "");
     JobOutput {
         text,
         capped,

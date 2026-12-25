@@ -82,8 +82,7 @@ impl Platform {
 /// runs on every update, and a probe process per candidate is wasteful.
 fn command_exists(name: &str) -> bool {
     match std::env::var("PATH") {
-        Ok(path) => std::env::split_paths(&path)
-            .any(|dir| dir.join(name).is_file()),
+        Ok(path) => std::env::split_paths(&path).any(|dir| dir.join(name).is_file()),
         Err(_) => false,
     }
 }
@@ -127,9 +126,9 @@ impl Fetcher {
                 "the downloader exited with {} for {url}",
                 status.code().unwrap_or(-1)
             ),
-            Err(err) => Err(anyhow!(err)).with_context(|| {
-                format!("could not run the downloader for {url}")
-            }),
+            Err(err) => {
+                Err(anyhow!(err)).with_context(|| format!("could not run the downloader for {url}"))
+            }
         }
     }
 }
@@ -189,7 +188,10 @@ fn download_url(repo: &str, tag: &str, asset: &str) -> String {
 pub fn resolve_latest_tag(repo: &str) -> Result<String> {
     let latest = format!("https://github.com/{repo}/releases/latest");
 
-    if let Some(tag) = redirect_location(&latest).as_deref().and_then(tag_from_redirect) {
+    if let Some(tag) = redirect_location(&latest)
+        .as_deref()
+        .and_then(tag_from_redirect)
+    {
         return Ok(tag);
     }
 
@@ -199,8 +201,7 @@ pub fn resolve_latest_tag(repo: &str) -> Result<String> {
         format!("could not reach {latest} — pin a version with `ravyra update --version TAG`")
     })?;
 
-    let text =
-        std::fs::read_to_string(&json).context("reading the release metadata")?;
+    let text = std::fs::read_to_string(&json).context("reading the release metadata")?;
     let value: serde_json::Value =
         serde_json::from_str(&text).context("parsing the release metadata")?;
 
@@ -214,8 +215,7 @@ pub fn resolve_latest_tag(repo: &str) -> Result<String> {
 /// A scratch directory for this run, cleaned up when we are done with it.
 fn staging_dir() -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("ravyra-update-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 
@@ -257,7 +257,10 @@ fn sha256_of(path: &Path) -> Result<Option<String>> {
 /// The hash the release published for `asset`, if it published one.
 fn published_checksum(url: &str, staging: &Path) -> Result<Option<String>> {
     let sidecar = staging.join("asset.sha256");
-    if fetcher()?.download(&format!("{url}.sha256"), &sidecar).is_err() {
+    if fetcher()?
+        .download(&format!("{url}.sha256"), &sidecar)
+        .is_err()
+    {
         return Ok(None);
     }
 
@@ -292,7 +295,10 @@ fn verify(asset: &Path, url: &str, staging: &Path) -> Result<()> {
         bail!(
             "checksum mismatch for {}\n       want {want}\n       got  {actual}\n       \
              refusing to install a binary that does not match its release",
-            asset.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            asset
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
         );
     }
 
@@ -323,14 +329,12 @@ fn replace_binary(target: &Path, staged: &Path) -> Result<()> {
         // keep the *final* step a rename, so replacing the binary is still
         // atomic rather than a half-written file at the target path.
         Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
-            std::fs::copy(staged, &sibling).with_context(|| {
-                format!("copying the download beside {}", target.display())
-            })?;
+            std::fs::copy(staged, &sibling)
+                .with_context(|| format!("copying the download beside {}", target.display()))?;
         }
         Err(err) => {
-            return Err(anyhow!(err)).with_context(|| {
-                format!("staging the download beside {}", target.display())
-            });
+            return Err(anyhow!(err))
+                .with_context(|| format!("staging the download beside {}", target.display()));
         }
     }
 
@@ -447,7 +451,10 @@ pub fn exec_replaced(target: &Path, args: &[String]) -> Result<()> {
 /// exit so the user can start the new version themselves.
 #[cfg(not(unix))]
 pub fn exec_replaced(target: &Path, _args: &[String]) -> Result<()> {
-    println!("restart ravyra to run the new version at {}", target.display());
+    println!(
+        "restart ravyra to run the new version at {}",
+        target.display()
+    );
     Ok(())
 }
 
@@ -477,12 +484,20 @@ mod tests {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         assert!(is_update_request(&args(&["update"])));
-        assert!(is_update_request(&args(&["update", "--base-url", "http://x"])));
+        assert!(is_update_request(&args(&[
+            "update",
+            "--base-url",
+            "http://x"
+        ])));
 
         // A prompt that merely mentions it is still a prompt.
         assert!(!is_update_request(&args(&["update the readme"])));
         assert!(!is_update_request(&args(&["what is update"])));
-        assert!(!is_update_request(&args(&["--base-url", "http://x", "update"])));
+        assert!(!is_update_request(&args(&[
+            "--base-url",
+            "http://x",
+            "update"
+        ])));
         assert!(!is_update_request(&[]));
     }
 
@@ -532,8 +547,7 @@ mod tests {
     fn replace_binary_swaps_the_target_and_keeps_it_executable() {
         // A distinct directory name: every test in a run shares this process id,
         // so colliding with the sha256 test's scratch dir would be a race.
-        let dir =
-            std::env::temp_dir().join(format!("ravyra-replace-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ravyra-replace-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let target = dir.join("ravyra");

@@ -53,6 +53,25 @@ pub(crate) fn signal_process_group(pgid: i32, signal: libc::c_int) -> std::io::R
     }
 }
 
+/// The exit code as the user observes it: the process's own exit status, or
+/// 128 + signal for a process killed by a signal (the shell convention).
+///
+/// One owner for this convention, because a job killed by the disk cap
+/// (SIGXFSZ) or the OOM killer (SIGKILL) must report a real code — `null`
+/// reads as "job vanished", which is a different story and sends the user
+/// down the wrong repair path.
+#[cfg(unix)]
+pub(crate) fn observed_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.code().or_else(|| status.signal().map(|s| 128 + s))
+}
+
+/// Non-unix hosts have no signal-death statuses to normalize.
+#[cfg(not(unix))]
+pub(crate) fn observed_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
+    status.code()
+}
+
 /// Kill a spawned shell *and its whole process group* (Review 2.1).
 ///
 /// `Child::kill` only signals the direct `bash` child, so a `bash -c 'npm start'`
@@ -198,10 +217,32 @@ impl ToolContext {
     }
 
     /// Allocate the next background-job id ("job-1", "job-2", …).
+    ///
+    /// Reaps exited background children along the way so unpolled jobs do not
+    /// accumulate as zombies for the life of the session (Review N3).
+    ///
+    /// Skips ids still present in the job map: a reaped record is kept for
+    /// `jobs poll`, so handing out an occupied id would silently overwrite it
+    /// and lose the ability to poll or kill the original job. Uniqueness is
+    /// therefore structural, not a property of the counter staying ahead.
     pub fn next_job_id(&mut self) -> String {
-        let id = format!("job-{}", self.next_job_id);
-        self.next_job_id += 1;
-        id
+        self.reap_finished_jobs();
+        loop {
+            let id = format!("job-{}", self.next_job_id);
+            self.next_job_id += 1;
+            if !self.jobs.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// `try_wait` every background child, caching exit status without removing
+    /// the job or its output file: `jobs poll` still reports the exit code and
+    /// `jobs prune` still owns cleanup.
+    fn reap_finished_jobs(&mut self) {
+        for job in self.jobs.values_mut() {
+            let _ = job.child.try_wait();
+        }
     }
 
     /// Resolve a tool call's `file_path` argument against the working
@@ -444,12 +485,61 @@ fn confinement_error(path: &Path, workdir: &Path, arg: &str) -> Result<()> {
 /// the middle instead of loading it.
 pub(crate) const MAX_RAW_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Max bytes of one tool observation sent to the model (Review M5).
+///
+/// `MAX_RAW_OUTPUT_BYTES` bounds harness memory and preserves the on-disk
+/// artifact; this smaller ceiling protects the prompt/context window, which
+/// cannot absorb 8 MiB of text in a single tool result.
+pub(crate) const MAX_PROMPT_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Compose a model-facing observation: cap `body` on a UTF-8 char boundary,
+/// then append `notes` *after* the cut so every annotation survives even when
+/// the body was huge (Review M1/M5). Returns `(text, prompt_capped)`.
+///
+/// `overflow_note` is appended to the prompt-cap marker only when it fires, so
+/// callers can point at an artifact or suggest narrowing the command without
+/// paying for that text on normal-sized observations.
+pub(crate) fn compose_prompt_output(
+    body: &str,
+    notes: &[String],
+    overflow_note: &str,
+) -> (String, bool) {
+    let mut prompt_capped = false;
+    let mut text = if body.len() > MAX_PROMPT_OUTPUT_BYTES {
+        prompt_capped = true;
+        let mut end = MAX_PROMPT_OUTPUT_BYTES;
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body[..end].to_string()
+    } else {
+        body.to_string()
+    };
+    let mut all_notes = notes.to_vec();
+    if prompt_capped {
+        all_notes.push(format!(
+            "[Output truncated to {} KB for the model context ({} bytes in the observation).{}]",
+            MAX_PROMPT_OUTPUT_BYTES / 1024,
+            body.len(),
+            overflow_note
+        ));
+    }
+    if !all_notes.is_empty() {
+        text.push('\n');
+        text.push_str(&all_notes.join("\n"));
+    }
+    (text, prompt_capped)
+}
+
 /// Read a bash output file under a byte ceiling (Review 2.2).
 ///
 /// Returns `(text, capped, total_bytes)`. Small files are read whole; larger
-/// ones keep the first and last `MAX_RAW_OUTPUT_BYTES / 2` bytes with a marker
-/// in between, so memory stays bounded no matter how much the command wrote.
-/// Invalid UTF-8 is replaced rather than failing the whole call.
+/// ones keep the first and last `MAX_RAW_OUTPUT_BYTES / 2` bytes concatenated,
+/// so memory stays bounded no matter how much the command wrote. The reader
+/// stamps NO marker of its own (Review N6): `capped` is the signal and the
+/// caller owns the wording — two owners saying "output capped" with different
+/// numbers read as a harness bug. Invalid UTF-8 is replaced rather than
+/// failing the whole call.
 pub(crate) fn read_bounded_output(path: &std::path::Path) -> (String, bool, u64) {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = match std::fs::File::open(path) {
@@ -480,14 +570,11 @@ pub(crate) fn read_bounded_output(path: &std::path::Path) -> (String, bool, u64)
         buf.extend_from_slice(&tail);
         return (String::from_utf8_lossy(&buf).into_owned(), true, total);
     }
-    let skipped = total.saturating_sub(MAX_RAW_OUTPUT_BYTES);
-    let text = format!(
-        "{}\n[... output capped at {} MiB: {} bytes skipped from the middle ...]\n{}",
-        String::from_utf8_lossy(&head),
-        MAX_RAW_OUTPUT_BYTES / (1024 * 1024),
-        skipped,
-        String::from_utf8_lossy(&tail)
-    );
+    // No marker here on purpose (Review N6): the caller gets the bounded bytes
+    // clean and the `capped` flag as the signal, so the truncation notes get
+    // composed in exactly one place instead of two.
+    let mut text = String::from_utf8_lossy(&head).into_owned();
+    text.push_str(&String::from_utf8_lossy(&tail));
     (text, true, total)
 }
 
@@ -606,10 +693,10 @@ pub fn tool_schemas(config: &Config) -> Value {
         },
         {
             "tool": "bash",
-            "description": "Run a shell command (`bash -c`, must be non-empty) in a working directory that persists across calls — `cd` sticks, verify with `pwd`. No TTY: interactive commands hang until timeout, prefer non-interactive flags. stdout+stderr are combined into one output, head+tail-truncated with a marker; when truncated the full output is saved to a temp file and its path is returned as `full_output_path`. Timeout kills the command and returns partial output plus a remedy. Long-running commands: run_in_background=true returns a job_id immediately; manage jobs with the `jobs` tool.",
+            "description": "Run a shell command (`bash -c`, must be non-empty) in a working directory that persists across calls — `cd` sticks, verify with `pwd`. No TTY: interactive commands hang until timeout, prefer non-interactive flags. stdout+stderr are combined into one output bounded to 256KB for the model context, head+tail-truncated with a marker; when line-truncated the true full output is saved under <workdir>/.ravyra/tmp/ and returned as `full_output_path`, which the `read` tool can open. Timeout kills the whole process group (SIGTERM, then SIGKILL after a 2s grace) and returns partial output plus a remedy. Long-running commands: run_in_background=true returns a job_id immediately and ignores `timeout`; background output is capped on disk at 64 MiB (best-effort via ulimit -f, SIGXFSZ when exceeded). Manage background jobs with the `jobs` tool.",
             "parameters": {
                 "command": "string, required — shell command to run",
-                "timeout": "integer ms, default 120000, max 600000 — kill after this long",
+                "timeout": "integer ms, default 120000, max 600000 — foreground only (ignored when run_in_background=true); must be a positive integer, rejected otherwise; kill after this long",
                 "run_in_background": "boolean, default false — start a background job instead of waiting"
             }
         },
@@ -1053,6 +1140,59 @@ mod tests {
             err.to_string().contains("'file_path' is empty"),
             "explicit remedy: {}",
             err
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// M5: the prompt-side cap must truncate the body on a char boundary while
+    /// keeping every caller annotation *after* the cut, so a huge single-line
+    /// output still tells the model what happened.
+    #[test]
+    fn compose_prompt_output_keeps_notes_after_the_cut() {
+        let body = "é".repeat(MAX_PROMPT_OUTPUT_BYTES); // > 256 KB in bytes
+        let notes = vec!["[Output exceeded 8 MiB]".to_string()];
+        let (text, capped) =
+            compose_prompt_output(&body, &notes, " Full output saved to /x — use read.");
+        assert!(capped);
+        assert!(text.len() <= MAX_PROMPT_OUTPUT_BYTES + 256);
+        assert!(text.contains("[Output exceeded 8 MiB]"));
+        assert!(text.contains("Full output saved to /x"));
+        assert!(text.contains("256 KB"));
+        assert!(text.is_char_boundary(text.find('\n').unwrap_or(text.len())));
+    }
+
+    /// N3: allocating a job id reaps exited children so unpolled jobs cannot
+    /// accumulate as zombies. Guard: without `reap_finished_jobs`, `/proc/<pid>`
+    /// still reports state `Z` after `next_job_id`.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn next_job_id_reaps_exited_background_children() {
+        let (mut ctx, dir) = test_tool_context();
+        let child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        ctx.jobs.insert(
+            "job-1".to_string(),
+            JobRecord {
+                command: "true".into(),
+                child,
+                out_path: dir.join("job.out"),
+            },
+        );
+        // Wait for the child to exit but stay unreaped (zombie).
+        for _ in 0..100 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.contains(") Z ") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(ctx.next_job_id(), "job-2");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}/stat")).exists(),
+            "exited background child must be reaped by next_job_id, not left as a zombie"
         );
         std::fs::remove_dir_all(dir).ok();
     }
