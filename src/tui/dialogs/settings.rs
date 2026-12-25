@@ -16,6 +16,8 @@ use ratatui::{
     Frame,
 };
 
+use scoville::types::ModelInfo;
+
 use crate::models::{
     is_local_base_url, normalize_base_url, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode,
 };
@@ -590,7 +592,7 @@ impl SessionPicker {
 /// reachable instead of truncated at the fold.
 #[derive(Debug)]
 pub struct ModelPicker {
-    models: Vec<String>,
+    models: Vec<ModelInfo>,
     selected: usize,
     /// Index of the first visible row in the scroll window.
     scroll: usize,
@@ -601,13 +603,13 @@ pub struct ModelPicker {
 }
 
 impl ModelPicker {
-    pub fn new(models: Vec<String>, current: impl Into<String>) -> Self {
+    pub fn new(models: Vec<ModelInfo>, current: impl Into<String>) -> Self {
         let current = current.into();
         // Open on the model already in use, so pressing Enter without moving
         // re-saves what is configured instead of silently switching to row 0.
         let selected = models
             .iter()
-            .position(|model| *model == current)
+            .position(|model| model.id == current)
             .unwrap_or(0);
         Self {
             models,
@@ -647,7 +649,9 @@ impl ModelPicker {
     /// The highlighted model id, for tests.
     #[cfg(test)]
     pub fn highlighted(&self) -> Option<&str> {
-        self.models.get(self.selected).map(String::as_str)
+        self.models
+            .get(self.selected)
+            .map(|model| model.id.as_str())
     }
 
     /// Apply one key press; Enter commits the highlighted model.
@@ -681,8 +685,7 @@ impl ModelPicker {
             KeyCode::Enter => self
                 .models
                 .get(self.selected)
-                .cloned()
-                .map(DialogAction::PickModel)
+                .map(|model| DialogAction::PickModel(model.id.clone()))
                 .unwrap_or(DialogAction::Cancelled),
             _ => DialogAction::Continue,
         }
@@ -714,11 +717,17 @@ impl ModelPicker {
                 let marker = if active { glyphs::star() } else { " " };
                 let mut spans = vec![
                     Span::styled(format!(" {marker} "), style),
-                    Span::styled(model.clone(), style),
+                    Span::styled(model.id.clone(), style),
                 ];
+                // The server's published output ceiling, when it publishes one:
+                // a switch to a small-cap model should be visible before Enter,
+                // not after a first reply that stops mid-sentence.
+                if let Some(cap) = model.max_output_tokens {
+                    spans.push(Span::styled(format!("  · out {cap}"), theme::dim()));
+                }
                 // The model already in use is marked, so the list shows what a
                 // change would actually change.
-                if *model == self.current {
+                if model.id == self.current {
                     spans.push(Span::styled(
                         "  ◀ active",
                         style.add_modifier(Modifier::ITALIC),
@@ -1199,7 +1208,7 @@ mod tests {
             SettingsDialog::Themes(ThemesDialog::new(theme::ThemeName::Cherry)),
             SettingsDialog::Sessions(SessionPicker::new(vec![session("session-100")])),
             SettingsDialog::Models(ModelPicker::new(
-                vec!["alpha".to_string(), "beta".to_string()],
+                vec![catalog_model("alpha", None), catalog_model("beta", None)],
                 "alpha",
             )),
         ];
@@ -1286,12 +1295,30 @@ mod tests {
         ));
     }
 
+    /// A catalog entry as the server publishes it: an id plus, when the server
+    /// says, an output ceiling.
+    fn catalog_model(id: &str, max_output: Option<u32>) -> ModelInfo {
+        ModelInfo {
+            id: id.to_string(),
+            display_name: None,
+            context_window: None,
+            max_output_tokens: max_output,
+            capabilities: Vec::new(),
+            owned_by: None,
+            raw: None,
+        }
+    }
+
     /// The picker commits exactly one id: a request names one model, so there
     /// is no multi-select to get wrong, and Enter is the whole commit.
     #[test]
     fn model_picker_commits_one_selected_id() {
         let mut picker = ModelPicker::new(
-            vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()],
+            vec![
+                catalog_model("alpha", None),
+                catalog_model("beta", None),
+                catalog_model("gamma", None),
+            ],
             "alpha",
         );
         assert_eq!(picker.handle_key(KeyCode::Down), DialogAction::Continue);
@@ -1301,7 +1328,7 @@ mod tests {
         );
 
         // Up from the top stays at the top rather than wrapping or underflowing.
-        let mut picker = ModelPicker::new(vec!["alpha".to_string()], "alpha");
+        let mut picker = ModelPicker::new(vec![catalog_model("alpha", None)], "alpha");
         picker.handle_key(KeyCode::Up);
         assert_eq!(picker.highlighted(), Some("alpha"));
         // Down past the end clamps instead of running off the list.
@@ -1317,7 +1344,11 @@ mod tests {
     /// moving re-saves the current model instead of silently switching to row 0.
     #[test]
     fn model_picker_opens_on_the_model_in_use() {
-        let catalog = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        let catalog = vec![
+            catalog_model("alpha", None),
+            catalog_model("beta", None),
+            catalog_model("gamma", None),
+        ];
         let mut picker = ModelPicker::new(catalog, "gamma");
         assert_eq!(picker.highlighted(), Some("gamma"));
         assert!(
@@ -1329,7 +1360,7 @@ mod tests {
         );
 
         // A model the catalog does not contain must not panic or mis-select.
-        let picker = ModelPicker::new(vec!["alpha".to_string()], "not-in-catalog");
+        let picker = ModelPicker::new(vec![catalog_model("alpha", None)], "not-in-catalog");
         assert_eq!(picker.highlighted(), Some("alpha"));
     }
 
@@ -1337,7 +1368,9 @@ mod tests {
     /// has to follow the selection or most of the list is unreachable.
     #[test]
     fn model_picker_scrolls_to_reach_rows_below_the_fold() {
-        let catalog: Vec<String> = (0..40).map(|i| format!("model-{i}")).collect();
+        let catalog: Vec<ModelInfo> = (0..40)
+            .map(|i| catalog_model(&format!("model-{i}"), None))
+            .collect();
         let mut picker = ModelPicker::new(catalog, "model-0");
         picker.set_visible_rows(4);
         for _ in 0..6 {
@@ -1361,12 +1394,45 @@ mod tests {
     /// Esc abandons the picker without committing anything.
     #[test]
     fn model_picker_esc_cancels_without_committing() {
-        let mut picker = ModelPicker::new(vec!["alpha".to_string(), "beta".to_string()], "alpha");
+        let mut picker = ModelPicker::new(
+            vec![catalog_model("alpha", None), catalog_model("beta", None)],
+            "alpha",
+        );
         picker.handle_key(KeyCode::Down);
         assert!(matches!(
             picker.handle_key(KeyCode::Esc),
             DialogAction::Cancelled
         ));
+    }
+
+    /// The picker shows the server's published output ceiling next to the id,
+    /// so a switch to a small-cap model is visible before Enter — the cap is
+    /// exactly what a truncated first reply would have revealed too late.
+    #[test]
+    fn model_picker_rows_show_the_published_output_cap() {
+        let mut picker = ModelPicker::new(
+            vec![
+                catalog_model("capped", Some(4096)),
+                catalog_model("silent", None),
+            ],
+            "silent",
+        );
+        // The draw pass tells the picker how many rows fit; without it the
+        // window shows a single row and the second model is not rendered.
+        picker.set_visible_rows(2);
+        let rows: Vec<String> = picker
+            .rows()
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(rows[0].contains("capped"), "{:?}", rows[0]);
+        assert!(rows[0].contains("out 4096"), "{:?}", rows[0]);
+        assert!(!rows[1].contains("out "), "{:?}", rows[1]);
     }
 
     /// Walk the form to the end and commit it.

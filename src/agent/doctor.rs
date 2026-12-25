@@ -11,7 +11,8 @@
 //! part worth testing: the gathering is two `await`s, the report is the
 //! judgement.
 
-use scoville::providers::LocalHealth;
+use scoville::providers::{LocalBackend, LocalProfile};
+use scoville::types::ModelInfo;
 
 /// The configured endpoint's verdict, from the same `GET /models` the `/model`
 /// command uses.
@@ -19,7 +20,7 @@ use scoville::providers::LocalHealth;
 /// An empty list is reported separately from a populated one: a server that
 /// answers with nothing is up but misconfigured, which is a different fix from
 /// "not running" and from "wrong key".
-pub(super) fn format_endpoint(result: &anyhow::Result<Vec<String>>) -> String {
+pub(super) fn format_endpoint(result: &anyhow::Result<Vec<ModelInfo>>) -> String {
     match result {
         Ok(models) if models.is_empty() => "endpoint: reachable, but listed no models".to_string(),
         Ok(models) => format!("endpoint: reachable — {} model(s) listed", models.len()),
@@ -31,21 +32,25 @@ pub(super) fn format_endpoint(result: &anyhow::Result<Vec<String>>) -> String {
 ///
 /// The healthy ones are spelled out and the rest collapsed: five lines of
 /// "not running" would bury the one server that *is* up, and "nothing is running"
-/// is itself a useful answer that still needs to be stated plainly.
-pub(super) fn format_local_backends(results: &[LocalHealth]) -> String {
-    let healthy: Vec<&LocalHealth> = results.iter().filter(|health| health.healthy).collect();
-    if healthy.is_empty() {
+/// is itself a useful answer that still needs to be stated plainly. The probe
+/// filtering is scoville's (`discover_local_ready`), so this receives only the
+/// ready profiles.
+pub(super) fn format_local_backends(ready: &[LocalProfile]) -> String {
+    if ready.is_empty() {
         return "local backends: none running on their default ports".to_string();
     }
-    let mut out = format!("local backends: {} running", healthy.len());
-    for health in &healthy {
+    let mut out = format!("local backends: {} running", ready.len());
+    for profile in ready {
         out.push_str(&format!(
             "\n  {} — {}",
-            health.backend.display_name(),
-            health.base_url
+            profile.backend.display_name(),
+            profile.base_url
         ));
     }
-    let quiet = results.len() - healthy.len();
+    // Counted against the full backend list, not against the probes that
+    // returned: a backend whose probe never completed is still "not running"
+    // as far as this report is concerned.
+    let quiet = LocalBackend::all().len().saturating_sub(ready.len());
     if quiet > 0 {
         out.push_str(&format!("\n  {quiet} other backend(s) not running"));
     }
@@ -61,25 +66,14 @@ pub(super) fn format_header(model: &str, base_url: &str) -> String {
 mod tests {
     use super::*;
 
-    fn health(backend: scoville::providers::LocalBackend, healthy: bool) -> LocalHealth {
-        LocalHealth {
-            backend,
-            base_url: backend.default_base_url(),
-            health_url: backend.default_base_url(),
-            reachable: healthy,
-            healthy,
-            status_code: if healthy { Some(200) } else { None },
-            message: if healthy {
-                "healthy".to_string()
-            } else {
-                "refused".to_string()
-            },
-        }
+    /// A catalog entry as the endpoint lists it — the verdict only counts them.
+    fn listed_model(id: &str) -> ModelInfo {
+        ModelInfo::from_list_entry(serde_json::json!({"id": id})).expect("entry with an id")
     }
 
     #[test]
     fn a_populated_endpoint_reads_as_reachable_with_a_count() {
-        let out = format_endpoint(&Ok(vec!["a".to_string(), "b".to_string()]));
+        let out = format_endpoint(&Ok(vec![listed_model("a"), listed_model("b")]));
         assert!(out.starts_with("endpoint: reachable"), "{out}");
         assert!(out.contains("2 model(s)"), "{out}");
     }
@@ -101,43 +95,33 @@ mod tests {
 
     #[test]
     fn every_local_backend_down_says_so_once_instead_of_five_times() {
-        let all = [
-            scoville::providers::LocalBackend::LlamaCpp,
-            scoville::providers::LocalBackend::Strata,
-            scoville::providers::LocalBackend::Ollama,
-            scoville::providers::LocalBackend::LmStudio,
-            scoville::providers::LocalBackend::Vllm,
-        ];
-        let results: Vec<LocalHealth> = all.iter().map(|b| health(*b, false)).collect();
-        let out = format_local_backends(&results);
+        // The probe returns ready profiles only, so an all-down sweep arrives
+        // as an empty list.
+        let out = format_local_backends(&[]);
         assert_eq!(out, "local backends: none running on their default ports");
     }
 
     #[test]
     fn the_running_backend_is_spelled_out_and_the_rest_collapsed() {
-        use scoville::providers::LocalBackend;
-        let results = vec![
-            health(LocalBackend::LlamaCpp, false),
-            health(LocalBackend::Ollama, true),
-            health(LocalBackend::Vllm, false),
-            health(LocalBackend::Strata, false),
-            health(LocalBackend::LmStudio, false),
-        ];
-        let out = format_local_backends(&results);
+        let out = format_local_backends(&[LocalProfile::new(LocalBackend::Ollama)]);
         assert!(out.contains("1 running"), "{out}");
         // The useful line: which server, and where.
         assert!(out.contains("Ollama"), "{out}");
         assert!(out.contains(":11434"), "{out}");
-        // The noise, collapsed rather than five separate lines.
+        // The noise, collapsed rather than five separate lines. The quiet count
+        // is against the full backend list: five probed, one ready.
         assert!(out.contains("4 other backend(s) not running"), "{out}");
         assert!(!out.contains("llama.cpp —"), "{out}");
     }
 
     #[test]
     fn an_all_healthy_sweep_reports_no_silent_count() {
-        use scoville::providers::LocalBackend;
-        let results = vec![health(LocalBackend::Ollama, true)];
-        let out = format_local_backends(&results);
+        let all_up: Vec<LocalProfile> = LocalBackend::all()
+            .iter()
+            .map(|backend| LocalProfile::new(*backend))
+            .collect();
+        let out = format_local_backends(&all_up);
+        assert!(out.contains(&format!("{} running", all_up.len())), "{out}");
         assert!(!out.contains("other backend"), "{out}");
     }
 
