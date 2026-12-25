@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
+use scoville::types::{ContextGauge, Usage};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -311,16 +312,16 @@ impl Worker {
     async fn report_doctor(&self) {
         let never = AtomicBool::new(false);
         let cfg = self.client.model_config();
-        let (endpoint, backends) = tokio::join!(
+        let (endpoint, ready) = tokio::join!(
             self.client.fetch_models(&never),
-            scoville::providers::discover_local_backends(),
+            scoville::providers::discover_local_ready(),
         );
 
         let mut report = super::doctor::format_header(&cfg.model, &cfg.base_url);
         report.push('\n');
         report.push_str(&super::doctor::format_endpoint(&endpoint));
         report.push('\n');
-        report.push_str(&super::doctor::format_local_backends(&backends));
+        report.push_str(&super::doctor::format_local_backends(&ready));
         let _ = self.events.send(UiEvent::Note(report));
     }
 
@@ -475,26 +476,31 @@ impl Worker {
             // with whatever the server says it actually counted. This is the
             // only ground truth available for this endpoint's tokenizer.
             let estimated = self.token_meter.messages(&request_messages);
+            // Headroom: cap this reply at the room left in the window after
+            // compaction's reserve, so a long answer cannot overshoot the
+            // context mid-stream. `None` when the window is unknown or the
+            // room is below the usable-reply floor — see `output_cap`.
+            let max_tokens = self
+                .policy
+                .as_ref()
+                .and_then(|policy| output_cap(estimated, policy));
             let turn = self
                 .client
-                .chat_stream(&request_messages, &cancel, move |delta: &str| {
-                    let _ = stream_events.send(UiEvent::Delta(delta.to_string()));
-                })
+                .chat_stream(
+                    &request_messages,
+                    max_tokens,
+                    &cancel,
+                    move |delta: &str| {
+                        let _ = stream_events.send(UiEvent::Delta(delta.to_string()));
+                    },
+                )
                 .await?;
-            // Prefer scoville's typed report: `input_tokens()` adds the cached
-            // buckets back, so it is the count that actually occupies the
-            // window. A server whose usage shape scoville does not recognize
-            // (Ollama's `prompt_eval_count`) reports nothing typed, and the
-            // raw parse still covers it.
-            let reported = turn
-                .usage
-                .as_ref()
-                .map(|usage| usage.input_tokens())
-                .filter(|tokens| *tokens > 0)
-                // Lossless: every platform this harness builds for has a
-                // `usize` at least as wide as `u32`.
-                .map(|tokens| tokens as usize)
-                .or(turn.prompt_tokens);
+            // Provider-reported calibration through scoville's gauge: the
+            // typed report wins when the window is known and the report is
+            // not silent; the raw parse covers servers whose usage shape
+            // scoville does not recognize (Ollama's `prompt_eval_count`).
+            let window = self.policy.as_ref().map_or(0, |policy| policy.window);
+            let reported = reported_context_tokens(turn.usage.as_ref(), turn.prompt_tokens, window);
             if let Some(reported) = reported {
                 self.token_meter.observe(estimated, reported);
             }
@@ -748,6 +754,50 @@ impl Worker {
             });
         }
     }
+}
+
+/// The context count the meter should learn from this turn.
+///
+/// The provider's typed report wins when the window is known and the report
+/// is not silent: `ContextGauge` encodes exactly that gate (zero window, zero
+/// input tokens) and adds the cached buckets back. A server whose usage shape
+/// scoville does not parse falls through to the raw metadata reader.
+fn reported_context_tokens(
+    usage: Option<&Usage>,
+    prompt_tokens: Option<usize>,
+    window: usize,
+) -> Option<usize> {
+    usage
+        .and_then(|usage| ContextGauge::new(window as u32, usage))
+        .map(|gauge| gauge.used() as usize)
+        .or(prompt_tokens)
+}
+
+/// Smallest reply worth capping for. Below it the turn is a truncation
+/// apology, and a window that full means compaction should have run first —
+/// the right remedy there is a summary, not a 40-token answer.
+const MIN_REPLY_HEADROOM: u32 = 256;
+
+/// How many tokens this reply may use before it would push the context past
+/// the usable budget.
+///
+/// The worker owns the numbers: only it knows how full the window is (the
+/// calibrated meter) and what compaction reserves. The cap is
+/// `ContextGauge::room_for` with compaction's own output reserve held back,
+/// so prompt + reply stay inside `usable_budget` — the same line the
+/// compaction trigger defends. `None` when the window is unknown, the
+/// estimate is silent, or the room left is below the floor.
+fn output_cap(estimated_prompt_tokens: usize, policy: &CompactionPolicy) -> Option<u32> {
+    let window = u32::try_from(policy.window).ok()?;
+    let used = u32::try_from(estimated_prompt_tokens).unwrap_or(u32::MAX);
+    let usage = Usage {
+        prompt_tokens: Some(used),
+        ..Usage::default()
+    };
+    let reserve =
+        u32::try_from(policy.window.saturating_sub(policy.usable_budget)).unwrap_or(u32::MAX);
+    let room = ContextGauge::new(window, &usage)?.room_for(reserve);
+    (room >= MIN_REPLY_HEADROOM).then_some(room)
 }
 
 #[cfg(test)]
@@ -1298,5 +1348,46 @@ mod tests {
             "the TUI must see exactly {MAX_MID_TASK_NUDGES} continuation nudges"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The gauge is the gate: silent reports and unknown windows fall through
+    /// to the raw reader, and a typed report with cached buckets is what the
+    /// meter learns from.
+    #[test]
+    fn reported_tokens_fold_the_typed_report_through_the_gauge() {
+        let typed = Usage {
+            prompt_tokens: Some(100),
+            cache_read_tokens: Some(40),
+            ..Default::default()
+        };
+        // Typed report wins when the window is known: cached buckets added back.
+        assert_eq!(
+            reported_context_tokens(Some(&typed), Some(7), 1_000),
+            Some(140)
+        );
+        // A silent report is not a calibration signal — raw reader wins.
+        assert_eq!(
+            reported_context_tokens(Some(&Usage::default()), Some(7), 1_000),
+            Some(7)
+        );
+        // Unknown window (degenerate policy): no gauge, raw reader only.
+        assert_eq!(reported_context_tokens(Some(&typed), Some(7), 0), Some(7));
+        // Nothing typed at all: raw reader only.
+        assert_eq!(reported_context_tokens(None, Some(7), 1_000), Some(7));
+    }
+
+    /// The headroom cap reserves compaction's own output budget, so prompt +
+    /// reply stay inside `usable_budget` — and a room below the floor is
+    /// declined rather than shipped as a truncation apology.
+    #[test]
+    fn output_cap_reserves_the_compaction_headroom() {
+        let policy = CompactionPolicy::for_window(32_768).unwrap();
+        // usable_budget = 32768 − 4096; the reply gets what is left of it.
+        assert_eq!(output_cap(1_000, &policy), Some(28_672 - 1_000));
+        // Nearly full: remaining room is below the floor — compaction's
+        // territory, not a capped turn.
+        assert_eq!(output_cap(policy.usable_budget, &policy), None);
+        // An overshooting estimate saturates to zero room, never wraps.
+        assert_eq!(output_cap(100_000, &policy), None);
     }
 }

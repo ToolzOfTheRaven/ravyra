@@ -3,6 +3,7 @@
 use crate::models::ModelConfig;
 use crate::session::Session;
 use crate::tui::chrome::glyphs;
+use scoville::types::ModelInfo;
 use std::time::Instant;
 /// Events the agent worker sends to the UI.
 pub enum UiEvent {
@@ -57,8 +58,9 @@ pub enum UiEvent {
     ///
     /// A dedicated event rather than a transcript note: the list is the picker's
     /// input, and a wrapped column of ids is exactly the kind of thing nobody
-    /// can copy out of a transcript by hand.
-    ModelList(Vec<String>),
+    /// can copy out of a transcript by hand. Typed `ModelInfo`s ride along so
+    /// the picker can show each model's published limits next to its id.
+    ModelList(Vec<ModelInfo>),
     /// A note to show in the transcript.
     Note(String),
     /// An error occurred.

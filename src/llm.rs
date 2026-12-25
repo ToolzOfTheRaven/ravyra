@@ -18,7 +18,8 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use scoville::providers::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use scoville::types::{
-    ChatRequest, Content, ContentPart, Message, ModelInfo, Reasoning, Role, StreamEvent, Usage,
+    ChatRequest, Content, ContentPart, FinishReason, Message, ModelInfo, Reasoning, Role,
+    StreamEvent, Usage,
 };
 use scoville::Client;
 use serde_json::{json, Value};
@@ -234,18 +235,16 @@ impl LlmClient {
             .and_then(|window| usize::try_from(window).ok())
     }
 
-    /// Fetch available model ids from the server (`GET /models`).
+    /// Fetch the server's model catalog (`GET /models`), sorted, one entry per
+    /// id.
+    ///
+    /// Typed `ModelInfo`s rather than bare ids: the picker shows each model's
+    /// published limits next to its id, which is exactly what a blind switch
+    /// needs and a string column cannot carry.
     ///
     /// Takes the cancel flag so a wedged server cannot outlive Esc (m1).
-    pub async fn fetch_models(&self, cancel: &AtomicBool) -> Result<Vec<String>> {
-        let catalog = self.model_catalog(cancel).await?;
-        let mut models = catalog
-            .iter()
-            .map(|info| info.id.clone())
-            .collect::<Vec<_>>();
-        models.sort();
-        models.dedup();
-        Ok(models)
+    pub async fn fetch_models(&self, cancel: &AtomicBool) -> Result<Vec<ModelInfo>> {
+        Ok(sorted_catalog(self.model_catalog(cancel).await?))
     }
 
     /// Best-effort probe: does the configured model advertise image/vision input?
@@ -259,7 +258,7 @@ impl LlmClient {
 
     /// Buffered chat: send messages, return the complete assistant turn.
     pub async fn chat(&self, messages: &[Value], cancel: &AtomicBool) -> Result<AssistantTurn> {
-        self.chat_stream(messages, cancel, |_| {}).await
+        self.chat_stream(messages, None, cancel, |_| {}).await
     }
 
     /// Streaming chat: invoke `on_delta` for every content token as it
@@ -269,9 +268,15 @@ impl LlmClient {
     /// silent. Fails loudly if the server stops sending events for
     /// `STREAM_IDLE_TIMEOUT`. Generic over the callback so the returned
     /// future stays `Send` when the closure is.
+    ///
+    /// `max_tokens` caps this one reply at the caller's computed window
+    /// headroom; `None` leaves the server's own output cap in charge. The cap
+    /// belongs to the caller because only it knows how full the window is —
+    /// the client sees the request shape, the worker sees the context level.
     pub async fn chat_stream<F>(
         &self,
         messages: &[Value],
+        max_tokens: Option<u32>,
         cancel: &AtomicBool,
         mut on_delta: F,
     ) -> Result<AssistantTurn>
@@ -279,6 +284,13 @@ impl LlmClient {
         F: FnMut(&str) + Send,
     {
         let request = self.build_request(messages);
+        // Headroom cap, applied per turn: `build_request` shapes the request,
+        // but the room left in the window is a property of *this* turn's
+        // prompt, which the client cannot know on its own.
+        let request = match max_tokens {
+            Some(cap) => request.max_tokens(cap),
+            None => request,
+        };
         // RESPONSE_HEADER_TIMEOUT bounds the whole call. scoville's client bounds
         // the connect phase (10s) but sets no overall deadline, so a server that
         // answers headers and then wedges would hang the turn without this.
@@ -301,6 +313,9 @@ impl LlmClient {
         // 0.2.0: scoville's typed usage report, which knows the cache buckets
         // and normalizes them into `input_tokens()`.
         let mut usage = None;
+        // The finish reason rides home on `Done`; without it a server-capped
+        // reply is indistinguishable from a complete one.
+        let mut finish_reason = None;
 
         loop {
             // Race the cancel watcher against one event: Esc breaks out even
@@ -350,7 +365,16 @@ impl LlmClient {
                     // Ravyra speaks tool calls as text (see `extract_tool_call`),
                     // so native tool-call deltas are not part of this protocol.
                     StreamEvent::ToolCallDelta { .. } => {}
-                    StreamEvent::Done { .. } => {}
+                    StreamEvent::Done { response } => {
+                        finish_reason = response.finish_reason;
+                        // A second usage source for endpoints that report usage
+                        // only in the final chunk and never fired
+                        // `ContextUsage`: without this the meter stays
+                        // uncalibrated on those servers.
+                        if usage.is_none() && response.usage.input_tokens() > 0 {
+                            usage = Some(response.usage);
+                        }
+                    }
                     StreamEvent::Error { message } => {
                         anyhow::bail!("LLM server error: {message}");
                     }
@@ -361,6 +385,9 @@ impl LlmClient {
             let tag = "</thinking>";
             on_delta(tag);
             full.push_str(tag);
+        }
+        if let Some(warning) = finish_reason_warning(finish_reason.as_ref()) {
+            crate::notify::note(warning);
         }
 
         Ok(AssistantTurn {
@@ -416,6 +443,28 @@ impl LlmClient {
     }
 }
 
+/// The user-facing warning a finish reason deserves, if any.
+///
+/// `Stop`, `ToolCalls`, `Unknown` and `None` stay silent — an ordinary end
+/// needs no annotation. `Length` means the server cut the reply off mid-word
+/// (its own output ceiling), and `ContentFilter` means something refused the
+/// reply; both would otherwise read as a complete answer in the transcript.
+fn finish_reason_warning(reason: Option<&FinishReason>) -> Option<String> {
+    match reason {
+        Some(FinishReason::Length) => Some(
+            "reply hit the server's output limit and was cut short — the answer above \n\
+             may be incomplete; ask the model to continue or raise its max tokens."
+                .to_string(),
+        ),
+        Some(FinishReason::ContentFilter) => Some(
+            "the server's content filter cut the reply short — what you see is \n\
+             all of it that passed."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 /// Wrap raw `/models` entries into the `data` array shape the capability rules
 /// in this module parse.
 fn catalog_body(entries: &[Value]) -> Value {
@@ -440,6 +489,18 @@ fn pick_catalog_model<'a>(models: &'a [ModelInfo], model: &str) -> Option<&'a Mo
         .iter()
         .find(|info| info.id == model)
         .or_else(|| (models.len() == 1).then_some(&models[0]))
+}
+
+/// The catalog as the picker lists it: sorted by id, one entry per id.
+///
+/// Some servers advertise the same model under several aliases; with a stable
+/// sort the first entry for an id wins, which is the server's own order among
+/// duplicates. Pure so the ordering contract is testable without a server.
+fn sorted_catalog(models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    let mut models = models;
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    models
 }
 
 /// Translate a scoville error into the harness's error text.
@@ -1263,10 +1324,10 @@ fn json_object_in(text: &str) -> Option<&str> {
 mod tests {
     use super::MAX_REDIRECTS;
     use super::{
-        close_reasoning, extract_tool_call, human_size, json_object_in, message_from_value,
-        open_reasoning, parse_model_supports_images, pick_catalog_model, salvage_live_tool_call,
-        split_tool_block, text_without_tool_call, tool_args_summary_of, Config, LlmClient,
-        WRAPPER_CLOSE, WRAPPER_OPEN,
+        close_reasoning, extract_tool_call, finish_reason_warning, human_size, json_object_in,
+        message_from_value, open_reasoning, parse_model_supports_images, pick_catalog_model,
+        salvage_live_tool_call, sorted_catalog, split_tool_block, text_without_tool_call,
+        tool_args_summary_of, Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN,
     };
     use scoville::types::ModelInfo;
     use serde_json::json;
@@ -1276,6 +1337,24 @@ mod tests {
 
     /// The reasoning span opens once and closes when the answer starts, so the
     /// transcript and the streamed callback always agree.
+    /// Only the awkward endings warn: a normal `Stop` or a `ToolCalls` end
+    /// must not grow a transcript note, and a truncated (`Length`) or filtered
+    /// reply must not pass as complete.
+    #[test]
+    fn finish_warnings_cover_only_the_awkward_endings() {
+        use scoville::types::FinishReason;
+        assert!(finish_reason_warning(None).is_none());
+        assert!(finish_reason_warning(Some(&FinishReason::Stop)).is_none());
+        assert!(finish_reason_warning(Some(&FinishReason::ToolCalls)).is_none());
+        assert!(finish_reason_warning(Some(&FinishReason::Unknown)).is_none());
+
+        let truncated = finish_reason_warning(Some(&FinishReason::Length)).expect("Length warns");
+        assert!(truncated.contains("output limit"), "{truncated}");
+        let filtered =
+            finish_reason_warning(Some(&FinishReason::ContentFilter)).expect("ContentFilter warns");
+        assert!(filtered.contains("content filter"), "{filtered}");
+    }
+
     #[test]
     fn reasoning_span_opens_once_and_closes_on_the_answer() {
         let mut full = String::new();
@@ -1720,6 +1799,20 @@ mod tests {
             model_entry(json!({"id": "third", "max_model_len": 131072})),
         ];
         assert!(pick_catalog_model(&models, "missing").is_none());
+    }
+
+    #[test]
+    fn the_catalog_sorts_and_keeps_one_entry_per_id() {
+        let catalog = vec![
+            model_entry(json!({"id": "zeta"})),
+            model_entry(json!({"id": "alpha", "max_output_tokens": 4096})),
+            model_entry(json!({"id": "alpha"})),
+        ];
+        let sorted = sorted_catalog(catalog);
+        let ids: Vec<&str> = sorted.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["alpha", "zeta"]);
+        // The first duplicate wins, with its limits attached.
+        assert_eq!(sorted[0].max_output_tokens, Some(4096));
     }
 
     #[test]
