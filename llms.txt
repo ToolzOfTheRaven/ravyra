@@ -57,12 +57,12 @@ cargo run                        # interactive TUI
 cargo run -- "message"           # one-shot mode
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all
---all-targets -- -D warnings` and `cargo test --all` on every push and PR, so a
-lint-clean tree is a requirement, not a preference.
+There is no CI on this repo. `cargo fmt --check`, `cargo clippy --all
+--all-targets -- -D warnings` and `cargo test --all` are run by hand before
+pushing; a lint-clean tree is a requirement, but nothing enforces it.
 
 Note that `cargo test` cannot link in a sandbox with a hard `ulimit -f` file cap:
 the debug binary exceeds it and the linker dies with `SIGXFSZ`, which looks like a
 compiler crash. Use `cargo test --release` there (links at ~29MB) or `cargo check`
-and run the suite on a host without the limit. CI runners have no such cap.
+and run the suite on a host without the limit.
 See AGENTS.md, Commands.
