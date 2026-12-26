@@ -8,9 +8,6 @@ All notable changes to ravyra. The format follows
 
 ### Added
 
-- **CI.** `.github/workflows/ci.yml` runs `cargo fmt --all --check`,
-  `cargo clippy --all --all-targets -- -D warnings` and `cargo test --all` on
-  every push to `main` and every pull request. The README carries the live badge.
 - **Multi-platform releases.** `.github/workflows/release.yml` builds on every
   `v*` tag: `x86_64-linux`, `aarch64-linux`, `aarch64-macos` and `x86_64-macos`,
   each on a native runner (no cross compilation, no emulation) and published with
@@ -27,8 +24,14 @@ All notable changes to ravyra. The format follows
 
 ### Changed
 
-- `llms.txt`, the README and AGENTS.md no longer claim there is no CI, and the
-  install section lists all four release platforms instead of one.
+- The install section lists all four release platforms instead of one.
+
+### Removed
+
+- **CI.** `.github/workflows/ci.yml` and the README's CI badge are gone; the repo
+  runs no GitHub Actions for checks. `cargo fmt`, `cargo clippy` and
+  `cargo test` are run locally before pushing. Release builds are unaffected —
+  `release.yml` still publishes on `v*` tags.
 
 ## [0.2.1] — 2026-12-26
 

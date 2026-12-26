@@ -34,12 +34,13 @@ cargo fmt              # rustfmt
 cargo clippy           # clippy
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`,
-`cargo clippy --all --all-targets -- -D warnings` and `cargo test --all` on every
-push to `main` and every pull request, so a lint-clean, formatted tree is a
-requirement rather than a preference. `rust-toolchain.toml` pins the toolchain and
-pulls in `rustfmt` and `clippy`. There is still no lint *config* file — clippy
-runs on defaults with `-D warnings`. Tests live inline in the modules they cover
+There is no CI on this repo — `.github/workflows/ci.yml` has been removed — so
+`cargo fmt --all --check`, `cargo clippy --all --all-targets -- -D warnings` and
+`cargo test --all` are run by hand before pushing. A lint-clean, formatted tree
+is still a requirement rather than a preference; nothing enforces it for you.
+`rust-toolchain.toml` pins the toolchain and pulls in `rustfmt` and `clippy`.
+There is still no lint *config* file — clippy runs on defaults with `-D warnings`.
+Tests live inline in the modules they cover
 (`mod tests`); `#[tokio::test]` for async code. 973
 tests pass, and eight are `#[ignore]`d because they need things a plain
 `cargo test` must not assume: a running local inference server (`llm.rs`), a real
