@@ -6,6 +6,30 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **CI.** `.github/workflows/ci.yml` runs `cargo fmt --all --check`,
+  `cargo clippy --all --all-targets -- -D warnings` and `cargo test --all` on
+  every push to `main` and every pull request. The README carries the live badge.
+- **Multi-platform releases.** `.github/workflows/release.yml` builds on every
+  `v*` tag: `x86_64-linux`, `aarch64-linux`, `aarch64-macos` and `x86_64-macos`,
+  each on a native runner (no cross compilation, no emulation) and published with
+  a sibling `.sha256`. Asset naming is unchanged, so `install.sh` and
+  `ravyra update` pick the new platforms up without a code change — macOS and
+  arm64 users were previously told there was no build for them.
+- **`rust-toolchain.toml`** pins the stable toolchain and pulls in `rustfmt` and
+  `clippy`, so `rustup` selects the right one without anyone remembering to.
+- **`CONTRIBUTING.md`** — the local build loop, the `SIGXFSZ` file-cap note, the
+  rules for adding a tool, and what a good pull request looks like.
+- **`CODE_OF_CONDUCT.md`** — Contributor Covenant 2.1.
+- **Dependabot** for cargo and GitHub Actions, grouped into tui / tls / tokio so
+  a routine week is three pull requests rather than fifteen.
+
+### Changed
+
+- `llms.txt`, the README and AGENTS.md no longer claim there is no CI, and the
+  install section lists all four release platforms instead of one.
+
 ## [0.2.1] — 2026-12-26
 
 ### Added

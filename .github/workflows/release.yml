@@ -1,0 +1,87 @@
+name: release
+
+# Tag-driven. Asset names must stay `ravyra-<tag>-<arch>-<os>` plus a sibling
+# `.sha256`, because install.sh resolves exactly that pattern and verifies it.
+# Changing the naming here breaks `curl | sh` for everyone.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: x86_64-linux
+          # Native arm64 runner: no cross toolchain, no osxcross, no cost.
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: aarch64-linux
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: aarch64-macos
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: x86_64-macos
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: package
+        run: |
+          mkdir -p out
+          name="ravyra-${GITHUB_REF_NAME}-${{ matrix.asset }}"
+          cp "target/${{ matrix.target }}/release/ravyra" "out/${name}"
+          # macOS runners ship `shasum`, not coreutils `sha256sum`. Pick whichever
+          # exists and emit the same `<hash>  <name>` format install.sh parses.
+          ( cd out && \
+            if command -v sha256sum >/dev/null 2>&1; then \
+              sha256sum "${name}" > "${name}.sha256"; \
+            else \
+              shasum -a 256 "${name}" > "${name}.sha256"; \
+            fi )
+          cat "out/${name}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.asset }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    name: github release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: out
+
+      - name: create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la out
+          gh release create "${GITHUB_REF_NAME}" out/* \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

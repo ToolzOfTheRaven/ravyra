@@ -8,7 +8,9 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
+[![CI](https://github.com/ToolzOfTheRaven/ravyra/actions/workflows/ci.yml/badge.svg)](https://github.com/ToolzOfTheRaven/ravyra/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/badge/tests-973_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Platforms](https://img.shields.io/badge/builds-linux_·_macos-ffd9e4?style=for-the-badge&logo=apple&logoColor=7a3f5c)](#install)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
@@ -28,7 +30,7 @@ and paints, listens, remembers and wanders the web through Tor while it works.*
 - [how it stays coherent](#how-it-stays-coherent) — layered context compaction
 - [network policy](#network-policy) — embedded Tor, and what it is not
 - [configuration](#configuration) · [architecture](#architecture) · [development](#development)
-- [safety note](#safety-note) · [disclaimer](#disclaimer)
+- [contributing](#contributing) · [safety note](#safety-note) · [disclaimer](#disclaimer)
 
 ---
 
@@ -94,8 +96,19 @@ ravyra "read src/main.rs and summarize it"   # one-shot
 
 The script verifies the download against the release's `.sha256` and refuses to
 install on a mismatch. Options: `--prefix DIR` (default `~/.local/bin`) and
-`--version TAG` to pin a release. Today the releases carry an `x86_64-linux`
-binary; the script detects your platform and tells you clearly when there is no
+`--version TAG` to pin a release.
+
+Every release carries four binaries, built on native runners — no cross
+compilation, no emulation:
+
+| Platform | Asset |
+|---|---|
+| Linux x86_64 | `ravyra-<tag>-x86_64-linux` |
+| Linux aarch64 | `ravyra-<tag>-aarch64-linux` |
+| macOS Apple silicon | `ravyra-<tag>-aarch64-macos` |
+| macOS Intel | `ravyra-<tag>-x86_64-macos` |
+
+The script detects your platform and tells you clearly when a release has no
 build for it — build from source below in that case.
 
 ### updating
@@ -449,6 +462,27 @@ bootstrap, or they render audio for manual listening.
 ```sh
 find src -name '*.rs' | xargs wc -l | tail -1   # ~57,600 lines
 ```
+
+CI runs `cargo fmt --check`, `cargo clippy --all --all-targets -- -D warnings`
+and `cargo test --all` on every push and pull request, so a lint-clean tree is a
+requirement rather than a preference. Releases are tag-driven: pushing a `v*`
+tag builds all four platforms and publishes them with their `.sha256` files.
+
+---
+
+<a id="contributing"></a>
+
+## 💗 contributing
+
+Pull requests, bug reports and ideas are all welcome — see
+**[CONTRIBUTING.md](CONTRIBUTING.md)** for the build loop, the rules for adding a
+tool, and what a good pull request looks like. The engineering spec is
+[AGENTS.md](AGENTS.md); read its Architecture and Gotchas sections before a
+non-trivial change.
+
+Questions and "how do I…" belong in
+[Discussions](https://github.com/ToolzOfTheRaven/ravyra/discussions), where they
+do not expire in a backlog.
 
 ---
 
