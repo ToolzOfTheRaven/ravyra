@@ -1088,16 +1088,24 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn tor_client_requires_the_startup_connection() {
-        let _guard = internet::STATUS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        internet::set_bootstrap_state("not started", false);
-        let (mut ctx, dir) = test_tool_context();
-        let error = match ctx.tor_client() {
-            Ok(_) => panic!("a fresh context must not have a Tor connection"),
-            Err(error) => error.to_string(),
+        // Every read and write of the guarded bootstrap state happens under
+        // the lock; the guard ends before the shutdown awaits so the std
+        // Mutex is never held across an await point. That is safe here:
+        // `shutdown` only writes the guarded state through `mark_closed`,
+        // which needs an installed Tor client — and this context has none.
+        let (mut ctx, dir) = {
+            let _guard = internet::STATUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            internet::set_bootstrap_state("not started", false);
+            let (ctx, dir) = test_tool_context();
+            let error = match ctx.tor_client() {
+                Ok(_) => panic!("a fresh context must not have a Tor connection"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("Tor connection is not established"));
+            (ctx, dir)
         };
-        assert!(error.contains("Tor connection is not established"));
         // Shutdown is idempotent even when no connection was installed.
         ctx.shutdown().await;
         ctx.shutdown().await;
