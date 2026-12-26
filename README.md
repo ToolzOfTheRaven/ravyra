@@ -201,6 +201,12 @@ Kitty graphics, a side panel and full mouse support.
 and rasterises it, so this cannot drift from the UI it documents. Regenerate it
 with the ignored `the_readme_screenshot` test.*
 
+**Fonts: Nerd Fonts are not required.** The interface draws ordinary Unicode —
+box-drawing rules, `✓`, `✗`, `»` and a braille spinner — so any monospace font
+with normal Unicode coverage renders it. The theme's identity marks are emoji, so
+a color emoji font makes them appear; without one they fall back to the ASCII
+`symbol_ascii()` variant. `RAVYRA_GLYPHS=ascii` forces the plain set.
+
 ```
 ╭────────────────────────────────────────────────────────────────────────────╮
 │ 🍒 RAVYRA v0.2.1                                       CONTEXT: 31.1% / 131k │
@@ -367,7 +373,7 @@ Everything persists under `~/.ravyra/`:
 |---|---|
 | `RAVYRA_THEME` | light variants of the palette |
 | `NO_COLOR` | strips color — bold and underline still carry meaning |
-| `RAVYRA_GLYPHS` | `nerd` / `ascii` glyph sets (auto-detects C/POSIX locales) |
+| `RAVYRA_GLYPHS` | `unicode` / `ascii` glyph sets (`nerd` is an alias for `unicode`; auto-detects C/POSIX locales) |
 | `RAVYRA_INLINE_IMAGES` | `off` forces Kitty graphics off (tmux excluded by default) |
 | `RAVYRA_CONTEXT_WINDOW` | explicit override for auto-discovery |
 
