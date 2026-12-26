@@ -4,9 +4,25 @@ use super::git::detect_git_branch;
 use super::model::{AgentState, TranscriptItem};
 use super::recall;
 use super::App;
+/// Map a user message onto its transcript entry: a force-loaded skill's full
+/// message becomes a compact `Skill` card, anything else stays a plain user
+/// line. One owner for the conversion so the send path, the interjection path
+/// and session restore can never disagree about what a skill message looks
+/// like in the chat.
+pub(super) fn user_item(text: &str) -> TranscriptItem {
+    match crate::skills::parse_forced_skill(text) {
+        Some(skill) => TranscriptItem::Skill {
+            name: skill.name,
+            instructions: skill.body,
+            expanded: false,
+        },
+        None => TranscriptItem::User(text.to_string()),
+    }
+}
+
 impl App {
     pub fn push_user(&mut self, text: &str) {
-        self.transcript.push(TranscriptItem::User(text.to_string()));
+        self.transcript.push(user_item(text));
     }
 
     /// Mark the start of a turn (called when a message is dispatched).
@@ -261,6 +277,50 @@ mod tests {
                 .iter()
                 .any(|item| matches!(item, TranscriptItem::User(_))),
             "nothing lands in the chat before the flush delivers it"
+        );
+    }
+
+    /// A force-loaded skill message becomes a compact `Skill` card in the
+    /// transcript; ordinary user text stays a plain `User` line.
+    #[test]
+    fn push_user_renders_forced_skills_as_skill_cards() {
+        let mut app = App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            PathBuf::from("/tmp"),
+            temp_home("skill-card"),
+            None,
+        );
+        let message = crate::skills::build_force_load_message(
+            "godot",
+            std::path::Path::new("/tmp/skills/godot"),
+            "# Godot\n\nDo the thing.",
+            "",
+        );
+        app.push_user(&message);
+        match app.transcript.last().expect("a transcript entry") {
+            TranscriptItem::Skill {
+                name,
+                instructions,
+                expanded,
+            } => {
+                assert_eq!(name, "godot");
+                assert!(instructions.contains("# Godot"));
+                assert!(!expanded, "a fresh card starts folded");
+            }
+            other => panic!(
+                "expected a Skill card, got {}",
+                match other {
+                    TranscriptItem::User(_) => "a User line",
+                    _ => "another variant",
+                }
+            ),
+        }
+        app.push_user("plain text");
+        assert!(
+            matches!(app.transcript.last(), Some(TranscriptItem::User(_))),
+            "ordinary messages stay plain user lines"
         );
     }
 }

@@ -116,6 +116,14 @@ pub enum ToolStatus {
 /// One entry of the append-only transcript.
 pub enum TranscriptItem {
     User(String),
+    /// A force-loaded skill (`/skill:<name>`): the transcript shows a compact
+    /// card — headline plus the first few markdown lines — while the model
+    /// still receives the full instructions. `expanded` is Ctrl+O state.
+    Skill {
+        name: String,
+        instructions: String,
+        expanded: bool,
+    },
     Assistant {
         content: String,
         cancelled: bool,

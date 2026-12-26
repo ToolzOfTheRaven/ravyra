@@ -129,10 +129,10 @@ impl App {
     fn handle_control_key(&mut self, key: KeyEvent) -> InputAction {
         match key.code {
             KeyCode::Char('c') => InputAction::Quit,
-            // Open or fold the newest turn's thinking box. Each turn keeps its
-            // own box, so this is per-message state, not a view toggle.
+            // Open or fold the nearest expandable block from the transcript
+            // bottom: the last skill card first, else the newest thinking box.
             KeyCode::Char('o') | KeyCode::Char('O') => {
-                self.toggle_last_thinking();
+                self.toggle_nearest_expandable();
                 InputAction::None
             }
             // Full write/edit preview overlay for the latest diff card (§4).
@@ -485,5 +485,72 @@ mod tests {
         // it does not toggle a thinking box underneath the overlay.
         app.handle_key(ctrl(KeyCode::Char('o')));
         assert!(app.preview.is_none());
+    }
+
+    /// Ctrl+O acts on the nearest expandable block from the bottom: the
+    /// newest thinking box wins while it is last, a Skill card pushed
+    /// after it takes over, and each toggle leaves the other untouched.
+    #[test]
+    fn ctrl_o_follows_the_nearest_expandable_block() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Skill {
+            name: "godot".to_string(),
+            instructions: "do the thing".to_string(),
+            expanded: false,
+        });
+        app.transcript.push(TranscriptItem::Assistant {
+            content: "<thinking>hmm</thinking>answer".to_string(),
+            cancelled: false,
+            thinking_open: false,
+        });
+
+        // Newest block is the thinking box: it toggles, the card does not.
+        app.handle_key(ctrl(KeyCode::Char('o')));
+        assert!(
+            matches!(
+                &app.transcript[1],
+                TranscriptItem::Assistant {
+                    thinking_open: true,
+                    ..
+                }
+            ),
+            "the newest thinking box must open"
+        );
+        assert!(
+            matches!(
+                &app.transcript[0],
+                TranscriptItem::Skill {
+                    expanded: false,
+                    ..
+                }
+            ),
+            "the older skill card must not move"
+        );
+
+        // A skill card pushed after it becomes the nearest expandable.
+        app.transcript.push(TranscriptItem::Skill {
+            name: "pixy".to_string(),
+            instructions: "more lines".to_string(),
+            expanded: false,
+        });
+        app.handle_key(ctrl(KeyCode::Char('o')));
+        assert!(
+            matches!(
+                &app.transcript[2],
+                TranscriptItem::Skill { expanded: true, .. }
+            ),
+            "the newer skill card must open"
+        );
+        assert!(
+            matches!(
+                &app.transcript[1],
+                TranscriptItem::Assistant {
+                    thinking_open: true,
+                    ..
+                }
+            ),
+            "the thinking box keeps its state untouched"
+        );
     }
 }

@@ -54,7 +54,7 @@ impl App {
                 "user" if content.starts_with(compaction::SUMMARY_PREFIX) => {
                     TranscriptItem::Note("earlier turns compacted into a summary".to_string())
                 }
-                "user" => TranscriptItem::User(content.to_string()),
+                "user" => super::turn::user_item(&content),
                 "assistant" => {
                     let visible = text_without_tool_call(&content);
                     if visible.trim().is_empty() {

@@ -18,6 +18,9 @@ use super::App;
 /// shoving the answer down the pane on every frame.
 const MIN_THINKING_ROWS: usize = 3;
 const THINKING_ROWS: usize = 12;
+/// Lines of the skill markdown visible while a force-loaded skill card is
+/// folded. Ctrl+O opens the whole file.
+const SKILL_CARD_ROWS: usize = 3;
 /// One logical transcript row before wrapping: the line to draw, the styled
 /// prefix that wrapped continuation lines repeat (hanging indent — thinking
 /// gutter, quote bar, list marker), and the tool card that owns the row for
@@ -129,6 +132,13 @@ impl App {
                     rows.push(TranscriptRow::plain(
                         self.message_line(DisplayRole::User, text.clone()),
                     ));
+                }
+                TranscriptItem::Skill {
+                    name,
+                    instructions,
+                    expanded,
+                } => {
+                    rows.extend(Self::skill_card_rows(name, instructions, *expanded, width));
                 }
                 TranscriptItem::Assistant {
                     content,
@@ -303,6 +313,56 @@ impl App {
         format!("[{}] {} > ", self.user_name, glyphs::star())
     }
 
+    /// Rows of a force-loaded skill card: a titled top border, the first
+    /// `SKILL_CARD_ROWS` markdown content lines (or all of them while
+    /// expanded), a fold/expand hint footer, and the bottom border. The
+    /// full instructions still reach the model unchanged — display-only.
+    fn skill_card_rows(
+        name: &str,
+        instructions: &str,
+        expanded: bool,
+        width: u16,
+    ) -> Vec<TranscriptRow> {
+        let width = (width as usize).max(16);
+        let mut rows = vec![TranscriptRow::plain(Self::boxed_top_border(
+            &format!("Skill: {} loaded", name),
+            "",
+            width,
+        ))];
+        // Blank separator lines between paragraphs are not content: they
+        // neither count toward the preview lines nor the hidden hint.
+        let content: Vec<markdown::RenderedLine> = markdown::render(instructions)
+            .into_iter()
+            .filter(|line| {
+                !line
+                    .line
+                    .spans
+                    .iter()
+                    .all(|span| span.content.trim().is_empty())
+            })
+            .collect();
+        let hidden = content.len().saturating_sub(SKILL_CARD_ROWS);
+        let body: &[markdown::RenderedLine] = if expanded {
+            &content
+        } else {
+            &content[..content.len().min(SKILL_CARD_ROWS)]
+        };
+        rows.extend(body.iter().cloned().map(TranscriptRow::from_rendered));
+        if expanded {
+            rows.push(TranscriptRow::plain(Line::from(Span::styled(
+                "Ctrl+O folds",
+                theme::tool_text(),
+            ))));
+        } else if hidden > 0 {
+            rows.push(TranscriptRow::plain(Line::from(Span::styled(
+                format!("… {} more lines — Ctrl+O expands", hidden),
+                theme::tool_text(),
+            ))));
+        }
+        rows.push(TranscriptRow::plain(Self::card_bottom_border(width)));
+        rows
+    }
+
     fn message_line(&self, role: DisplayRole, content: String) -> Line<'static> {
         let (label, label_style, text_style) = match role {
             // The user's own name, not an anonymous `[USER]` slot: the
@@ -340,6 +400,7 @@ mod tests {
 
     use super::{MIN_THINKING_ROWS, THINKING_ROWS};
     use crate::tui::app::model::{StreamingBuf, TranscriptItem};
+    use crate::tui::app::App;
     /// Thinking paragraphs keep their gutter on every wrapped row: wrapped
     /// continuation lines align under the block text (hanging indent) instead
     /// of drifting to column 0 — the ragged look from the reported screenshot.
@@ -502,7 +563,7 @@ mod tests {
             "a folded box must offer the key that opens it: {folded}"
         );
 
-        app.toggle_last_thinking();
+        app.toggle_nearest_expandable();
         let opened = transcript_text(&app);
         assert_eq!(
             opened.matches("Ctrl+O folds").count(),
@@ -515,5 +576,62 @@ mod tests {
             "the older box must stay folded while the newest one opens"
         );
         assert!(opened.contains("answer 2"), "the answer text was lost");
+    }
+
+    /// The folded skill card shows the headline, the first markdown body
+    /// lines and the expand hint — never the tail; Ctrl+O opens the whole
+    /// file and the footer offers to fold it back.
+    #[test]
+    fn skill_card_folds_to_a_preview_and_opens_with_ctrl_o() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Skill {
+            name: "godot".to_string(),
+            instructions: "line one\n\nline two\n\nline three\n\nline four".to_string(),
+            expanded: false,
+        });
+        let text = |app: &App| {
+            let (lines, _) = app.chat_lines(80);
+            lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let folded = text(&app);
+        assert!(
+            folded.contains("Skill: godot loaded"),
+            "the card needs its headline: {folded}"
+        );
+        assert!(folded.contains("line three"), "the preview body is missing");
+        assert!(
+            !folded.contains("line four"),
+            "the folded card must hide the tail: {folded}"
+        );
+        assert!(
+            folded.contains("Ctrl+O expands"),
+            "the folded card must offer the key: {folded}"
+        );
+
+        app.handle_key(ctrl(crossterm::event::KeyCode::Char('o')));
+        let opened = text(&app);
+        assert!(
+            opened.contains("line four"),
+            "Ctrl+O must open the whole skill: {opened}"
+        );
+        assert!(
+            opened.contains("Ctrl+O folds"),
+            "the expanded card must offer to fold back: {opened}"
+        );
+        assert!(
+            !opened.contains("more lines"),
+            "nothing is hidden while expanded: {opened}"
+        );
     }
 }

@@ -167,16 +167,12 @@ impl App {
             };
             format!("no skill `{name}` installed — available: {available}")
         })?;
-        let mut message = format!(
-            "[The user force-loaded the skill `{}` from {}. Follow its instructions.]\n\n{}",
-            skill.name,
-            skill.dir.display(),
-            skill.instructions()?
-        );
-        if !args.is_empty() {
-            message.push_str(&format!("\n\nArguments for this skill: {args}"));
-        }
-        Ok(message)
+        Ok(crate::skills::build_force_load_message(
+            &skill.name,
+            &skill.dir,
+            &skill.instructions()?,
+            args,
+        ))
     }
 
     /// Rebuild the palette's dynamic per-skill entries from the disk (§7).
