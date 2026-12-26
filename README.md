@@ -32,6 +32,8 @@ and paints, listens, remembers and wanders the web through Tor while it works.*
 
 ---
 
+<a id="why-ravyra"></a>
+
 ## ✨ why ravyra
 
 Most agent harnesses are a thin wrapper around somebody else's API. This one is
@@ -71,6 +73,8 @@ you can run untrusted: `bash` here is unsandboxed and runs as you. That is a
 design choice, stated plainly below.
 
 ---
+
+<a id="install"></a>
 
 ## 📦 install
 
@@ -118,6 +122,8 @@ Two things worth knowing:
 
 ---
 
+<a id="quick-start"></a>
+
 ## 🚀 quick start
 
 ```sh
@@ -141,6 +147,8 @@ Point it at any OpenAI-compatible server on loopback:
 > non-loopback `--base-url` is rejected outright — the harness is local-only.
 
 ---
+
+<a id="the-tools"></a>
 
 ## 🧰 the tools
 
@@ -178,6 +186,8 @@ Every one of them is built to the same contract, and the contract is the point:
   render can be verified instead of trusted.
 
 ---
+
+<a id="the-tui"></a>
 
 ## 🖥️ the TUI
 
@@ -250,6 +260,8 @@ Everything else typed with a leading `/` goes to the model.
 
 ---
 
+<a id="how-it-stays-coherent"></a>
+
 ## 🧠 how it stays coherent
 
 Long conversations eat their own context, so the harness does not just drop old
@@ -292,6 +304,8 @@ tokenizer nobody knows.
 
 ---
 
+<a id="network-policy"></a>
+
 ## 🧅 network policy
 
 `internet` is the **only** network-facing tool, and it routes every byte through
@@ -314,6 +328,8 @@ local-model chat keep working.
 > anyway. The one standing exception is `git push`.
 
 ---
+
+<a id="configuration"></a>
 
 ## ⚙️ configuration
 
@@ -381,6 +397,8 @@ per request:
 
 ---
 
+<a id="architecture"></a>
+
 ## 🏗️ architecture
 
 Two halves that never share state. The agent worker is a tokio task owning the
@@ -428,6 +446,8 @@ Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
 
 ---
 
+<a id="development"></a>
+
 ## 🔧 development
 
 ```sh
@@ -447,6 +467,8 @@ find src -name '*.rs' | xargs wc -l | tail -1   # ~51,000 lines
 
 ---
 
+<a id="safety-note"></a>
+
 ## 🛡️ safety note
 
 `ravyra` is a **local single-user harness**.
@@ -461,6 +483,8 @@ find src -name '*.rs' | xargs wc -l | tail -1   # ~51,000 lines
 What that does **not** buy you is listed in the disclaimer below.
 
 ---
+
+<a id="disclaimer"></a>
 
 ## ⚠️ disclaimer
 
