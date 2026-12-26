@@ -405,7 +405,8 @@ hardcode the fallback back in as the default path.
 
 **Slash commands** (`tui/app/commands.rs`): `/help`, `/clear`, `/models`,
 `/customprovider`, `/persona`, `/plan on|off|status`, `/sessions`, `/skills`,
-`/skill:<name> [args]`, `/mcp`, `/themes`, `/doctor`, `/quit`.
+`/mcp`, `/themes`, `/doctor`, `/quit`, plus one dynamic `/skill:<name>` entry
+per installed skill (the generic `/skill:` command is gone).
 
 **Skills.** `skills::discover` scans `~/.ravyra/skills` recursively for
 folders containing a `SKILL.md` (frontmatter: `name`, `description`,
@@ -417,7 +418,12 @@ name + description + path — full instructions stay out of context until the
 model `read`s a `SKILL.md`. `disable-model-invocation: true` hides a skill
 from the prompt but keeps it callable via `/skill:<name>`, which expands in
 `tui/app/input.rs::handle_enter` *before* the normal send path so queueing,
-interjection and history treat it like any other message. A malformed skill is
+interjection and history treat it like any other message. The slash palette
+lists one dynamic `/skill:<name>` command per installed skill (cached in
+`App.skill_commands`, rebuilt by `App::refresh_skill_commands` while the
+palette is open, on Enter, and from the `/skills` arm) — there is no generic
+`/skill:` palette entry, so every offered skill command names a skill that
+really exists on disk. A malformed skill is
 skipped with a warning; a name collision keeps the first discovered skill.
 
 **MCP management.** Both `ravyra mcp list|install|remove|enable|disable` and

@@ -11,6 +11,12 @@ impl App {
         self.input.insert_str(self.cursor, text);
         self.cursor += text.len();
         self.palette_sel = 0;
+        // The palette's per-skill rows mirror the disk: refresh while the
+        // palette is open, so a skill installed mid-session shows up on the
+        // very next keystroke instead of after a restart.
+        if self.palette_active() {
+            self.refresh_skill_commands();
+        }
     }
 
     pub(super) fn backspace(&mut self) {

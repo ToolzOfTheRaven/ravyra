@@ -117,6 +117,10 @@ pub struct App {
     attachments: Vec<String>,
     /// Selected row of the slash-command palette.
     palette_sel: usize,
+    /// Dynamic palette rows: one `("/skill:<name>", description)` per installed
+    /// skill, rebuilt while the palette is open and after `/skills`, so a
+    /// mid-session addition appears without a restart (§7).
+    skill_commands: Vec<(String, String)>,
     history: Vec<String>,
     history_pos: Option<usize>,
     scroll: u16,

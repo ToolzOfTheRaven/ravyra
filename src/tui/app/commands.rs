@@ -20,7 +20,9 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/plan", "PLAN.md planning mode: on | off | status"),
     ("/sessions", "restore a session for this folder"),
     ("/skills", "list the skills installed in ~/.ravyra/skills"),
-    ("/skill:", "force-load a skill: /skill:<name> [args]"),
+    // No generic "/skill:" row here: every installed skill contributes its
+    // own concrete "/skill:<name>" command from the dynamic cache (see
+    // `skill_palette_entries`), so the palette lists what actually exists.
     ("/mcp", "install and manage MCP servers"),
     ("/doctor", "probe the endpoint and the local backends"),
     ("/themes", "open the color theme picker dialog"),
@@ -45,7 +47,7 @@ Type `/` and press Tab to complete a command.
 | `/plan` | `on` · `off` · `status` — PLAN.md mode |
 | `/sessions` | restore a session for this folder |
 | `/skills` | list the skills installed in `~/.ravyra/skills/` |
-| `/skill:<name>` | force-load a skill: `/skill:<name> [args]` |
+| `/skill:<name>` | force-load a skill — every installed skill gets its own palette entry |
 | `/mcp` | install and manage MCP servers (`list` · `install` · `remove` · `enable` · `disable`) |
 | `/doctor` | probe the endpoint and local backends |
 | `/themes` | open the theme picker |
@@ -99,6 +101,17 @@ Each turn keeps its **own** thinking box, so a long session reads as a stack of 
 | `~/.ravyra/memory.jsonl` | stored facts and episodes |
 
 `/forget` deletes the last two outright — no trash, no undo. The running session keeps what its prompt was already built from; a new session starts empty."#;
+
+/// One `("/skill:<name>", description)` palette entry per installed skill.
+///
+/// The generic `/skill:` command is gone; these dynamic rows are how a skill
+/// is invoked from the palette, so each row names a skill that really exists.
+fn skill_palette_entries(set: &crate::skills::SkillSet) -> Vec<(String, String)> {
+    set.skills
+        .iter()
+        .map(|skill| (format!("/skill:{}", skill.name), skill.description.clone()))
+        .collect()
+}
 
 /// Case-insensitive subsequence match for the palette (§7 fuzzy match).
 pub(super) fn fuzzy_match(query: &str, candidate: &str) -> bool {
@@ -164,6 +177,15 @@ impl App {
             message.push_str(&format!("\n\nArguments for this skill: {args}"));
         }
         Ok(message)
+    }
+
+    /// Rebuild the palette's dynamic per-skill entries from the disk (§7).
+    ///
+    /// Called while the palette is open and after `/skills`, so a skill copied
+    /// into the folder mid-session appears as its own `/skill:<name>` command
+    /// without a restart.
+    pub(super) fn refresh_skill_commands(&mut self) {
+        self.skill_commands = skill_palette_entries(&crate::skills::discover(&self.home));
     }
 
     pub(super) fn run_command(&mut self, text: &str) -> Option<InputAction> {
@@ -285,6 +307,9 @@ impl App {
                 // startup show up without a restart, and the folder itself is
                 // created here if it does not exist yet.
                 let set = crate::skills::discover(&self.home);
+                // The palette's dynamic rows mirror this listing: refresh them
+                // from the same scan instead of discovering a second time.
+                self.skill_commands = skill_palette_entries(&set);
                 let root = self.home.join("skills");
                 let mut lines: Vec<String> = Vec::new();
                 for skill in &set.skills {
@@ -529,6 +554,8 @@ mod tests {
     use crate::tui::app::App;
     use crate::tui::chrome::theme::THEME_TEST_LOCK;
     use std::path::PathBuf;
+
+    use crossterm::event::KeyCode;
 
     use super::{parse_mcp_command, HELP_TEXT, SLASH_COMMANDS};
     use crate::models::{ModelConfig, ThinkingMode};
@@ -1069,6 +1096,100 @@ mod tests {
             !bare.contains("Arguments for this skill"),
             "no args, no args section: {bare}"
         );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Every installed skill is offered as its own concrete palette command,
+    /// and the generic `/skill:` row stays gone. A skill command may only be
+    /// offered when that skill exists on disk — a generic row would hand the
+    /// user a command that fails until they happen to know the syntax.
+    #[test]
+    fn every_installed_skill_gets_its_own_palette_command() {
+        let home = temp_home("skill-palette");
+        write_skill(&home, "godot", "# Godot\n\nRun the editor.");
+        let mut app = skill_test_app(home.clone());
+
+        // Through the real key path: inserting "/" opens the palette, and
+        // opening it is what fills the cached skill commands.
+        app.handle_key(key(KeyCode::Char('/')));
+
+        let candidates = app.palette_candidates();
+        let names: Vec<&str> = candidates.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(
+            names.contains(&"/skill:godot"),
+            "the installed skill is offered as its own command: {names:?}"
+        );
+        assert!(
+            !names.contains(&"/skill:"),
+            "the generic entry must stay gone: {names:?}"
+        );
+        let godot = candidates
+            .iter()
+            .find(|(name, _)| name == "/skill:godot")
+            .expect("the godot row");
+        assert_eq!(
+            godot.1, "does godot things",
+            "the description comes from the skill frontmatter"
+        );
+        // The static table must not resurrect the generic command either.
+        assert!(
+            !SLASH_COMMANDS.iter().any(|(name, _)| *name == "/skill:"),
+            "the generic /skill: row must not return to SLASH_COMMANDS"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A skill installed mid-session shows up on the next keystroke — the
+    /// palette does not need a restart to see new skills.
+    #[test]
+    fn a_skill_added_mid_session_shows_up_on_the_next_keystroke() {
+        let home = temp_home("skill-palette-live");
+        let mut app = skill_test_app(home.clone());
+
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(
+            !app.palette_candidates()
+                .iter()
+                .any(|(name, _)| name.starts_with("/skill:")),
+            "nothing to offer before the skill exists"
+        );
+
+        write_skill(&home, "godot", "# Godot");
+        app.handle_key(key(KeyCode::Char('g')));
+
+        let candidates = app.palette_candidates();
+        let names: Vec<&str> = candidates.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(
+            names.contains(&"/skill:godot"),
+            "the mid-session skill appears without a restart: {names:?}"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Enter on a highlighted `/skill:<name>` row flows through the existing
+    /// expansion path: the palette hands `handle_enter` the row's text, and
+    /// the `/skill:` prefix branch turns it into the force-load message.
+    #[test]
+    fn enter_on_a_highlighted_skill_command_expands_the_skill() {
+        let home = temp_home("skill-palette-enter");
+        write_skill(&home, "godot", "# Godot\n\nRun the editor.");
+        let mut app = skill_test_app(home.clone());
+        app.input = "/skill:godot".to_string();
+        app.cursor = app.input.len();
+
+        match app.handle_key(key(KeyCode::Enter)) {
+            InputAction::Send(message) => {
+                assert!(
+                    message.contains("force-loaded the skill `godot`"),
+                    "the expansion ran: {message}"
+                );
+                assert!(
+                    message.contains("Run the editor."),
+                    "the skill body is included: {message}"
+                );
+            }
+            _ => panic!("expected a send, got something else"),
+        }
         std::fs::remove_dir_all(&home).ok();
     }
 

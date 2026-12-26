@@ -53,6 +53,7 @@ impl App {
             cursor: 0,
             attachments: Vec::new(),
             palette_sel: 0,
+            skill_commands: Vec::new(),
             history: Vec::new(),
             history_pos: None,
             scroll: 0,

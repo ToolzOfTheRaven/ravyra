@@ -742,7 +742,7 @@ fn cursor_spans(line: &str, col: usize, plain: Style) -> Vec<Span<'static>> {
 pub fn draw_command_palette(
     frame: &mut Frame,
     area: Rect,
-    candidates: &[(&str, &str)],
+    candidates: &[(String, String)],
     selected: usize,
 ) {
     if candidates.is_empty() || area.height < 3 {
