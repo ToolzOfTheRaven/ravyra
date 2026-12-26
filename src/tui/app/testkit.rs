@@ -319,6 +319,7 @@ pub(super) fn session_config(home: &Path, workdir: &Path) -> crate::config::Conf
         settings: crate::settings::Settings::default(),
         persona: crate::persona::Persona::default(),
         offline: false,
+        skills: Default::default(),
     }
 }
 

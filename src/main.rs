@@ -13,6 +13,7 @@ mod plan;
 mod prompt;
 mod session;
 mod settings;
+mod skills;
 mod tokens;
 mod tools;
 mod tui;

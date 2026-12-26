@@ -119,6 +119,9 @@ src/
                    models.yaml I/O
   persona.rs       Persona (user profile + ravyra profile) as persona.yaml
   settings.rs      Settings (appearance only: theme) as settings.yaml
+  skills.rs        Agent-style skills: recursive discovery of ~/.ravyra/skills
+                   (created if missing), SKILL.md frontmatter parsing and
+                   validation, name-collision rules, advertised() catalog
 
   ── model transport ──────────────────────────────────────────────────────
   llm.rs           LlmClient: registers the single local OpenAI-compatible
@@ -319,6 +322,7 @@ home dir and trims trailing `/` from `base_url`. Don't bypass it.
 | `settings.yaml` | `settings.rs` | appearance only — today just `theme` |
 | `models.yaml` | `models.rs` | endpoint, model, thinking, vision, token profile |
 | `mcp.yaml` | `mcp/config.rs` | installed MCP server launch recipes (command, args, env, enabled) |
+| `skills/<name>/SKILL.md` | `skills.rs` | one folder per skill; the folder is created on startup if missing |
 | `memory.jsonl` | `memory.rs` | append-only facts *and* episodes |
 | `journal.md` | `journal.rs` | Ravyra's own journal, injected at session start |
 | `sessions/*.jsonl` | `session.rs` | transcripts + `compaction_checkpoint` records |
@@ -400,8 +404,21 @@ and the worker's compaction policy share the one resolved value. Don't
 hardcode the fallback back in as the default path.
 
 **Slash commands** (`tui/app/commands.rs`): `/help`, `/clear`, `/models`,
-`/customprovider`, `/persona`, `/plan on|off|status`, `/sessions`, `/mcp`,
-`/themes`, `/doctor`, `/quit`.
+`/customprovider`, `/persona`, `/plan on|off|status`, `/sessions`, `/skills`,
+`/skill:<name> [args]`, `/mcp`, `/themes`, `/doctor`, `/quit`.
+
+**Skills.** `skills::discover` scans `~/.ravyra/skills` recursively for
+folders containing a `SKILL.md` (frontmatter: `name`, `description`,
+`disable-model-invocation`), creating the folder on startup if absent. It runs
+once per agent run in `agent::run` (warnings via `notify::note`, never fatal)
+and once more inside `/skills` and `/skill:<name>`, so skills installed mid-run
+are usable without a restart. `agent/prompt.rs::skills_note` advertises only
+name + description + path — full instructions stay out of context until the
+model `read`s a `SKILL.md`. `disable-model-invocation: true` hides a skill
+from the prompt but keeps it callable via `/skill:<name>`, which expands in
+`tui/app/input.rs::handle_enter` *before* the normal send path so queueing,
+interjection and history treat it like any other message. A malformed skill is
+skipped with a warning; a name collision keeps the first discovered skill.
 
 **MCP management.** Both `ravyra mcp list|install|remove|enable|disable` and
 `/mcp [list] | install | remove | enable | disable` edit the same `mcp.yaml`:

@@ -83,7 +83,14 @@ pub enum WorkerCommand {
 /// Mode, and a Tor bootstrap failure also degrades to Offline Mode. Only the
 /// `internet` tool is unavailable in those cases — file editing and local-model
 /// chat keep working.
-pub async fn run(config: Config) -> Result<()> {
+pub async fn run(mut config: Config) -> Result<()> {
+    // Skills are discovered once per run, like the MCP load below: warnings
+    // are noted and a broken skills folder degrades to an empty catalog,
+    // never a failed launch.
+    config.skills = crate::skills::discover(&config.home);
+    for warning in &config.skills.warnings {
+        crate::notify::note(warning.clone());
+    }
     let mut ctx = tools::ToolContext::new(config.clone());
     internet::setup_internet(&config, &mut ctx).await;
     // MCP servers start in parallel with the rest of startup; a malformed

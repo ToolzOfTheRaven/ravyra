@@ -7,17 +7,19 @@ use crate::journal;
 use crate::memory;
 use crate::prompt::system_prompt;
 use crate::session::Session;
+use crate::skills;
 use crate::tools;
 
-/// The system message for a session: persona + tool schemas + durable
-/// memory facts + journal excerpt + image capability note.
+/// The system message for a session: persona + tool schemas + skill catalog
+/// + durable memory facts + journal excerpt + image capability note.
 pub(crate) fn system_message(config: &Config) -> Value {
     json!({
         "role": "system",
         "content": format!(
-            "{}\n\nAvailable tools:\n{}{}{}{}",
+            "{}\n\nAvailable tools:\n{}{}{}{}{}",
             system_prompt(&config.persona),
             tools::tool_schemas(config),
+            skills_note(config),
             memory_note(config),
             journal_note(config),
             image_capability_note(config)
@@ -110,6 +112,30 @@ fn memory_note(config: &Config) -> String {
     note
 }
 
+/// The skills block: a catalog of globally installed skills — name, routing
+/// description and path only. The full instructions deliberately stay out of
+/// context until the model `read`s the matching `SKILL.md`; that laziness is
+/// the whole point of the mechanism (progressive disclosure, pi-style).
+fn skills_note(config: &Config) -> String {
+    let advertised: Vec<&skills::Skill> = config.skills.advertised().collect();
+    if advertised.is_empty() {
+        return String::new();
+    }
+    let mut note = String::from(
+        "\n\n<skills>\n         Globally installed skills. This catalog lists only the name, description\n         and path of each skill — when a task matches one, `read` its SKILL.md\n         and follow it before doing the work. Files bundled with a skill resolve\n         relative to that skill's directory.\n",
+    );
+    for skill in advertised {
+        note.push_str(&format!(
+            "- {}: {} ({})\n",
+            skill.name,
+            skill.description,
+            skill.dir.display()
+        ));
+    }
+    note.push_str("</skills>");
+    note
+}
+
 /// Note about multimodal image input so the model knows how to use it.
 fn image_capability_note(config: &Config) -> String {
     if !config.model_supports_images {
@@ -157,6 +183,76 @@ mod tests {
     fn an_empty_memory_renders_nothing() {
         let (config, dir) = temp_config();
         assert!(memory_note(&config).is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The catalog advertises name, description and path — and never the body.
+    /// Progressive disclosure is the contract: instructions enter the context
+    /// only when the model `read`s the SKILL.md itself.
+    #[test]
+    fn skills_are_advertised_by_name_description_and_path_only() {
+        let (mut config, dir) = temp_config();
+        let skill_dir = dir.join("skills").join("pdf-tools");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: pdf-tools\ndescription: Extract text from PDFs.\n---\n\n# Full instructions that must stay out of the prompt\n",
+        )
+        .unwrap();
+        config.skills = crate::skills::discover(&config.home);
+
+        let content = system_message(&config)["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(content.contains("<skills>"), "a skills block is rendered");
+        assert!(content.contains("pdf-tools"), "the name is listed");
+        assert!(
+            content.contains("Extract text from PDFs."),
+            "the description is listed"
+        );
+        assert!(
+            content.contains(&skill_dir.display().to_string()),
+            "the directory is listed"
+        );
+        assert!(
+            !content.contains("Full instructions"),
+            "the body stays out of context until read"
+        );
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// `disable-model-invocation` skills stay out of the catalog; with nothing
+    /// else to advertise, no empty block is rendered.
+    #[test]
+    fn manual_only_skills_are_not_advertised() {
+        let (mut config, dir) = temp_config();
+        let skill_dir = dir.join("skills").join("deploy");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: Ship releases.\ndisable-model-invocation: true\n---\n\nInstructions.\n",
+        )
+        .unwrap();
+        config.skills = crate::skills::discover(&config.home);
+
+        let content = system_message(&config)["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!content.contains("<skills>"), "nothing else to advertise");
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// No skills installed means no block — same rule as the other notes.
+    #[test]
+    fn no_skills_renders_no_block() {
+        let (config, dir) = temp_config();
+        let message = system_message(&config);
+        let content = message["content"].as_str().unwrap();
+        assert!(!content.contains("<skills>"));
         std::fs::remove_dir_all(dir).ok();
     }
 

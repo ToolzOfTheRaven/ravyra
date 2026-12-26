@@ -19,6 +19,8 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/persona", "edit your profile and ravyra's persona"),
     ("/plan", "PLAN.md planning mode: on | off | status"),
     ("/sessions", "restore a session for this folder"),
+    ("/skills", "list the skills installed in ~/.ravyra/skills"),
+    ("/skill:", "force-load a skill: /skill:<name> [args]"),
     ("/mcp", "install and manage MCP servers"),
     ("/doctor", "probe the endpoint and the local backends"),
     ("/themes", "open the color theme picker dialog"),
@@ -42,6 +44,8 @@ Type `/` and press Tab to complete a command.
 | `/persona` | your profile and ravyra's persona |
 | `/plan` | `on` · `off` · `status` — PLAN.md mode |
 | `/sessions` | restore a session for this folder |
+| `/skills` | list the skills installed in `~/.ravyra/skills/` |
+| `/skill:<name>` | force-load a skill: `/skill:<name> [args]` |
 | `/mcp` | install and manage MCP servers (`list` · `install` · `remove` · `enable` · `disable`) |
 | `/doctor` | probe the endpoint and local backends |
 | `/themes` | open the theme picker |
@@ -89,6 +93,7 @@ Each turn keeps its **own** thinking box, so a long session reads as a stack of 
 | `~/.ravyra/mcp.yaml` | installed MCP server launch recipes |
 | `~/.ravyra/persona.yaml` | your profile and ravyra's persona |
 | `~/.ravyra/sessions/` | transcripts, tagged by working directory |
+| `~/.ravyra/skills/` | one folder per skill, each with a `SKILL.md` |
 | `PLAN.md` | the plan `/plan on` re-reads every turn |
 | `~/.ravyra/journal.md` | ravyra's own journal |
 | `~/.ravyra/memory.jsonl` | stored facts and episodes |
@@ -123,6 +128,44 @@ pub(super) fn common_prefix(items: &[String]) -> String {
 
 impl App {
     /// Run an exact local slash command; None when the text isn't one.
+    /// Expand `/skill:<name> [args]` into the message that force-loads a
+    /// skill: its full instructions plus the user's arguments. An unknown
+    /// name fails with the installed list, so recovery is one keystroke.
+    pub(super) fn expand_skill_invocation(&self, text: &str) -> Result<String, String> {
+        let rest = text
+            .strip_prefix("/skill:")
+            .ok_or_else(|| "usage: /skill:<name> [args]".to_string())?;
+        let (name, args) = match rest.split_once(' ') {
+            Some((name, args)) => (name.trim(), args.trim()),
+            None => (rest.trim(), ""),
+        };
+        if name.is_empty() {
+            return Err("usage: /skill:<name> [args]".to_string());
+        }
+        // Re-discovered on every invocation: skills installed since startup
+        // are usable immediately.
+        let set = crate::skills::discover(&self.home);
+        let skill = set.get(name).ok_or_else(|| {
+            let installed: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
+            let available = if installed.is_empty() {
+                "none yet — put folders with a SKILL.md into ~/.ravyra/skills".to_string()
+            } else {
+                installed.join(", ")
+            };
+            format!("no skill `{name}` installed — available: {available}")
+        })?;
+        let mut message = format!(
+            "[The user force-loaded the skill `{}` from {}. Follow its instructions.]\n\n{}",
+            skill.name,
+            skill.dir.display(),
+            skill.instructions()?
+        );
+        if !args.is_empty() {
+            message.push_str(&format!("\n\nArguments for this skill: {args}"));
+        }
+        Ok(message)
+    }
+
     pub(super) fn run_command(&mut self, text: &str) -> Option<InputAction> {
         let (name, rest) = text.split_once(' ').unwrap_or((text, ""));
         let arg = rest.trim();
@@ -235,6 +278,42 @@ impl App {
                 self.dialog = Some(settings::SettingsDialog::Sessions(
                     settings::SessionPicker::new(sessions),
                 ));
+                Some(InputAction::None)
+            }
+            "/skills" => {
+                // Re-discovered on every call: skills added or fixed since
+                // startup show up without a restart, and the folder itself is
+                // created here if it does not exist yet.
+                let set = crate::skills::discover(&self.home);
+                let root = self.home.join("skills");
+                let mut lines: Vec<String> = Vec::new();
+                for skill in &set.skills {
+                    let mode = if skill.disable_model_invocation {
+                        "manual only"
+                    } else {
+                        "model-invocable"
+                    };
+                    lines.push(format!(
+                        "  {} — {} [{mode}]\n    {}",
+                        skill.name,
+                        skill.description,
+                        skill.dir.display()
+                    ));
+                }
+                for warning in &set.warnings {
+                    lines.push(format!("  ! {warning}"));
+                }
+                if lines.is_empty() {
+                    lines.push(format!(
+                        "no skills yet — each skill is a folder under {} with a SKILL.md",
+                        root.display()
+                    ));
+                }
+                self.transcript.push(TranscriptItem::Note(format!(
+                    "skills in {}:\n{}",
+                    root.display(),
+                    lines.join("\n")
+                )));
                 Some(InputAction::None)
             }
             "/persona" => {
@@ -940,5 +1019,114 @@ mod tests {
             }
             _other => panic!("expected a note, got something else"),
         }
+    }
+
+    /// Write a minimal valid skill into `<home>/skills/<name>/SKILL.md`.
+    fn write_skill(home: &std::path::Path, name: &str, body: &str) {
+        let dir = home.join("skills").join(name);
+        std::fs::create_dir_all(&dir).expect("create skill dir");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: does {name} things\n---\n\n{body}\n"),
+        )
+        .expect("write SKILL.md");
+    }
+
+    fn skill_test_app(home: std::path::PathBuf) -> App {
+        App::new(
+            "test-model".to_string(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            ThinkingMode::Off,
+            std::path::PathBuf::from("/tmp"),
+            home,
+            None,
+        )
+    }
+
+    #[test]
+    fn skill_invocation_expands_to_instructions_plus_args() {
+        let home = temp_home("skill-expand");
+        write_skill(&home, "pdf-tools", "# PDF tools\n\nUse pdftk.");
+        let app = skill_test_app(home.clone());
+
+        let message = app
+            .expand_skill_invocation("/skill:pdf-tools merge these three files")
+            .expect("expands");
+        assert!(message.contains("# PDF tools"), "body included: {message}");
+        assert!(
+            message.contains("Arguments for this skill: merge these three files"),
+            "args appended: {message}"
+        );
+        assert!(
+            !message.contains("description:"),
+            "frontmatter stripped: {message}"
+        );
+
+        let bare = app
+            .expand_skill_invocation("/skill:pdf-tools")
+            .expect("expands without args");
+        assert!(
+            !bare.contains("Arguments for this skill"),
+            "no args, no args section: {bare}"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn unknown_skill_names_the_installed_set() {
+        let home = temp_home("skill-unknown");
+        write_skill(&home, "pdf-tools", "body");
+        let app = skill_test_app(home.clone());
+
+        let error = app
+            .expand_skill_invocation("/skill:nope")
+            .expect_err("unknown skill must fail");
+        assert!(error.contains("no skill `nope`"), "names the miss: {error}");
+        assert!(error.contains("pdf-tools"), "lists installed: {error}");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn empty_skill_name_is_a_usage_error() {
+        let home = temp_home("skill-empty-name");
+        let app = skill_test_app(home.clone());
+        let error = app
+            .expand_skill_invocation("/skill:")
+            .expect_err("usage error");
+        assert!(error.contains("usage"), "{error}");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn skills_command_lists_every_skill_with_its_mode() {
+        let home = temp_home("skills-list");
+        write_skill(&home, "pdf-tools", "body");
+        // A manual-only skill shows up here but stays out of the prompt.
+        let manual_dir = home.join("skills").join("deploy");
+        std::fs::create_dir_all(&manual_dir).expect("create manual dir");
+        std::fs::write(
+            manual_dir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: ships it\ndisable-model-invocation: true\n---\n\nbody\n",
+        )
+        .expect("write manual SKILL.md");
+
+        let mut app = skill_test_app(home.clone());
+        let action = app.run_command("/skills");
+        assert!(matches!(action, Some(InputAction::None)));
+
+        let listing: String = app
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Note(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<String>>()
+            .join("\n");
+        assert!(listing.contains("pdf-tools"), "{listing}");
+        assert!(listing.contains("model-invocable"), "{listing}");
+        assert!(listing.contains("deploy"), "{listing}");
+        assert!(listing.contains("manual only"), "{listing}");
+        std::fs::remove_dir_all(&home).ok();
     }
 }
