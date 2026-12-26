@@ -543,14 +543,6 @@ pub fn error_text() -> Style {
     Style::default().fg(tint(palette().red))
 }
 
-/// Caution text: the same red as an error, but bold. Red alone would read as
-/// "something broke"; bold is what separates a consequence the user opted
-/// into from a failure they did not.
-pub fn warning_text() -> Style {
-    Style::default()
-        .fg(tint(palette().red))
-        .add_modifier(Modifier::BOLD)
-}
 pub fn ok_text() -> Style {
     Style::default().fg(tint(palette().ok))
 }

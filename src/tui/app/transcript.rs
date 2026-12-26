@@ -48,25 +48,6 @@ impl TranscriptRow {
         }
     }
 
-    /// One caution line. The glyph marks the head of the block; the indent
-    /// hangs so a wrapped continuation stays visually attached to the line it
-    /// came from instead of drifting to the margin.
-    fn warning(line: &str, first: bool) -> Self {
-        let mut spans = Vec::new();
-        if first {
-            spans.push(Span::styled(
-                format!("{} ", glyphs::warning()),
-                theme::warning_text(),
-            ));
-        }
-        spans.push(Span::styled(line.to_string(), theme::warning_text()));
-        Self {
-            line: Line::from(spans),
-            hanging: vec![Span::styled("  ".to_string(), theme::warning_text())],
-            owner: None,
-        }
-    }
-
     /// One thinking line: gutter bar on the first row, repeated as the
     /// hanging prefix so wrapped continuations stay attached to the block.
     fn thinking(line: &str) -> Self {
@@ -214,14 +195,6 @@ impl App {
                     rows.push(TranscriptRow::plain(
                         self.message_line(DisplayRole::System, text.clone()),
                     ));
-                }
-                TranscriptItem::Warning(text) => {
-                    // A caution block rather than a one-line note: every line
-                    // of it is red, so a long disclaimer cannot end in a
-                    // quiet line the eye skips.
-                    for (index, line) in text.lines().enumerate() {
-                        rows.push(TranscriptRow::warning(line, index == 0));
-                    }
                 }
                 TranscriptItem::Note(text) => {
                     rows.push(TranscriptRow::plain(Line::from(Span::styled(

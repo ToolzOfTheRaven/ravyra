@@ -57,9 +57,6 @@ pub fn dispatch(action: InputAction) -> Dispatch {
         InputAction::Interject(text) => Dispatch::Interject(text),
         InputAction::SetModel(cfg) => Dispatch::Forward(WorkerCommand::SetModel(cfg)),
         InputAction::SetPlanMode(enabled) => Dispatch::Forward(WorkerCommand::SetPlanMode(enabled)),
-        InputAction::SetSettings(settings) => {
-            Dispatch::Forward(WorkerCommand::SetSettings(settings))
-        }
         InputAction::ListModels => Dispatch::Forward(WorkerCommand::ListModels),
         InputAction::Doctor => Dispatch::Forward(WorkerCommand::Doctor),
         InputAction::RestoreSession(session) => {
@@ -439,13 +436,6 @@ mod tests {
         assert!(matches!(
             dispatch(InputAction::SetPlanMode(true)),
             Dispatch::Forward(WorkerCommand::SetPlanMode(true))
-        ));
-        assert!(matches!(
-            dispatch(InputAction::SetSettings(crate::settings::Settings {
-                refusal_dampening: true,
-                ..Default::default()
-            })),
-            Dispatch::Forward(WorkerCommand::SetSettings(_))
         ));
         assert!(matches!(
             dispatch(InputAction::Send("hi".to_string())),

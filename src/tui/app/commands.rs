@@ -22,24 +22,8 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/mcp", "install and manage MCP servers"),
     ("/doctor", "probe the endpoint and the local backends"),
     ("/themes", "open the color theme picker dialog"),
-    ("/dampen", "toggle refusal dampening in the system prompt"),
     ("/quit", "leave the harness"),
 ];
-
-/// The caution block printed under the transcript note when `/dampen` turns
-/// the setting on. A named const rather than an inline string so the test can
-/// assert the disclaimer is actually present — a warning that quietly loses
-/// its risk line in a refactor is worse than no warning.
-const DAMPENING_WARNING: &str = "\
-Refusal dampening is ON — this changes how the model answers.\n\
-\n\
-What it does: ambiguous requests resolve to their most technical or benign\n\
-meaning instead of the worst reading, and the model drops disclaimers it\n\
-would otherwise add. Genuine legal limits still apply.\n\
-\n\
-At your own risk: the model may answer things it would normally decline,\n\
-and you are responsible for what it does with them. Review its output\n\
-before acting on anything. Run /dampen again to restore the stock prompt.";
 
 const HELP_TEXT: &str = r#"# ✦ ravyra
 
@@ -61,7 +45,6 @@ Type `/` and press Tab to complete a command.
 | `/mcp` | install and manage MCP servers (`list` · `install` · `remove` · `enable` · `disable`) |
 | `/doctor` | probe the endpoint and local backends |
 | `/themes` | open the theme picker |
-| `/dampen` | toggle the refusal-dampening block on/off |
 | `/quit` | leave the harness |
 
 Aliases: `/model` · `/provider` · `/session` · `/resume` · `/theme` · `/health` · `/diagnose`
@@ -292,40 +275,6 @@ impl App {
                 };
                 self.apply_theme(name);
                 Some(InputAction::None)
-            }
-            "/dampen" => {
-                // Flip the toggle, persist it, and apply it live: the worker
-                // re-seeds its system message from the new settings, so the
-                // next message already carries the dampening block.
-                let mut settings = crate::settings::Settings::load(&self.home).unwrap_or_default();
-                settings.refusal_dampening = !settings.refusal_dampening;
-                match settings.save(&self.home) {
-                    Ok(()) => {
-                        let state = if settings.refusal_dampening {
-                            "ON — ambiguous requests resolve to the most benign meaning"
-                        } else {
-                            "OFF — stock system prompt"
-                        };
-                        self.transcript.push(TranscriptItem::Note(format!(
-                            "refusal dampening {state} (saved to ~/.ravyra/settings.yaml)"
-                        )));
-                        // The caution rides under the note only when it goes
-                        // on: switching it off restores the stock prompt, and
-                        // warning about a setting you just turned off is noise
-                        // that trains the eye to skip warnings.
-                        if settings.refusal_dampening {
-                            self.transcript
-                                .push(TranscriptItem::Warning(DAMPENING_WARNING.to_string()));
-                        }
-                        Some(InputAction::SetSettings(settings))
-                    }
-                    Err(error) => {
-                        self.transcript.push(TranscriptItem::Error(format!(
-                            "could not save settings: {error}"
-                        )));
-                        Some(InputAction::None)
-                    }
-                }
             }
             "/customprovider" | "/provider" => {
                 // The endpoint form: the URL, model id and key of the local
@@ -615,92 +564,6 @@ mod tests {
         );
 
         theme::set_theme(previous);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `/dampen` flips the toggle, persists it, and forwards the new
-    /// settings so the worker re-seeds its system message — the toggle must
-    /// take effect without a restart or a session restore.
-    #[test]
-    fn dampen_command_toggles_persists_and_forwards() {
-        let dir = temp_home("dampen");
-        let mut app = App::new(
-            "test-model".to_string(),
-            "http://127.0.0.1:8080/v1".to_string(),
-            ThinkingMode::Off,
-            PathBuf::from("/tmp"),
-            dir.clone(),
-            None,
-        );
-
-        // First call: off -> on, persisted, forwarded with the payload.
-        match app.run_command("/dampen") {
-            Some(InputAction::SetSettings(settings)) => {
-                assert!(settings.refusal_dampening);
-            }
-            _ => panic!("expected SetSettings with the toggle on"),
-        }
-        assert!(
-            crate::settings::Settings::load(&dir)
-                .unwrap()
-                .refusal_dampening
-        );
-        assert!(app
-            .transcript
-            .iter()
-            .any(|i| matches!(i, TranscriptItem::Note(n) if n.contains("ON"))));
-
-        // Turning it on prints the caution block, and it is the last thing on
-        // the transcript — directly under the note that announced the change.
-        let warnings: Vec<&String> = app
-            .transcript
-            .iter()
-            .filter_map(|i| match i {
-                TranscriptItem::Warning(text) => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(warnings.len(), 1, "exactly one caution block");
-        assert!(
-            matches!(app.transcript.last(), Some(TranscriptItem::Warning(_))),
-            "the caution must sit under the note"
-        );
-        // The disclaimer is the point of the block: if it ever drops out, the
-        // warning becomes decoration.
-        assert!(
-            warnings[0].contains("At your own risk"),
-            "missing the risk disclaimer: {}",
-            warnings[0]
-        );
-        assert!(
-            warnings[0].contains("What it does"),
-            "missing the explanation: {}",
-            warnings[0]
-        );
-
-        // Second call: on -> off, persisted again.
-        match app.run_command("/dampen") {
-            Some(InputAction::SetSettings(settings)) => {
-                assert!(!settings.refusal_dampening);
-            }
-            _ => panic!("expected SetSettings with the toggle off"),
-        }
-        assert!(
-            !crate::settings::Settings::load(&dir)
-                .unwrap()
-                .refusal_dampening
-        );
-        // Turning it off restores the stock prompt, so no second caution:
-        // warning about a setting you just disabled is noise.
-        assert_eq!(
-            app.transcript
-                .iter()
-                .filter(|i| matches!(i, TranscriptItem::Warning(_)))
-                .count(),
-            1,
-            "the caution appears only when the setting goes on"
-        );
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
