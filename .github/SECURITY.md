@@ -4,7 +4,12 @@
 
 Ravyra is a **local single-user harness**. It runs shell commands unsandboxed and
 writes to your disk under `~/.ravyra/` and your working directory. That is the
-designed behaviour, not a vulnerability — see [DISCLAIMER.md](../DISCLAIMER.md).
+designed behaviour, not a vulnerability — see
+[DISCLAIMER.md](https://github.com/ToolzOfTheRaven/ravyra/blob/main/DISCLAIMER.md).
+
+<!-- Absolute URL on purpose. The /security/policy renderer resolves relative
+     links without a branch ref, so ../DISCLAIMER.md renders as
+     /blob/DISCLAIMER.md and 404s. Do not shorten this back to a relative path. -->
 
 Please **do** report:
 
