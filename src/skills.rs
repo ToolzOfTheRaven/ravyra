@@ -8,6 +8,11 @@
 //! into the prompt — the full instructions stay out of context until the model
 //! `read`s the file, which is the whole point of the mechanism.
 //!
+//! The frontmatter reader understands the shapes real-world skill files use:
+//! folded/literal block scalars (`description: >` with indented continuation
+//! lines — pi's own skills ship them), quoted inline values, and nested maps
+//! (`metadata:`) whose indented keys are never mistaken for top-level ones.
+//!
 //! Skills are global: they live under `~/.ravyra/skills/` and nowhere else.
 //! The folder is scanned recursively for directories containing `SKILL.md`.
 //! Malformed files and skills without a description are skipped with a
@@ -75,6 +80,74 @@ impl SkillSet {
     }
 }
 
+/// Extract the fields ravyra cares about from the frontmatter text (without
+/// the fences). Only top-level keys count: an indented line is the body of a
+/// nested map (`metadata:`) or a block scalar, never a key of its own.
+fn frontmatter_fields(front: &str) -> (Option<String>, Option<String>, bool) {
+    let lines: Vec<&str> = front.lines().collect();
+    let mut name = None;
+    let mut description = None;
+    let mut disable_model_invocation = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        index += 1;
+        if line.starts_with([' ', '\t']) {
+            continue; // nested map body or block-scalar continuation
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "name" => name = key_value(&lines, &mut index, value.trim()),
+            "description" => description = key_value(&lines, &mut index, value.trim()),
+            "disable-model-invocation" => disable_model_invocation = value.trim() == "true",
+            _ => {}
+        }
+    }
+    (name, description, disable_model_invocation)
+}
+
+/// The value of a top-level key. A block scalar (`>` or `|`, with optional
+/// chomping/indent indicators) — or an empty value — takes its content from
+/// the following indented lines, joined with spaces; that is the shape
+/// real-world skill files use for long descriptions, and the old parser read
+/// the bare indicator `>` as the entire description. An inline value is the
+/// text itself, unquoted when wrapped in matching quotes.
+fn key_value(lines: &[&str], index: &mut usize, inline: &str) -> Option<String> {
+    let block = inline.is_empty() || inline.starts_with('>') || inline.starts_with('|');
+    if !block {
+        return Some(unquote(inline).to_string());
+    }
+    let mut parts = Vec::new();
+    while *index < lines.len() {
+        let line = lines[*index];
+        if line.trim().is_empty() {
+            *index += 1;
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            break;
+        }
+        parts.push(line.trim());
+        *index += 1;
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Strip one matching pair of surrounding quotes from a frontmatter value.
+fn unquote(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
 /// Discover every skill under `~/.ravyra/skills` (`home` is the ravyra home),
 /// creating the folder on first run if it does not exist.
 /// Never fails: a folder that cannot be created or read contributes a warning,
@@ -139,21 +212,7 @@ fn parse_skill_file(path: &Path) -> Result<Skill, String> {
     let (front, _) = split_frontmatter(&content)
         .ok_or_else(|| "no YAML frontmatter block (file must start with ---)".to_string())?;
 
-    let mut name = None;
-    let mut description = None;
-    let mut disable_model_invocation = false;
-    for line in front.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim() {
-            "name" if !value.is_empty() => name = Some(value.to_string()),
-            "description" if !value.is_empty() => description = Some(value.to_string()),
-            "disable-model-invocation" => disable_model_invocation = value == "true",
-            _ => {}
-        }
-    }
+    let (name, description, disable_model_invocation) = frontmatter_fields(front);
 
     let name = name.ok_or_else(|| "frontmatter is missing `name`".to_string())?;
     validate_name(&name).map_err(|e| format!("invalid skill name `{name}`: {e}"))?;
@@ -411,6 +470,48 @@ mod tests {
 
         let error = skill.instructions().expect_err("must fail");
         assert!(error.contains("SKILL.md"), "names the file: {error}");
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn folded_block_descriptions_and_nested_keys_parse() {
+        // The real-world shape (pi's godot skill): a nested `metadata:` map
+        // and a folded `description: >` block. The old parser read the bare
+        // indicator `>` as the entire description, so the skill was
+        // advertised with the text ">" and routed to nothing.
+        let home = temp_root("folded");
+        let dir = home.join("skills").join("godot");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: godot\nmetadata:\n  author: someone\n  version: \"1.0\"\n\
+             description: >\n  Develop, run, test, and ship games with Godot Engine 4.x\n\
+             \x20 using GDScript, headless or not.\n---\n\n# Godot\n",
+        )
+        .unwrap();
+
+        let set = discover(&home);
+        let skill = set.get("godot").expect("godot skill");
+        assert_eq!(
+            skill.description,
+            "Develop, run, test, and ship games with Godot Engine 4.x using GDScript, headless or not."
+        );
+        assert!(
+            !skill.description.contains('>'),
+            "no stray block indicator: {:?}",
+            skill.description
+        );
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn quoted_inline_descriptions_are_unquoted() {
+        let home = temp_root("quoted");
+        let skills = home.join("skills");
+        write_skill(&skills, "pdf-tools", "\"Does PDF things.\"", "");
+        let set = discover(&home);
+        let skill = set.get("pdf-tools").expect("skill");
+        assert_eq!(skill.description, "Does PDF things.");
         fs::remove_dir_all(&home).ok();
     }
 }
