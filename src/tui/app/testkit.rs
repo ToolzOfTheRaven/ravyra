@@ -345,3 +345,154 @@ impl App {
         )
     }
 }
+
+/// Terminal grid as an SVG, faithful to the real cell colors.
+///
+/// README screenshot generator. It renders through the same `App::render` path a
+/// real frame takes, so the picture cannot drift from the UI it documents.
+/// Rasterise with `magick target/tui-screenshot.svg assets/tui-screenshot.png`.
+///
+/// Color emoji do not survive librsvg's rasterisation, so the theme's identity
+/// marks come out blank in the PNG even though the font stack asks for them.
+fn render_svg(app: &mut App, width: u16, height: u16) -> String {
+    const CELL_W: u32 = 9;
+    const CELL_H: u32 = 18;
+    const FONT_PX: u32 = 15;
+
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    {
+        let mut frame = terminal.get_frame();
+        app.render(&mut frame);
+    }
+    let buffer = terminal.current_buffer_mut();
+    let area = buffer.area;
+    let total_w = area.width as u32 * CELL_W;
+    let total_h = area.height as u32 * CELL_H;
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="{total_h}" viewBox="0 0 {total_w} {total_h}">"#
+    ));
+    out.push('\n');
+    out.push_str(&format!(
+        r##"<rect width="{total_w}" height="{total_h}" fill="#1a0f18"/>"##
+    ));
+    out.push('\n');
+    out.push_str(&format!(
+        r#"<g font-family="Noto Sans Mono, Noto Color Emoji, DejaVu Sans Mono, monospace" font-size="{FONT_PX}" xml:space="preserve">"#
+    ));
+    out.push('\n');
+
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            if let Some(bg) = color_hex(buffer[(x, y)].bg) {
+                out.push_str(&format!(
+                    r#"<rect x="{}" y="{}" width="{CELL_W}" height="{CELL_H}" fill="{bg}"/>"#,
+                    x as u32 * CELL_W,
+                    y as u32 * CELL_H
+                ));
+                out.push('\n');
+            }
+        }
+    }
+
+    for y in area.y..area.bottom() {
+        let mut continuation = false;
+        for x in area.x..area.right() {
+            if continuation {
+                continuation = false;
+                continue;
+            }
+            let symbol = buffer[(x, y)].symbol();
+            continuation = symbol.width() > 1;
+            let fg = color_hex(buffer[(x, y)].fg).unwrap_or_else(|| "#eeeeec".to_string());
+            out.push_str(&format!(
+                r#"<text x="{}" y="{}" fill="{fg}">{}</text>"#,
+                x as u32 * CELL_W,
+                y as u32 * CELL_H + FONT_PX,
+                escape_xml(symbol)
+            ));
+            out.push('\n');
+        }
+    }
+
+    out.push_str("</g>\n</svg>\n");
+    out
+}
+
+/// Cell color as `#rrggbb`; `None` for the terminal default background.
+fn color_hex(color: ratatui::style::Color) -> Option<String> {
+    use ratatui::style::Color;
+    match color {
+        Color::Reset => None,
+        Color::Rgb(r, g, b) => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+        other => Some(ansi_hex(named_index(other))),
+    }
+}
+
+fn named_index(color: ratatui::style::Color) -> u8 {
+    use ratatui::style::Color::*;
+    match color {
+        Black => 0,
+        Red => 1,
+        Green => 2,
+        Yellow => 3,
+        Blue => 4,
+        Magenta => 5,
+        Cyan => 6,
+        Gray => 7,
+        DarkGray => 8,
+        LightRed => 9,
+        LightGreen => 10,
+        LightYellow => 11,
+        LightBlue => 12,
+        LightMagenta => 13,
+        LightCyan => 14,
+        White => 15,
+        _ => 7,
+    }
+}
+
+fn ansi_hex(index: u8) -> String {
+    const PALETTE: [&str; 16] = [
+        "#000000", "#cc0000", "#4e9a06", "#c4a000", "#3465a4", "#75507b", "#06989a", "#d3d7cf",
+        "#555753", "#ef2929", "#8ae234", "#fce94f", "#729fcf", "#ad7fa8", "#34e2e2", "#eeeeec",
+    ];
+    PALETTE[(index as usize) % PALETTE.len()].to_string()
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[test]
+#[ignore = "writes target/tui-screenshot.svg for the README; run it manually"]
+fn the_readme_screenshot() {
+    let mut app = seeded_app();
+    app.transcript.clear();
+    app.transcript.push(TranscriptItem::User(
+        "hey ravyra, does the suite still pass?".to_string(),
+    ));
+    app.transcript.push(TranscriptItem::Assistant {
+        content: "of course~ let me check~ \u{2661}".to_string(),
+        cancelled: false,
+        thinking_open: false,
+    });
+    app.transcript.push(TranscriptItem::Tool(ToolCard {
+        id: 1,
+        tool: "bash".to_string(),
+        summary: "cargo test --release".to_string(),
+        status: ToolStatus::Ok,
+        output: "test result: ok. 973 passed; 0 failed; 7 ignored".to_string(),
+        diff: None,
+        image: None,
+        expanded: false,
+        started: Instant::now(),
+        finished: Some(Instant::now()),
+    }));
+    app.session_tokens = 41_000;
+    let svg = render_svg(&mut app, 104, 30);
+    std::fs::write("target/tui-screenshot.svg", svg).expect("write the screenshot");
+}
