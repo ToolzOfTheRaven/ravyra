@@ -8,12 +8,14 @@ All notable changes to ravyra. The format follows
 
 ### Added
 
-- **Multi-platform releases.** `.github/workflows/release.yml` builds on every
-  `v*` tag: `x86_64-linux`, `aarch64-linux`, `aarch64-macos` and `x86_64-macos`,
+- **Multi-platform releases, configured.** `.github/workflows/release.yml` now
+  declares `x86_64-linux`, `aarch64-linux`, `aarch64-macos` and `x86_64-macos`,
   each on a native runner (no cross compilation, no emulation) and published with
   a sibling `.sha256`. Asset naming is unchanged, so `install.sh` and
-  `ravyra update` pick the new platforms up without a code change — macOS and
-  arm64 users were previously told there was no build for them.
+  `ravyra update` pick the new platforms up without a code change. **No tag has
+  run this workflow yet** — every release to date carries `x86_64-linux` only,
+  and the first `v*` tag cut after this commit is the first to produce the other
+  three.
 - **`rust-toolchain.toml`** pins the stable toolchain and pulls in `rustfmt` and
   `clippy`, so `rustup` selects the right one without anyone remembering to.
 - **`CONTRIBUTING.md`** — the local build loop, the `SIGXFSZ` file-cap note, the
@@ -24,7 +26,9 @@ All notable changes to ravyra. The format follows
 
 ### Changed
 
-- The install section lists all four release platforms instead of one.
+- The install section lists the one platform that actually ships
+  (`x86_64-linux`) and names the configured-but-not-yet-built ones as pending,
+  instead of listing all four as available.
 
 ### Removed
 

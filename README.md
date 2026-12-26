@@ -9,7 +9,7 @@ and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
 [![Tests](https://img.shields.io/badge/tests-973_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
-[![Platforms](https://img.shields.io/badge/builds-linux_·_macos-ffd9e4?style=for-the-badge&logo=apple&logoColor=7a3f5c)](#install)
+[![Platforms](https://img.shields.io/badge/releases-linux_x86_64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
@@ -97,15 +97,17 @@ The script verifies the download against the release's `.sha256` and refuses to
 install on a mismatch. Options: `--prefix DIR` (default `~/.local/bin`) and
 `--version TAG` to pin a release.
 
-Every release carries four binaries, built on native runners — no cross
-compilation, no emulation:
+Every published release carries one binary today:
 
 | Platform | Asset |
 |---|---|
 | Linux x86_64 | `ravyra-<tag>-x86_64-linux` |
-| Linux aarch64 | `ravyra-<tag>-aarch64-linux` |
-| macOS Apple silicon | `ravyra-<tag>-aarch64-macos` |
-| macOS Intel | `ravyra-<tag>-x86_64-macos` |
+
+`.github/workflows/release.yml` is configured to build `aarch64-linux`,
+`aarch64-macos` and `x86_64-macos` on native runners as well — no cross
+compilation, no emulation — but no tag has run it yet, so those assets do not
+exist. **macOS and arm64 users: build from source below** until the next release
+lands.
 
 The script detects your platform and tells you clearly when a release has no
 build for it — build from source below in that case.
@@ -462,10 +464,11 @@ bootstrap, or they render audio for manual listening.
 find src -name '*.rs' | xargs wc -l | tail -1   # ~57,600 lines
 ```
 
-CI runs `cargo fmt --check`, `cargo clippy --all --all-targets -- -D warnings`
-and `cargo test --all` on every push and pull request, so a lint-clean tree is a
-requirement rather than a preference. Releases are tag-driven: pushing a `v*`
-tag builds all four platforms and publishes them with their `.sha256` files.
+There is no CI. `cargo fmt --check`, `cargo clippy --all --all-targets -- -D
+warnings` and `cargo test --all` are a manual step you run before pushing, so a
+lint-clean tree is a discipline rather than an enforced gate. Releases are
+tag-driven: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds
+each platform on a native runner and publishes it with its `.sha256`.
 
 ---
 
