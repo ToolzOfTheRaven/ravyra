@@ -69,7 +69,7 @@ that owns the screen. They talk exclusively over two `mpsc` channels.
           (Message, SetModel,       │                  │   (delta, tool card,
            SetPlanMode, Restore,    ▼                  │    diff, done, error)
             ListModels, Doctor,     │                  │
-             Cancel, Shutdown)      │                  │
+             Mcp, Cancel, Shutdown) │                  │
                             ┌───────┴──────────────────┴───────────┐
                             │           agent worker               │
                             │  agent/worker.rs   command loop      │
@@ -87,14 +87,14 @@ that owns the screen. They talk exclusively over two `mpsc` channels.
                             │  policy only) │   │ bash jobs remember   │
                             │               │   │ journal internet     │
                             └───────────────┘   │ draw_picture sound   │
-                                                │ view_image           │
+                                                │ view_image mcp__*    │
                                                 └──────┬───────────────┘
                                                        │
                               ┌────────────────────────┼───────────────┐
                               ▼                        ▼               ▼
                         ~/.ravyra/*.yaml          ~/.ravyra/sessions/   Tor ( Arti )
                         persona, settings,      *.jsonl             in-process,
-                        models                  + compaction        internet only
+                        models, mcp              + compaction        internet only
 
                      compaction.rs ⇄ tokens.rs   (context window policy)
 ```
@@ -160,6 +160,18 @@ src/
     vision.rs      Image payloads, MIME sniffing, multimodal messages
     summarize.rs   Short human-readable tool result descriptions
     testutil.rs    Test helpers shared by the agent submodules
+
+  ── MCP servers ──────────────────────────────────────────────────────────
+  mcp/
+    mod.rs         mcp::McpConfig / McpManager / McpAction re-exports
+    config.rs      mcp.yaml launch recipes: name, command, args, env, enabled
+    client.rs      stdio newline-delimited JSON-RPC 2.0, stderr tail, process
+                   group shutdown; initialize → tools/list → tools/call
+    manager.rs     live server lifecycle, tool discovery, tool call conversion,
+                   apply() for /mcp + CLI management
+    registry.rs    process-wide live MCP tool names/schemas shared by llm.rs
+                   and tools::tool_schemas
+    cli.rs         `ravyra mcp list|install|remove|enable|disable`
 
   ── tools ────────────────────────────────────────────────────────────────
   tools/
@@ -240,12 +252,22 @@ Run the recount command above before quoting a number.
   prompt) + a rule in `prompt.rs` if the behavior needs explaining. Follow the
   Tool Ergonomics section below.
 
-Current tools (11 dispatch arms): `read`, `write`, `edit`, `bash`, `jobs`,
-`remember`, `journal`, `internet`, `draw_picture`, `sound`, `view_image` — the
-last one only advertised to image-capable models, so the arm count and the
-advertised count differ on purpose.
+Current tools (12 dispatch arms): `read`, `write`, `edit`, `bash`, `jobs`,
+`remember`, `journal`, `internet`, `draw_picture`, `sound`, `view_image`, plus
+one dynamic `mcp__` arm — `view_image` is only advertised to image-capable
+models, so the arm count and the advertised count differ on purpose.
 
-`view_image` is the one conditionally advertised tool: `tool_schemas(config)`
+`mcp__` is the one dynamic tool family: `McpManager` starts enabled servers
+from `~/.ravyra/mcp.yaml` at boot, publishes their tools as
+`mcp__<server>__<tool>` in `mcp::registry`, and `tool_schemas(config)` appends
+those schemas to the system prompt. `llm.rs::is_tool_call` and `tools::dispatch`
+consult the same registry, so a tool installed or toggled with `/mcp` becomes
+callable immediately (the worker re-seeds `session.messages[0]`). Flat call
+parameters are preferred; `{"arguments": {...}}` works but mixing both shapes
+fails closed. A single PNG image block is passed through the same `image`
+channel as `view_image`; other non-text blocks become compact receipts.
+
+`view_image` is the one conditionally advertised built-in tool: `tool_schemas(config)`
 only appends its schema when `config.model_supports_images` is set, so a
 text-only model never sees a tool whose payload would be dropped. The dispatch
 arm still exists and fails loudly with the setting that would enable it, so a
@@ -296,6 +318,7 @@ home dir and trims trailing `/` from `base_url`. Don't bypass it.
 | `persona.yaml` | `persona.rs` | user profile + ravyra profile; identity, no defaults |
 | `settings.yaml` | `settings.rs` | appearance only — today just `theme` |
 | `models.yaml` | `models.rs` | endpoint, model, thinking, vision, token profile |
+| `mcp.yaml` | `mcp/config.rs` | installed MCP server launch recipes (command, args, env, enabled) |
 | `memory.jsonl` | `memory.rs` | append-only facts *and* episodes |
 | `journal.md` | `journal.rs` | Ravyra's own journal, injected at session start |
 | `sessions/*.jsonl` | `session.rs` | transcripts + `compaction_checkpoint` records |
@@ -377,8 +400,19 @@ and the worker's compaction policy share the one resolved value. Don't
 hardcode the fallback back in as the default path.
 
 **Slash commands** (`tui/app/commands.rs`): `/help`, `/clear`, `/models`,
-`/customprovider`, `/persona`, `/plan on|off|status`, `/sessions`, `/themes`,
-`/doctor`, `/quit`.
+`/customprovider`, `/persona`, `/plan on|off|status`, `/sessions`, `/mcp`,
+`/themes`, `/doctor`, `/quit`.
+
+**MCP management.** Both `ravyra mcp list|install|remove|enable|disable` and
+`/mcp [list] | install | remove | enable | disable` edit the same `mcp.yaml`:
+CLI edits the file directly (changes take effect on the next launch), while
+`/mcp` goes through `WorkerCommand::Mcp` so servers start/stop live and the
+system message is re-seeded. `McpClient::spawn` uses stdio newline-delimited
+JSON-RPC 2.0 (`2024-11-05`), keeps a bounded stderr tail for launch failures,
+and kills the child's whole process group on shutdown. Startup failures are
+non-fatal (`notify::note`), and `mcp::registry` is the single live tool list
+shared by extraction, schema generation and dispatch.
+
 Aliases: `/models` → `/model`; `/customprovider` → `/provider`; `/sessions` →
 `/session` `/resume`; `/themes` → `/theme`; `/doctor` → `/health`
 `/diagnose`. Everything else typed with a leading `/` goes to the model.
@@ -874,5 +908,5 @@ Ctrl+D full-file preview overlay, mouse-drag selection with clipboard copy,
 workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
 the `journal` tool, the `sound` tool (synthesis, mix, sequence, cochleagram
 analysis), the `internet` video action over a SOCKS relay, the `/doctor`
-probes, the 861-test inline suite, and the layered compaction pipeline with
-the 10-section anchored summary.
+probes, the inline test suite, MCP server integration (`ravyra mcp` + `/mcp`),
+and the layered compaction pipeline with the 10-section anchored summary.

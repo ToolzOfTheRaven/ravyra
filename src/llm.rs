@@ -1227,7 +1227,7 @@ fn rejected_tool_call_reason(value: &Value) -> Option<String> {
         Some(name) if crate::tools::is_known_tool(name) => None,
         Some(name) => Some(format!(
             "there is no tool named '{name}'. Available tools: {}.{}",
-            crate::tools::KNOWN_TOOLS.join(", "),
+            crate::tools::available_tools_line(),
             crate::tools::near_miss_hint(name)
         )),
     }

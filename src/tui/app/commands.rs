@@ -19,6 +19,7 @@ pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/persona", "edit your profile and ravyra's persona"),
     ("/plan", "PLAN.md planning mode: on | off | status"),
     ("/sessions", "restore a session for this folder"),
+    ("/mcp", "install and manage MCP servers"),
     ("/doctor", "probe the endpoint and the local backends"),
     ("/themes", "open the color theme picker dialog"),
     ("/dampen", "toggle refusal dampening in the system prompt"),
@@ -57,6 +58,7 @@ Type `/` and press Tab to complete a command.
 | `/persona` | your profile and ravyra's persona |
 | `/plan` | `on` · `off` · `status` — PLAN.md mode |
 | `/sessions` | restore a session for this folder |
+| `/mcp` | install and manage MCP servers (`list` · `install` · `remove` · `enable` · `disable`) |
 | `/doctor` | probe the endpoint and local backends |
 | `/themes` | open the theme picker |
 | `/dampen` | toggle the refusal-dampening block on/off |
@@ -101,6 +103,7 @@ Each turn keeps its **own** thinking box, so a long session reads as a stack of 
 | --- | --- |
 | `~/.ravyra/models.yaml` | endpoint, model id, key |
 | `~/.ravyra/settings.yaml` | theme and settings |
+| `~/.ravyra/mcp.yaml` | installed MCP server launch recipes |
 | `~/.ravyra/persona.yaml` | your profile and ravyra's persona |
 | `~/.ravyra/sessions/` | transcripts, tagged by working directory |
 | `PLAN.md` | the plan `/plan on` re-reads every turn |
@@ -171,6 +174,7 @@ impl App {
                     Some(InputAction::None)
                 }
             },
+            "/mcp" => Some(parse_mcp_command(arg, &mut self.transcript)),
             "/quit" => Some(InputAction::Quit),
             "/clear" => {
                 // Wipe the view *and* the state anchored to it: a leftover
@@ -404,6 +408,57 @@ impl App {
     }
 }
 
+/// Parse `/mcp` arguments into a worker action, or push a usage error.
+///
+/// No shell interpolation: tokens are split on whitespace and handed verbatim
+/// to the server process. On `install`, `UPPER_SNAKE=value` tokens become
+/// environment variables; all other tokens become arguments.
+fn parse_mcp_command(arg: &str, transcript: &mut Vec<TranscriptItem>) -> InputAction {
+    use crate::mcp::McpAction;
+    let tokens: Vec<&str> = arg.split_whitespace().collect();
+    let usage = || {
+        "usage: /mcp [list] | /mcp install <name> <command> [args or KEY=VALUE...] \
+         | /mcp remove <name> | /mcp enable <name> | /mcp disable <name>"
+            .to_string()
+    };
+    let action = match tokens.as_slice() {
+        [] | ["list"] => McpAction::List,
+        ["install", name, command, rest @ ..] => {
+            let mut args = Vec::new();
+            let mut env = std::collections::BTreeMap::new();
+            for token in rest {
+                if let Some((key, value)) = token.split_once('=') {
+                    if crate::mcp::config::is_env_key(key) {
+                        env.insert(key.to_string(), value.to_string());
+                        continue;
+                    }
+                }
+                args.push((*token).to_string());
+            }
+            McpAction::Install {
+                name: (*name).to_string(),
+                command: (*command).to_string(),
+                args,
+                env,
+            }
+        }
+        ["remove", name] => McpAction::Remove((*name).to_string()),
+        ["enable", name] => McpAction::SetEnabled {
+            name: (*name).to_string(),
+            enabled: true,
+        },
+        ["disable", name] => McpAction::SetEnabled {
+            name: (*name).to_string(),
+            enabled: false,
+        },
+        _ => {
+            transcript.push(TranscriptItem::Error(usage()));
+            return InputAction::None;
+        }
+    };
+    InputAction::Mcp(action)
+}
+
 /// "1 fact" / "3 facts": a readout should read as English, not as a format.
 fn count_phrase(count: usize, one: &str, many: &str) -> String {
     if count == 1 {
@@ -447,11 +502,54 @@ mod tests {
     use crate::tui::chrome::theme::THEME_TEST_LOCK;
     use std::path::PathBuf;
 
-    use super::{HELP_TEXT, SLASH_COMMANDS};
+    use super::{parse_mcp_command, HELP_TEXT, SLASH_COMMANDS};
     use crate::models::{ModelConfig, ThinkingMode};
     use crate::tui::app::model::{InputAction, TranscriptItem};
     use crate::tui::chrome::theme;
     use crate::tui::dialogs::settings;
+    #[test]
+    fn mcp_command_parses_actions_and_rejects_bad_usage() {
+        use crate::mcp::McpAction;
+        let mut notes = Vec::new();
+        assert!(matches!(
+            parse_mcp_command("", &mut notes),
+            InputAction::Mcp(McpAction::List)
+        ));
+        match parse_mcp_command(
+            "install files npx -y @modelcontextprotocol/server-filesystem TOKEN=abc",
+            &mut notes,
+        ) {
+            InputAction::Mcp(McpAction::Install {
+                name,
+                command,
+                args,
+                env,
+            }) => {
+                assert_eq!(name, "files");
+                assert_eq!(command, "npx");
+                assert_eq!(args, vec!["-y", "@modelcontextprotocol/server-filesystem"]);
+                assert_eq!(env["TOKEN"], "abc");
+            }
+            _ => panic!("unexpected action"),
+        }
+        match parse_mcp_command("install files npx -- flag=value", &mut notes) {
+            InputAction::Mcp(McpAction::Install { args, env, .. }) => {
+                assert_eq!(args, vec!["--", "flag=value"]);
+                assert!(env.is_empty());
+            }
+            _ => panic!("unexpected action"),
+        }
+        assert!(matches!(
+            parse_mcp_command("disable files", &mut notes),
+            InputAction::Mcp(McpAction::SetEnabled { name, enabled: false }) if name == "files"
+        ));
+        assert!(matches!(
+            parse_mcp_command("install only-a-name", &mut notes),
+            InputAction::None
+        ));
+        assert!(notes.iter().any(|n| matches!(n, TranscriptItem::Error(_))));
+    }
+
     /// `/themes` opens the picker; `/themes <name>` stays as a direct shortcut.
     #[test]
     fn themes_command_shortcut_selects_and_persists_theme() {
@@ -564,10 +662,7 @@ mod tests {
             .collect();
         assert_eq!(warnings.len(), 1, "exactly one caution block");
         assert!(
-            matches!(
-                app.transcript.last(),
-                Some(TranscriptItem::Warning(_))
-            ),
+            matches!(app.transcript.last(), Some(TranscriptItem::Warning(_))),
             "the caution must sit under the note"
         );
         // The disclaimer is the point of the block: if it ever drops out, the

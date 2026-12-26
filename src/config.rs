@@ -198,7 +198,7 @@ impl Config {
     }
 }
 
-fn expand_tilde(path: &std::path::Path) -> Result<PathBuf> {
+pub(crate) fn expand_tilde(path: &std::path::Path) -> Result<PathBuf> {
     let Some(rest) = path.to_str() else {
         return Ok(path.to_path_buf());
     };
