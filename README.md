@@ -8,7 +8,6 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![CI](https://img.shields.io/github/actions/workflow/status/ToolzOfTheRaven/ravyra/ci.yml?style=for-the-badge&label=ci&color=c98aa4)](https://github.com/ToolzOfTheRaven/ravyra/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/badge/tests-861_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
