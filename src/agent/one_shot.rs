@@ -39,6 +39,6 @@ pub(crate) async fn run(config: Config, mut ctx: ToolContext, message: String) -
     // Review 2.1: one-shot mode is scripted/CI-facing, so leaked children are
     // especially bad — reap on every exit path, including errors. The shared
     // Tor connection is closed here too.
-    ctx.shutdown();
+    ctx.shutdown().await;
     result
 }

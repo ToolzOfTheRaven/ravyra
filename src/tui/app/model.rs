@@ -200,6 +200,8 @@ pub enum InputAction {
     Doctor,
     /// Swap the agent worker onto a saved session for this workdir.
     RestoreSession(Session),
+    /// Install, remove or toggle an MCP server on the live worker.
+    Mcp(crate::mcp::McpAction),
     Cancel,
     Quit,
 }

@@ -194,6 +194,21 @@ pub async fn worker(
                 }
             },
             WorkerCommand::Doctor => worker.report_doctor().await,
+            WorkerCommand::Mcp(action) => {
+                let home = worker.tools.config.home.clone();
+                match worker.tools.mcp.apply(&home, action).await {
+                    Ok(report) => {
+                        worker.session.messages[0] = system_message(&worker.tools.config);
+                        let _ = worker.events.send(UiEvent::ContextUsage {
+                            tokens: worker.token_meter.messages(&worker.request_messages()),
+                        });
+                        let _ = worker.events.send(UiEvent::Note(report));
+                    }
+                    Err(error) => {
+                        let _ = worker.events.send(UiEvent::Error(format!("{error:#}")));
+                    }
+                }
+            }
             WorkerCommand::Cancel => worker.cancel_turn(),
             WorkerCommand::Shutdown => break,
         }
@@ -201,7 +216,7 @@ pub async fn worker(
     // Review 2.1: reap every background job before exiting, or the children
     // outlive the harness reparented to init. Drop the shared Tor connection
     // here too — agent shutdown closes the one established at startup.
-    worker.tools.shutdown();
+    worker.tools.shutdown().await;
 }
 
 impl Worker {

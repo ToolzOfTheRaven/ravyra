@@ -65,6 +65,7 @@ pub fn dispatch(action: InputAction) -> Dispatch {
         InputAction::RestoreSession(session) => {
             Dispatch::Forward(WorkerCommand::RestoreSession(session))
         }
+        InputAction::Mcp(action) => Dispatch::Forward(WorkerCommand::Mcp(action)),
     }
 }
 
@@ -459,6 +460,10 @@ mod tests {
         assert!(matches!(
             dispatch(InputAction::Doctor),
             Dispatch::Forward(WorkerCommand::Doctor)
+        ));
+        assert!(matches!(
+            dispatch(InputAction::Mcp(crate::mcp::McpAction::List)),
+            Dispatch::Forward(WorkerCommand::Mcp(crate::mcp::McpAction::List))
         ));
     }
 

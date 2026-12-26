@@ -133,6 +133,8 @@ pub struct ToolContext {
     /// Kept across session restores (its state lives on disk, not in a
     /// transcript) but reset with the rest of the process.
     pub(crate) drawing: Option<draw_picture::store::DrawingStore>,
+    /// Live MCP servers and their tools, started once at agent boot.
+    pub mcp: crate::mcp::McpManager,
 }
 
 impl ToolContext {
@@ -148,6 +150,7 @@ impl ToolContext {
             tor: None,
             tor_proxy: None,
             drawing: None,
+            mcp: crate::mcp::McpManager::empty(),
         }
     }
 
@@ -312,14 +315,16 @@ impl ToolContext {
         self.jobs.clear();
     }
 
-    /// Reap child processes, close the SOCKS relay and the Tor connection at
-    /// agent shutdown. Idempotent, so every exit path can call it safely.
-    pub fn shutdown(&mut self) {
+    /// Reap child processes, close the SOCKS relay, stop MCP servers and drop
+    /// the Tor connection at agent shutdown. Idempotent, so every exit path can
+    /// call it safely.
+    pub async fn shutdown(&mut self) {
         self.shutdown_jobs();
         self.stop_relay();
         if self.take_tor().is_some() {
             internet::tor::mark_closed();
         }
+        self.mcp.shutdown().await;
     }
 
     /// Stop the loopback SOCKS relay, leaving the Tor connection alive.
@@ -622,22 +627,82 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "draw_picture" => draw_picture::run(ctx, call),
         "sound" => sound::run(ctx, call),
         "view_image" => view_image::run(ctx, call),
+        name if name.starts_with("mcp__") => {
+            let arguments = mcp_arguments(name, call)?;
+            // Esc cancels an in-flight MCP call instead of waiting out its
+            // timeout. The server stays alive for later turns; only this call
+            // is abandoned (its request id times out on the server side).
+            tokio::select! {
+                biased;
+                _ = ctx.wait_cancelled() => anyhow::bail!(
+                    "interrupted by Esc before MCP tool '{name}' finished"
+                ),
+                result = ctx.mcp.call(name, arguments) => result,
+            }
+        }
         // P3/P8: a typo'd or hallucinated tool name must carry the full valid
         // list plus the closest match, so recovery is one step, not a guess.
         other => anyhow::bail!(
             "unknown tool: '{other}'. Available tools: {}.{}",
-            KNOWN_TOOLS.join(", "),
+            available_tools_line(),
             near_miss_hint(other)
         ),
     }
 }
 
+/// Extract arguments for an MCP tool call.
+///
+/// Built-in tools put parameters directly on the call object; the schema shown
+/// to the model follows that shape. An MCP server's native `{"arguments": {...}}`
+/// shape is also accepted for models that emit it, as long as no flat parameters
+/// are mixed in (mixing them is ambiguous and fails closed with a remedy).
+fn mcp_arguments(name: &str, call: &Value) -> Result<Value> {
+    let Some(object) = call.as_object() else {
+        anyhow::bail!("MCP tool '{name}' call must be a JSON object");
+    };
+    let flat: Vec<_> = object
+        .iter()
+        .filter(|(k, _)| k.as_str() != "tool")
+        .collect();
+    if let Some(args) = object.get("arguments") {
+        if !args.is_object() {
+            anyhow::bail!(
+                "'arguments' for MCP tool '{name}' must be a JSON object — pass parameters as \
+                 flat keys on the call, or inside an 'arguments' object"
+            );
+        }
+        if !flat.iter().all(|(k, _)| k.as_str() == "arguments") {
+            anyhow::bail!(
+                "MCP tool '{name}' mixed flat parameters with 'arguments' — pass all \
+                 parameters in one shape, not both"
+            );
+        }
+        return Ok(args.clone());
+    }
+    let mut args = serde_json::Map::new();
+    for (key, value) in flat {
+        args.insert(key.clone(), value.clone());
+    }
+    Ok(Value::Object(args))
+}
+
+/// Built-in tools plus any live MCP tools, for unknown-tool remedies.
+pub(crate) fn available_tools_line() -> String {
+    let mut names: Vec<&str> = KNOWN_TOOLS.to_vec();
+    let mcp = crate::mcp::registry::names();
+    if !mcp.is_empty() {
+        names.extend(mcp.iter().map(String::as_str));
+    }
+    names.join(", ")
+}
+
 /// True when `name` is a tool `dispatch` actually implements.
 ///
 /// Shared with the tool-call extractor: a prose example quoting a made-up tool
-/// name must not win the turn over the real call further down.
+/// name must not win the turn over the real call further down. MCP tools are
+/// dynamic, so the publish-on-change registry extends this static list.
 pub(crate) fn is_known_tool(name: &str) -> bool {
-    KNOWN_TOOLS.contains(&name)
+    KNOWN_TOOLS.contains(&name) || crate::mcp::registry::contains(name)
 }
 
 /// Suggest the closest known tool when the given name is a near-miss
@@ -649,12 +714,13 @@ pub(crate) fn near_miss_hint(given: &str) -> String {
     if given.trim().is_empty() {
         return String::new();
     }
-    KNOWN_TOOLS
+    let mut names: Vec<String> = KNOWN_TOOLS.iter().map(|s| (*s).to_string()).collect();
+    names.extend(crate::mcp::registry::names());
+    names
         .iter()
-        .find(|known| given.contains(*known) || known.contains(given))
+        .find(|known| given.contains(known.as_str()) || known.contains(given))
         .map(|known| format!(" Did you mean `{known}`?"))
         .unwrap_or_default()
-        .to_string()
 }
 
 /// JSON schema describing available tools, injected into the system prompt.
@@ -745,6 +811,10 @@ pub fn tool_schemas(config: &Config) -> Value {
             .expect("tool schemas are a JSON array")
             .push(view_image::schema());
     }
+    schemas
+        .as_array_mut()
+        .expect("tool schemas are a JSON array")
+        .extend(crate::mcp::registry::schemas());
     schemas
 }
 
@@ -904,8 +974,119 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn tor_client_requires_the_startup_connection() {
+    #[tokio::test]
+    async fn mcp_tools_are_dynamic_in_the_registry_schemas_and_dispatch() {
+        let _guard = crate::mcp::registry::TEST_LOCK.lock().await;
+        crate::mcp::registry::publish(vec![crate::mcp::manager::McpToolInfo {
+            name: "mcp__demo__echo".into(),
+            server: "demo".into(),
+            tool: "echo".into(),
+            description: "Echo a word".into(),
+            input_schema: json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
+        }]);
+        assert!(is_known_tool("mcp__demo__echo"));
+        assert!(!is_known_tool("mcp__demo__missing"));
+        let (mut probe_ctx, probe_dir) = test_tool_context();
+        let schemas = tool_schemas(&probe_ctx.config);
+        probe_ctx.shutdown().await;
+        std::fs::remove_dir_all(probe_dir).unwrap();
+        assert!(schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["tool"] == "mcp__demo__echo"));
+        let reason = crate::llm::unparsable_tool_block_reason(
+            "```tool\n{\"tool\": \"mcp__demo__missing\"}\n```",
+        );
+        assert!(reason.contains("mcp__demo__echo"), "reason: {reason}");
+
+        // Flat parameters (the schema shown to the model) and MCP's native
+        // `arguments` object both work; mixing them fails closed.
+        assert_eq!(
+            mcp_arguments(
+                "mcp__demo__echo",
+                &json!({"tool": "mcp__demo__echo", "text": "hi"})
+            )
+            .unwrap(),
+            json!({"text": "hi"})
+        );
+        assert_eq!(
+            mcp_arguments(
+                "mcp__demo__echo",
+                &json!({"tool": "mcp__demo__echo", "arguments": {"text": "hi"}})
+            )
+            .unwrap(),
+            json!({"text": "hi"})
+        );
+        assert!(mcp_arguments(
+            "mcp__demo__echo",
+            &json!({"tool": "mcp__demo__echo", "text": "hi", "arguments": {}})
+        )
+        .is_err());
+
+        // Dispatch refuses a call to an unstarted MCP tool with a remedy.
+        let (mut ctx, dir) = test_tool_context();
+        let error = dispatch(&mut ctx, &json!({"tool": "mcp__demo__echo", "text": "hi"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown MCP tool 'mcp__demo__echo'"));
+        crate::mcp::registry::publish(Vec::new());
+        ctx.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatches_a_call_to_a_live_mcp_server() {
+        let _guard = crate::mcp::registry::TEST_LOCK.lock().await;
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("id") is None:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "demo", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "echo", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": msg["params"]["arguments"]["text"].upper()}]}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+        let mut cfg = crate::mcp::McpConfig::default();
+        cfg.servers.insert(
+            "demo".into(),
+            crate::mcp::config::McpServerConfig {
+                command: "python3".into(),
+                args: vec!["-c".into(), script.into()],
+                env: Default::default(),
+                enabled: true,
+            },
+        );
+        let (mut ctx, dir) = test_tool_context();
+        ctx.mcp = crate::mcp::McpManager::start_all(cfg).await;
+        assert!(ctx.mcp.warnings().is_empty());
+
+        let result = dispatch(
+            &mut ctx,
+            &json!({"tool": "mcp__demo__echo", "text": "hello"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["content"], "HELLO");
+        assert_eq!(result["tool"], "mcp__demo__echo");
+
+        ctx.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tor_client_requires_the_startup_connection() {
         let _guard = internet::STATUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -917,8 +1098,8 @@ mod tests {
         };
         assert!(error.contains("Tor connection is not established"));
         // Shutdown is idempotent even when no connection was installed.
-        ctx.shutdown();
-        ctx.shutdown();
+        ctx.shutdown().await;
+        ctx.shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

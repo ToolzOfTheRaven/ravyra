@@ -73,6 +73,8 @@ pub enum WorkerCommand {
     /// The two fail independently and a failed turn names only one of them, so
     /// this probes both together instead of leaving one to be guessed at.
     Doctor,
+    /// Install, remove or toggle an MCP server (`/mcp`).
+    Mcp(crate::mcp::McpAction),
     /// Interrupt the running turn; partial output is kept.
     Cancel,
     /// Stop the worker and exit.
@@ -89,6 +91,18 @@ pub enum WorkerCommand {
 pub async fn run(config: Config) -> Result<()> {
     let mut ctx = tools::ToolContext::new(config.clone());
     internet::setup_internet(&config, &mut ctx).await;
+    // MCP servers start in parallel with the rest of startup; a malformed
+    // config or a broken server degrades to a note, never a failed launch.
+    match crate::mcp::McpConfig::load(&config.home) {
+        Ok(mcp_config) => {
+            let manager = crate::mcp::McpManager::start_all(mcp_config).await;
+            for warning in manager.warnings() {
+                crate::notify::note(warning.clone());
+            }
+            ctx.mcp = manager;
+        }
+        Err(error) => crate::notify::note(format!("could not load MCP config: {error}")),
+    }
     match config.initial_message.clone() {
         Some(message) => one_shot::run(config, ctx, message).await,
         None => crate::tui::run_tui(config, ctx).await,

@@ -3,6 +3,7 @@ mod compaction;
 mod config;
 mod journal;
 mod llm;
+mod mcp;
 mod memory;
 mod models;
 mod net;
@@ -26,7 +27,7 @@ use std::path::PathBuf;
 #[command(
     version,
     about,
-    after_help = "SUBCOMMANDS\n  update  Install the newest published release over this binary, then start\n          over as it. Uses the same download and checksum path as\n          install.sh, and talks to github.com directly rather than\n          through Tor."
+    after_help = "SUBCOMMANDS\n  update  Install the newest published release over this binary, then start\n          over as it. Uses the same download and checksum path as\n          install.sh, and talks to github.com directly rather than\n          through Tor.\n  mcp     Install and manage MCP servers (`ravyra mcp --help`). Also\n          available in the TUI as /mcp."
 )]
 struct Cli {
     /// Base URL of the local inference endpoint.
@@ -105,6 +106,11 @@ async fn main() -> Result<()> {
             .await
             .context("the update task failed")?
             .context("update failed");
+    }
+    // `ravyra mcp ...` configures MCP servers directly, without booting the
+    // inference client or Tor. Note this before clap sees `mcp` as `message`.
+    if mcp::cli::is_mcp_request(&args) {
+        return mcp::cli::main_entry(&args).await;
     }
 
     // Parse into `ArgMatches` first: the endpoint arguments need their clap
