@@ -6,6 +6,60 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-26
+
+### Added
+
+- **Agent skills.** Global bundles under `~/.ravyra/skills` (created on
+  startup if missing), each a folder with a `SKILL.md` whose frontmatter
+  carries name, description and `disable-model-invocation`. Discovery runs
+  once per agent run and again inside `/skills` and `/skill:<name>`, so a
+  skill copied into the folder mid-run works without a restart. The system
+  message advertises only name + description + path — full instructions
+  enter context only when the model `read`s the `SKILL.md`. Malformed
+  skills and name collisions are warnings, never fatal.
+- **`/skill:<name> [args]` — force-load a skill into the conversation.**
+  It expands before the normal send path, so queueing, interjection and
+  history treat it like any other message, and the transcript renders it
+  as a compact boxed card — headline, first three markdown lines, a
+  fold/expand hint — while the model still receives the full instructions
+  unchanged. `Ctrl+O` now acts on the nearest expandable block: the last
+  skill card, otherwise the newest thinking box.
+- **The slash palette offers every installed skill by name.** Each skill
+  contributes a concrete `/skill:<name>` row whose description comes from
+  its frontmatter; the old generic `/skill:` row is gone, so the palette
+  can no longer name a skill that doesn't exist. Rows are rebuilt on every
+  keystroke while the palette is open, on Enter, and from `/skills`.
+- **MCP server integration.** Install and manage external MCP servers
+  from `~/.ravyra/mcp.yaml`; they speak stdio newline-delimited JSON-RPC
+  2.0 and expose their tools as `mcp__<server>__<tool>` alongside the
+  built-ins through the same tool-block protocol, with one live registry
+  shared by extraction, schema generation and dispatch. `ravyra mcp
+  list|install|remove|enable|disable` edits the recipes directly, while
+  `/mcp` applies changes to the live worker and re-seeds the system
+  prompt. Tool results cap at the normal prompt ceiling; a single PNG
+  image block attaches through the existing image channel. Startup
+  failures degrade to notes rather than aborting the harness.
+
+### Changed
+
+- **The system prompt gained two agent-discipline rules:** exact-scope
+  single pass (cuts overreach and extras) and no repeats / no circling,
+  with a blocker stop after two failures (cuts loop churn).
+
+### Fixed
+
+- **`@`-markers after the first line no longer panic the worker.**
+  Attachment parsing sliced the rest of a line using an offset into the
+  *whole* text — only valid on line one — so a `/skill:` expansion whose
+  first line was long enough killed the turn. Parsing is now bounded by
+  the line end. Pinned by a guard test shaped to fail on the old code.
+- **Real-world skill frontmatter is parsed correctly.** Folded
+  `description: >` block scalars were read as the literal `>`, advertising
+  skills with a useless description; the frontmatter reader now handles
+  block scalars (`>`/`|` with indicators), unquotes quoted inline values,
+  and never lets an indented nested-map key masquerade as a top-level one.
+
 ## [0.2.0] — 2026-12-25
 
 ### Added
