@@ -27,30 +27,31 @@ cargo build            # debug build
 cargo build --release  # release binary at target/release/ravyra
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal restored)
-cargo check --all --all-targets  # type-check without linking (see below)
-cargo test             # inline unit tests
+cargo check --all --all-targets  # type-check without linking
+cargo test                      # inline unit tests
+cargo test --release            # the suite, when a file-size cap blocks the debug link
 cargo fmt              # rustfmt
 cargo clippy           # clippy
 ```
 
-There is no CI and no lint config file — verification is local, and the two
-gates that always work are `cargo check --all --all-targets` and
-`cargo clippy --all --all-targets`. Tests live inline in the modules they cover
-(`mod tests`); `#[tokio::test]` for async code. Four tests are `#[ignore]`d
-because they need things a plain `cargo test` must not assume: a running local
-inference server (`llm.rs`), and a real Tor bootstrap (two in
-`tools/internet/mod.rs`, one in `tools/internet/connectivity.rs`).
+There is no CI and no lint config file — verification is local. Tests live inline
+in the modules they cover (`mod tests`); `#[tokio::test]` for async code. 973
+tests pass, and seven are `#[ignore]`d because they need things a plain
+`cargo test` must not assume: a running local inference server (`llm.rs`), a real
+Tor bootstrap (three in `tools/internet/`), and three that render audio for
+manual reading — two write into `target/demo-sounds`, one prints a cochleagram.
+Note the ignored ones carry a *reason* (`#[ignore = "..."]`), so grepping for a
+literal `#[ignore]` undercounts them; `cargo test` is the authority.
 
-**`cargo test` cannot link in a size-capped sandbox.** Where the environment sets
-a hard `ulimit -f` — a 64 MiB file cap is the common case — the debug binary
-exceeds it and the linker is killed by the kernel with `SIGXFSZ` (signal 25).
-It reads like a compiler crash: `cargo build` prints nothing useful and the
-process just dies. Turning debug info off does **not** help, because the linked
-binary itself is what exceeds the cap; raising the limit is usually denied too.
-Verify with `cargo check --all --all-targets` instead — it type-checks every
-target without linking — and run the suite on a host without the file-size
-limit. Do not spend rebuild cycles proving this twice: it is the sandbox, not
-the code.
+**A file-size cap breaks the debug link, not the code.** Where the environment
+sets a hard `ulimit -f`, the *debug* test binary (~350 MB here) exceeds it and
+the linker is killed by the kernel with `SIGXFSZ` (signal 25). It reads like a
+compiler crash: `cargo test` prints nothing useful and the process just dies.
+Turning debug info off does **not** help — the linked binary is what exceeds the
+cap — and raising the limit is usually denied. Use `cargo test --release`:
+the release binary is ~29 MB and links fine, so the whole suite runs in place.
+`cargo check --all --all-targets` remains the cheaper gate when you only need
+types.
 
 Numbers in this file drift. Recount instead of trusting them:
 
@@ -224,8 +225,8 @@ src/
     render/        markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
 
-~51,000 lines of Rust including inline tests. The bulk is `tools/` (~21,350 —
-`internet` alone is ~5,540), then `tui/app/` (~8,260), then `agent/` (~3,910).
+~57,600 lines of Rust including inline tests. The bulk is `tools/` (~22,500 —
+`internet` alone is ~5,540), then `tui/app/` (~9,400), then `agent/` (~4,400).
 Run the recount command above before quoting a number.
 
 ### Data flow
@@ -830,7 +831,7 @@ ANSI), **aider** (input editing, diffs).
 - **Dialogs**: split a modal into a pure `handle_key` state machine and a `draw`
   fn, so the event loop stays thin. `dialogs/settings.rs` and
   `dialogs/preview.rs` mirror `dialogs/persona.rs`.
-- Keep functions small and single-purpose. The harness is ~51,000 lines; resist
+- Keep functions small and single-purpose. The harness is ~57,600 lines; resist
   bloat — new capabilities fit the existing module boundaries or create a new
   one. The last three commits were all splits (`tui.rs` → modules,
   `app.rs` → 24 modules, `agent.rs` → 10 modules); a new 2000-line file is a

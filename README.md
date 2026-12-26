@@ -8,7 +8,7 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-861_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Tests](https://img.shields.io/badge/tests-973_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
@@ -452,7 +452,7 @@ Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
 
 ```sh
 cargo build            # debug
-cargo test             # 861 inline unit tests
+cargo test             # 973 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
@@ -462,7 +462,7 @@ Seven are `#[ignore]`d because they need a live inference server, a real Tor
 bootstrap, or they render audio for manual listening.
 
 ```sh
-find src -name '*.rs' | xargs wc -l | tail -1   # ~51,000 lines
+find src -name '*.rs' | xargs wc -l | tail -1   # ~57,600 lines
 ```
 
 ---
