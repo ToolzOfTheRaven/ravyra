@@ -36,10 +36,12 @@ cargo clippy           # clippy
 
 There is no CI and no lint config file — verification is local. Tests live inline
 in the modules they cover (`mod tests`); `#[tokio::test]` for async code. 973
-tests pass, and seven are `#[ignore]`d because they need things a plain
+tests pass, and eight are `#[ignore]`d because they need things a plain
 `cargo test` must not assume: a running local inference server (`llm.rs`), a real
-Tor bootstrap (three in `tools/internet/`), and three that render audio for
-manual reading — two write into `target/demo-sounds`, one prints a cochleagram.
+Tor bootstrap (three in `tools/internet/`), three that render audio for manual
+reading — two write into `target/demo-sounds`, one prints a cochleagram — and
+`tui::app::testkit::the_readme_screenshot`, which rasterises the README's TUI
+picture.
 Note the ignored ones carry a *reason* (`#[ignore = "..."]`), so grepping for a
 literal `#[ignore]` undercounts them; `cargo test` is the authority.
 

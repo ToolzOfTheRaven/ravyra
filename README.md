@@ -195,6 +195,12 @@ Launch without a message and you get a ratatui chat interface: markdown
 rendering, streaming replies, collapsible tool cards, diff previews, inline
 Kitty graphics, a side panel and full mouse support.
 
+<img src="assets/tui-screenshot.png" alt="the ravyra TUI: gothic amethyst theme, side panel with model and context info, a conversation pane with a bash tool card, and the input box" width="100%">
+
+*Not a mockup: the app's own test kit renders a real frame through `App::render`
+and rasterises it, so this cannot drift from the UI it documents. Regenerate it
+with the ignored `the_readme_screenshot` test.*
+
 ```
 ╭────────────────────────────────────────────────────────────────────────────╮
 │ 🍒 RAVYRA v0.2.1                                       CONTEXT: 31.1% / 131k │
