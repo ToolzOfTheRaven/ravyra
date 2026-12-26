@@ -34,8 +34,13 @@ cargo fmt              # rustfmt
 cargo clippy           # clippy
 ```
 
-There is no CI and no lint config file — verification is local. Tests live inline
-in the modules they cover (`mod tests`); `#[tokio::test]` for async code. 973
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`,
+`cargo clippy --all --all-targets -- -D warnings` and `cargo test --all` on every
+push to `main` and every pull request, so a lint-clean, formatted tree is a
+requirement rather than a preference. `rust-toolchain.toml` pins the toolchain and
+pulls in `rustfmt` and `clippy`. There is still no lint *config* file — clippy
+runs on defaults with `-D warnings`. Tests live inline in the modules they cover
+(`mod tests`); `#[tokio::test]` for async code. 973
 tests pass, and eight are `#[ignore]`d because they need things a plain
 `cargo test` must not assume: a running local inference server (`llm.rs`), a real
 Tor bootstrap (three in `tools/internet/`), three that render audio for manual

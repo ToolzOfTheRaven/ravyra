@@ -1,0 +1,25 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps:"
+    # Grouped so a routine week is three PRs, not fifteen. Patterns are
+    # deliberately non-overlapping: dependabot rejects a crate in two groups.
+    groups:
+      tui:
+        patterns: ["ratatui", "ratatui-*", "crossterm"]
+      tls:
+        patterns: ["rustls", "rustls-*", "tokio-rustls", "webpki-roots"]
+      tokio:
+        patterns: ["tokio", "tokio-util"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci:"

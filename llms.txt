@@ -22,12 +22,15 @@ behavior, find which half owns it before you edit.
 - [README](README.md): install, quickstart, feature tour, comparison table, and a "good fit" note.
 - [AGENTS.md](AGENTS.md): the full engineering spec — architecture diagram, module map, tool protocol, TUI design spec, conventions and gotchas. Read this before changing code.
 - [CHANGELOG](CHANGELOG.md): version history.
+- [CONTRIBUTING](CONTRIBUTING.md): how to build, test and send a pull request; the rules for adding a tool.
+- [CODE_OF_CONDUCT](CODE_OF_CONDUCT.md): Contributor Covenant 2.1.
 - [LICENSE](LICENSE): MIT.
 
 ## Install
 
-- [install.sh](install.sh): builds from source and installs the binary.
-- [README — install](README.md#install): prerequisites and manual steps.
+- [install.sh](install.sh): downloads the release binary for your platform into `~/.local/bin`, verifying it against the published `.sha256`. No sudo, no package manager.
+- [README — install](README.md#install): prerequisites and building from source.
+- Releases carry `x86_64-linux`, `aarch64-linux`, `x86_64-macos` and `aarch64-macos` binaries, built by `.github/workflows/release.yml` on every `v*` tag.
 
 ## Core concepts
 
@@ -54,7 +57,12 @@ cargo run                        # interactive TUI
 cargo run -- "message"           # one-shot mode
 ```
 
-There is no CI. Note that `cargo test` cannot link in a sandbox with a hard
-`ulimit -f` file cap: the debug binary exceeds it and the linker dies with
-`SIGXFSZ`, which looks like a compiler crash. Use `cargo check` there and run the
-suite on a host without the limit. See AGENTS.md, Commands.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all
+--all-targets -- -D warnings` and `cargo test --all` on every push and PR, so a
+lint-clean tree is a requirement, not a preference.
+
+Note that `cargo test` cannot link in a sandbox with a hard `ulimit -f` file cap:
+the debug binary exceeds it and the linker dies with `SIGXFSZ`, which looks like a
+compiler crash. Use `cargo test --release` there (links at ~29MB) or `cargo check`
+and run the suite on a host without the limit. CI runners have no such cap.
+See AGENTS.md, Commands.
