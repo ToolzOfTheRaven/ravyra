@@ -9,20 +9,30 @@ impl App {
     }
 
     /// Fuzzy-ranked commands for the current `/query` (§7).
-    pub(super) fn palette_candidates(&self) -> Vec<(&'static str, &'static str)> {
+    ///
+    /// The static command list plus one row per installed skill from the
+    /// dynamic cache (`skill_commands`, refreshed while the palette is open).
+    pub(super) fn palette_candidates(&self) -> Vec<(String, String)> {
         if !self.palette_active() {
             return Vec::new();
         }
         let query = &self.input[1..];
-        let mut matches: Vec<(&'static str, &'static str)> = SLASH_COMMANDS
+        let wanted = |name: &str| query.is_empty() || fuzzy_match(query, name);
+        let mut matches: Vec<(String, String)> = SLASH_COMMANDS
             .iter()
-            .copied()
-            .filter(|(name, _)| query.is_empty() || fuzzy_match(query, name))
+            .filter(|(name, _)| wanted(name))
+            .map(|(name, desc)| ((*name).to_string(), (*desc).to_string()))
             .collect();
+        matches.extend(
+            self.skill_commands
+                .iter()
+                .filter(|(name, _)| wanted(name))
+                .cloned(),
+        );
         matches.sort_by(|a, b| {
             b.0.starts_with(query)
                 .cmp(&a.0.starts_with(query))
-                .then_with(|| a.0.cmp(b.0))
+                .then_with(|| a.0.cmp(&b.0))
         });
         matches
     }
@@ -49,8 +59,8 @@ impl App {
         let candidates = self.palette_candidates();
         if !candidates.is_empty() {
             let sel = self.palette_sel.min(candidates.len() - 1);
-            let (name, _) = candidates[sel];
-            self.input = name.to_string();
+            let (name, _) = &candidates[sel];
+            self.input = name.clone();
             self.cursor = self.input.len();
             self.palette_sel = 0;
             return;

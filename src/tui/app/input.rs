@@ -231,10 +231,15 @@ impl App {
         // still be just "/". Enter must run the highlighted command, not that
         // partial text. Tab keeps its old behavior (complete without running).
         if self.palette_active() {
+            // The per-skill rows mirror the disk: refresh first so Enter runs
+            // against what is installed right now, even when the input got
+            // here through a path that skips the insert-time refresh (history
+            // recall, paste).
+            self.refresh_skill_commands();
             let candidates = self.palette_candidates();
             if !candidates.is_empty() {
                 let sel = self.palette_sel.min(candidates.len() - 1);
-                text = candidates[sel].0.to_string();
+                text = candidates[sel].0.clone();
                 self.input = text.clone();
                 self.cursor = self.input.len();
             }
