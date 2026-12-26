@@ -201,32 +201,6 @@ Kitty graphics, a side panel and full mouse support.
 and rasterises it, so this cannot drift from the UI it documents. Regenerate it
 with the ignored `the_readme_screenshot` test.*
 
-**Fonts: Nerd Fonts are not required.** The interface draws ordinary Unicode —
-box-drawing rules, `✓`, `✗`, `»` and a braille spinner — so any monospace font
-with normal Unicode coverage renders it. The theme's identity marks are emoji, so
-a color emoji font makes them appear; without one they fall back to the ASCII
-`symbol_ascii()` variant. `RAVYRA_GLYPHS=ascii` forces the plain set.
-
-```
-╭────────────────────────────────────────────────────────────────────────────╮
-│ 🍒 RAVYRA v0.2.1                                       CONTEXT: 31.1% / 131k │
-╰────────────────────────────────────────────────────────────────────────────╯
-╭──────────────────────────╮ ╭───────────────────────────────────────────────╮
-│ ⚙ info                   │ │  [Alex] ★ > check the weather?                │
-│  Model   qwen4-35b       │ │  [Ravyra] 🍒 > of course~                       │
-│  Context 31.1% / 131k    │ │  ┌─ [TOOL: weather_api] ─────────────────────┐│
-│  Tor     route: de-entry │ │  │ ▸ get_forecast(city=…)                    ││
-│  session 42 msgs         │ │  │ ✔ 22°C, sunny                             ││
-│                          │ │  └───────────────────────────────────────────┘│
-│                          │ │  [Ravyra] 🍒 > all done~ ♡                      │
-╰──────────────────────────╯ ╰───────────────────────────────────────────────╯
-                             ╭───────────────────────────────────────────────╮
-                             │ ★ > _                                         │
-                             ╰───────────────────────────────────────────────╯
-──────────────────────────────────────────────────────────────────────────────
-  ready · qwen4-35b · 31.1% ctx
-```
-
 <details>
 <summary><b>⌨️ keys</b></summary>
 
