@@ -30,7 +30,7 @@ behavior, find which half owns it before you edit.
 
 - [install.sh](install.sh): downloads the release binary for your platform into `~/.local/bin`, verifying it against the published `.sha256`. No sudo, no package manager.
 - [README — install](README.md#install): prerequisites and building from source.
-- Releases carry `x86_64-linux`, `aarch64-linux`, `x86_64-macos` and `aarch64-macos` binaries, built by `.github/workflows/release.yml` on every `v*` tag.
+- Published releases carry `x86_64-linux` only. `.github/workflows/release.yml` also declares `aarch64-linux`, `aarch64-macos` and `x86_64-macos`, but no tag has run it yet — macOS and arm64 users must build from source.
 
 ## Core concepts
 

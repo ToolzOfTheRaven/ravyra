@@ -16,7 +16,7 @@ event instead, and say so in the PR.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --all --all-targets -- -D warnings   # CI is strict; match it
+cargo clippy --all --all-targets -- -D warnings   # there is no CI; match this bar by hand
 cargo test --all                                  # inline unit tests
 cargo run                                         # interactive TUI
 cargo run -- "read src/main.rs and summarize it"  # one-shot
@@ -31,7 +31,8 @@ them to make a run look greener.
 > **local sandbox note:** if `cargo test` dies with `SIGXFSZ` while linking, your
 > shell has a hard `ulimit -f` file cap and the ~350MB debug binary cannot be
 > written. it looks like a compiler crash but is not. use `cargo test --release`
-> (links at ~29MB) or `cargo check --all --all-targets`. CI has no such cap.
+> (links at ~29MB) or `cargo check --all --all-targets`, and run the suite on a
+> host without the cap.
 
 ## adding a tool
 
