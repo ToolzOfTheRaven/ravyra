@@ -319,7 +319,7 @@ TUI-only environment (read by `tui/chrome/`, `tui/app/`, `tui/render/`):
 |---|---|---|
 | `RAVYRA_THEME` | `dark` | light variants of the palette |
 | `NO_COLOR` | unset | any value strips color (bold/underline still carry meaning) |
-| `RAVYRA_GLYPHS` | auto (locale sniff) | `nerd` / `ascii` glyph sets |
+| `RAVYRA_GLYPHS` | auto (locale sniff) | `unicode` / `ascii` glyph sets; `nerd` is an alias for `unicode` |
 | `RAVYRA_INLINE_IMAGES` | auto (`TERM_PROGRAM`) | `off`/`0`/`no` forces Kitty graphics off |
 | `RAVYRA_CONTEXT_WINDOW` | unset | explicit context-window override |
 
