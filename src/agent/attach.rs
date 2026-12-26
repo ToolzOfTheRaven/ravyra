@@ -32,7 +32,11 @@ pub(crate) fn parse_user_attachments(text: &str) -> (String, Vec<String>) {
         let mut search_from = line_start;
         while let Some(relative) = line[search_from - line_start..].find('@') {
             let at = search_from + relative;
-            let (candidate, consumed) = marker_path(&line[at + 1..]);
+            // `at` is an absolute offset into `text`, so the rest of the line
+            // must be sliced from `text` too — slicing `line` with `at` only
+            // works on the first line and panics the worker on any later one
+            // (a 26KB force-loaded skill tripped this on its `@onready` lines).
+            let (candidate, consumed) = marker_path(&text[at + 1..line_end]);
             if !candidate.is_empty() && looks_like_image_path(&candidate) {
                 candidates.push(candidate);
                 // Claim exactly the marker plus its path, so any prose before
@@ -437,5 +441,39 @@ mod tests {
         let (_config, _dir) = temp_config();
         let (_, candidates) = parse_user_attachments("@a.png @b.png");
         assert_eq!(candidates, vec!["a.png".to_string(), "b.png".to_string()]);
+    }
+
+    /// An image marker after the first line: `at` is an absolute offset, and
+    /// the old code used it to slice the current *line* — on a second line
+    /// that index runs past the line's end (panic) or reads the wrong prose.
+    /// The first line here is longer than the second so the old slice is
+    /// guaranteed out of bounds.
+    #[test]
+    fn image_marker_after_the_first_line_is_found_and_does_not_panic() {
+        let (config, dir) = temp_config();
+        std::fs::write(dir.join("b.png"), "x").unwrap();
+        let message = "the first line is deliberately longer than the second\n@b.png here";
+        let (text, candidates) = parse_user_attachments(message);
+        assert_eq!(candidates, vec!["b.png".to_string()]);
+        let (resolved, unresolved) = resolve_image_paths(&config, &candidates);
+        assert_eq!(resolved, vec![dir.join("b.png")]);
+        assert!(unresolved.is_empty());
+        assert!(
+            text.contains("deliberately"),
+            "prose survives on both lines: {text:?}"
+        );
+    }
+
+    /// The skill-load shape: a long multi-line message whose later lines carry
+    /// non-image `@` tokens (GDScript `@onready`/`@export` annotations) must
+    /// pass through untouched. The old code sliced before it ever checked
+    /// whether the token was an image, so even harmless `@` prose panicked.
+    #[test]
+    fn non_image_at_tokens_on_later_lines_pass_through() {
+        let original =
+            "follow the skill\n@onready var sprite: Sprite2D = $Sprite2D\n@export var hp := 5";
+        let (text, candidates) = parse_user_attachments(original);
+        assert!(candidates.is_empty());
+        assert_eq!(text, original, "verbatim prose, no panic");
     }
 }
