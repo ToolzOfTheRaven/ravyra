@@ -966,6 +966,7 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
         settings: Settings::default(),
         persona: crate::persona::Persona::default(),
         offline: false,
+        skills: Default::default(),
     };
     (ToolContext::new(config), dir)
 }

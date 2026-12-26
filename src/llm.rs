@@ -1974,6 +1974,7 @@ mod tests {
             settings: Default::default(),
             persona: crate::persona::Persona::default(),
             offline: false,
+            skills: Default::default(),
         };
         let client = LlmClient::new(config);
         let ctx = client.fetch_context_window().await;
@@ -2229,6 +2230,7 @@ mod tests {
             settings: Default::default(),
             persona: crate::persona::Persona::default(),
             offline: false,
+            skills: Default::default(),
         }
     }
 

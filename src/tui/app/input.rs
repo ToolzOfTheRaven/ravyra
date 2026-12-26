@@ -239,6 +239,21 @@ impl App {
                 self.cursor = self.input.len();
             }
         }
+        // `/skill:<name> [args]` expands into the skill's instructions
+        // *before* the normal send path, so queueing, interjection, busy-state
+        // and history all treat it like any other message. A bad name is a
+        // transcript error with the installed list, never a send.
+        if text.starts_with("/skill:") {
+            match self.expand_skill_invocation(&text) {
+                Ok(expanded) => text = expanded,
+                Err(error) => {
+                    self.transcript.push(TranscriptItem::Error(error));
+                    self.reset_input();
+                    return InputAction::None;
+                }
+            }
+        }
+
         if text.starts_with('/') {
             if let Some(action) = self.run_command(&text) {
                 self.reset_input();

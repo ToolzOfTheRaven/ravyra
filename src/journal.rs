@@ -575,6 +575,7 @@ mod tests {
             settings: Default::default(),
             persona: Default::default(),
             offline: false,
+            skills: Default::default(),
         });
         let names: Vec<&str> = schemas
             .as_array()

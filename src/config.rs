@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use crate::models::{self, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode};
 use crate::persona::Persona;
 use crate::settings::Settings;
+use crate::skills::SkillSet;
 use crate::tokens::TokenProfile;
 
 /// Runtime configuration for the harness, resolved from CLI/env.
@@ -38,6 +39,10 @@ pub struct Config {
     /// Explicit offline override (`--no-internet` / `RAVYRA_OFFLINE`): skip the
     /// reachability probe and the Tor bootstrap entirely.
     pub offline: bool,
+    /// Global agent skills discovered from `~/.ravyra/skills` at startup
+    /// (see [`crate::skills`]); rendered into the system message as a catalog
+    /// of name + description + path.
+    pub skills: SkillSet,
 }
 
 /// m3: whether an endpoint argument came from the user or from clap's default.
@@ -161,6 +166,9 @@ impl Config {
             settings,
             persona,
             offline: cli.no_internet,
+            // Discovered in `agent::run` once the home dir is final; tests and
+            // direct `Config` builders keep the empty set.
+            skills: SkillSet::default(),
         })
     }
 
@@ -244,6 +252,7 @@ mod tests {
             settings: Settings::default(),
             persona: Persona::default(),
             offline: false,
+            skills: SkillSet::default(),
         };
 
         // Explicit On wins even without a probe; the stale probe is cleared.
