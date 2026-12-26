@@ -1,0 +1,60 @@
+# ravyra
+
+> A local-first agent harness in Rust: one binary that talks to any local
+> OpenAI-compatible LLM server, runs an agent loop with file, bash, memory and
+> media tools, and renders a ratatui TUI. No cloud, no API key required, no
+> telemetry — the model runs on loopback and the only network path is an
+> in-process Tor client used by the `internet` tool.
+
+ravyra is the harness Ravyra itself runs on. It is single-user by design: the
+endpoint policy is unconditionally loopback-only, `bash` runs unsandboxed because
+it is your machine, and there is no hosted service to phone home to. It supports
+MCP servers, an agent-skills system, append-only session transcripts, layered
+context compaction with a 10-section anchored summary, and durable memory.
+
+The architecture is two halves that never share state: an agent worker tokio task
+owning the model connection and every side effect, and a main task owning the
+screen. They communicate exclusively over two mpsc channels. If you are changing
+behavior, find which half owns it before you edit.
+
+## Docs
+
+- [README](README.md): install, quickstart, feature tour, comparison table, and a "good fit" note.
+- [AGENTS.md](AGENTS.md): the full engineering spec — architecture diagram, module map, tool protocol, TUI design spec, conventions and gotchas. Read this before changing code.
+- [CHANGELOG](CHANGELOG.md): version history.
+- [LICENSE](LICENSE): MIT.
+
+## Install
+
+- [install.sh](install.sh): builds from source and installs the binary.
+- [README — install](README.md#install): prerequisites and manual steps.
+
+## Core concepts
+
+- [Tool protocol](AGENTS.md): tools are not OpenAI native function-calling. The model emits ```tool {"tool": "..."}``` JSON blocks as text; results come back as `role: "user"` messages prefixed `TOOL_RESULT:`. Exactly one tool call per assistant message.
+- [Tool ergonomics](AGENTS.md): the eight design principles every tool contract follows — optimize the loop not the call, keep evidence contiguous, errors are prompts, guardrails before mutation.
+- [Configuration](AGENTS.md): CLI flags and `RAVYRA_*` environment variables, plus the files under `~/.ravyra/` (persona, settings, models, mcp, memory, journal, sessions).
+- [Skills](AGENTS.md): drop a folder with a `SKILL.md` into `~/.ravyra/skills/` and it is advertised to the model by name and description only; full instructions stay out of context until read.
+- [MCP](AGENTS.md): `ravyra mcp list|install|remove|enable|disable` and the `/mcp` command edit the same `mcp.yaml`; tools appear as `mcp__<server>__<tool>`.
+
+## Built-in tools
+
+`read`, `write`, `edit`, `bash`, `jobs`, `remember`, `journal`, `internet`,
+`draw_picture`, `sound`, `view_image`, plus one dynamic `mcp__` arm per installed
+MCP tool. `internet` is the only network-capable tool and offers `search`,
+`fetch`, `download` and `video` over hand-rolled HTTP/1.1 on Arti `DataStream`s.
+
+## Building and verifying
+
+```sh
+cargo check --all --all-targets   # type-checks every target without linking
+cargo clippy --all --all-targets  # lints
+cargo test                        # inline unit tests
+cargo run                        # interactive TUI
+cargo run -- "message"           # one-shot mode
+```
+
+There is no CI. Note that `cargo test` cannot link in a sandbox with a hard
+`ulimit -f` file cap: the debug binary exceeds it and the linker dies with
+`SIGXFSZ`, which looks like a compiler crash. Use `cargo check` there and run the
+suite on a host without the limit. See AGENTS.md, Commands.

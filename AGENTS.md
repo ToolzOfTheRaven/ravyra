@@ -27,17 +27,30 @@ cargo build            # debug build
 cargo build --release  # release binary at target/release/ravyra
 cargo run -- "msg"     # one-shot mode
 cargo run              # interactive TUI (Ctrl+C quits, terminal restored)
+cargo check --all --all-targets  # type-check without linking (see below)
 cargo test             # inline unit tests
 cargo fmt              # rustfmt
 cargo clippy           # clippy
 ```
 
-There is no CI and no lint config file. Tests live inline in the modules they
-cover (`mod tests`); `#[tokio::test]` for async code. Seven tests are
-`#[ignore]`d because they need things a plain `cargo test` must not assume: a
-running local inference server (`llm.rs`), a real Tor bootstrap (three in
-`tools/internet/`), and three that render audio for manual reading — two write
-into `target/demo-sounds`, one prints a cochleagram.
+There is no CI and no lint config file — verification is local, and the two
+gates that always work are `cargo check --all --all-targets` and
+`cargo clippy --all --all-targets`. Tests live inline in the modules they cover
+(`mod tests`); `#[tokio::test]` for async code. Four tests are `#[ignore]`d
+because they need things a plain `cargo test` must not assume: a running local
+inference server (`llm.rs`), and a real Tor bootstrap (two in
+`tools/internet/mod.rs`, one in `tools/internet/connectivity.rs`).
+
+**`cargo test` cannot link in a size-capped sandbox.** Where the environment sets
+a hard `ulimit -f` — a 64 MiB file cap is the common case — the debug binary
+exceeds it and the linker is killed by the kernel with `SIGXFSZ` (signal 25).
+It reads like a compiler crash: `cargo build` prints nothing useful and the
+process just dies. Turning debug info off does **not** help, because the linked
+binary itself is what exceeds the cap; raising the limit is usually denied too.
+Verify with `cargo check --all --all-targets` instead — it type-checks every
+target without linking — and run the suite on a host without the file-size
+limit. Do not spend rebuild cycles proving this twice: it is the sandbox, not
+the code.
 
 Numbers in this file drift. Recount instead of trusting them:
 
