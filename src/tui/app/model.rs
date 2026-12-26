@@ -2,7 +2,6 @@
 
 use crate::models::ModelConfig;
 use crate::session::Session;
-use crate::settings::Settings;
 use crate::tui::chrome::glyphs;
 use scoville::types::ModelInfo;
 use std::time::Instant;
@@ -128,13 +127,6 @@ pub enum TranscriptItem {
     /// A harness-level notice printed in the error colour — e.g. the red
     /// "session stopped" line Esc puts on the chat.
     System(String),
-    /// A caution block printed in the warning colour — a harness setting the
-    /// user turned on that changes how the model answers, with what it does
-    /// and the risk of leaving it on. Kept apart from `System` on purpose:
-    /// an error means something failed, a warning means the user chose
-    /// something with consequences, and mixing the two trains the eye to
-    /// ignore both.
-    Warning(String),
     Note(String),
     /// A block of markdown run through the transcript renderer — the `/help`
     /// page. Kept apart from `Note` on purpose: notes are one-line harness
@@ -189,9 +181,6 @@ pub enum InputAction {
     SetModel(ModelConfig),
     /// Turn planning mode on/off in the agent worker.
     SetPlanMode(bool),
-    /// Apply new durable settings (the `/dampen` toggle); forwarded to the
-    /// worker, which re-seeds its system message.
-    SetSettings(Settings),
     ListModels,
     /// Probe the endpoint and the local backends (`/doctor`).
     ///
