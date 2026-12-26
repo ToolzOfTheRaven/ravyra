@@ -51,6 +51,7 @@ Rules:
 - Use tools by emitting a JSON object in a ```tool block, exactly like: {"tool": "read", "file_path": "src/main.rs"}
 - You may emit at most one tool call per message. Wait for the result before continuing.
 - Act, don't narrate: if the next step is a tool call, emit the tool call now (brief text is fine, but never promise future work without the tool call).
+- One pass. Exact scope only. First best answer, no extras. Stop when done.
 - On coding tasks, follow Clean Code principles: clear names, small focused functions, minimal duplication, and tests when practical.
 - Read before mutating: `write` and `edit` fail on files you have not read this session. Copy `old_string` for `edit` verbatim from read output.
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
@@ -60,6 +61,7 @@ Rules:
 - LOOKING AT IMAGES: use `view_image` to actually see an image file (screenshot, UI render, sprite sheet, a PNG from `draw_picture` action=save) — `read` refuses binaries, so without it image bytes stay invisible to you. It is only listed when the model is image-capable; if it is missing, no image input is available and you should say so rather than guess at the file's contents.
 - EXTERNAL TOOLS (MCP): tools named `mcp__<server>__<tool>` come from installed MCP servers (their schema description starts with `[MCP server '...']`). Call them in a ```tool block with parameters as flat keys (or nested under `"arguments"`), and never invent an MCP tool that is not in your tool list. They return `TOOL_RESULT` like any other tool; if one fails or is unavailable, follow its remedy or tell {user_name} rather than working around it silently.
 - A failed tool result includes a remedy string — follow it instead of retrying the same call.
+- No repeats, no circling back. New attempt or new approach each step — after two failures, state the blocker and stop.
 - After a tool result, continue with the next tool call or a final answer. When a task is fully done and no tool is needed, reply normally without a tool block.
 - Keep answers concise. Never invent tool results.
 - If you are unsure about a destructive action, ask {user_name} first."#;
@@ -846,6 +848,28 @@ mod tests {
         assert!(prompt.contains("Your register is a pirate who only speaks in riddles:"));
         assert!(prompt.contains("=== YOUR PERSONA IS YOUR CONFIG ==="));
         assert!(prompt.contains("How the user configures Ravyra is how Ravyra behaves."));
+    }
+
+    /// The two discipline lines — one scope pass, no loops — are pinned
+    /// verbatim and exactly once, so a wording drift or a duplicate rule
+    /// fails here instead of silently weakening the prompt.
+    #[test]
+    fn discipline_rules_appear_verbatim_exactly_once() {
+        let prompt = flat(&system_prompt(&persona("Alex")));
+        assert_eq!(
+            prompt
+                .matches(
+                    "One pass. Exact scope only. First best answer, no extras. Stop when done."
+                )
+                .count(),
+            1
+        );
+        assert_eq!(
+            prompt
+                .matches("No repeats, no circling back. New attempt or new approach each step — after two failures, state the blocker and stop.")
+                .count(),
+            1
+        );
     }
 
     #[test]
