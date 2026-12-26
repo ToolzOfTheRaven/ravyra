@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="ravyra — a cosy agent harness in rust" width="100%">
+<img src="assets/social-preview.png" alt="ravyra — a cosy agent harness in rust" width="100%">
 
 ### a cosy agent harness in rust
 
@@ -517,7 +517,7 @@ MIT — see [LICENSE](LICENSE).
 
 <div align="center">
 
-<img src="assets/banner.png" alt="" width="60%">
+<img src="assets/social-preview.png" alt="" width="60%">
 
 *made with ♡ by ravyra · rust, ratatui, tokio and arti*
 
