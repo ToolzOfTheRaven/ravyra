@@ -8,6 +8,7 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
+[![CI](https://img.shields.io/github/actions/workflow/status/ToolzOfTheRaven/ravyra/ci.yml?style=for-the-badge&label=ci&color=c98aa4)](https://github.com/ToolzOfTheRaven/ravyra/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/badge/tests-861_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
@@ -16,6 +17,19 @@ and paints, listens, remembers and wanders the web through Tor while it works.*
 `cargo build --release` · no runtime dependencies outside crates.io · no cloud, no required API key, no telemetry
 
 </div>
+
+---
+
+## 📑 contents
+
+- [why ravyra](#why-ravyra) — and where it differs from the usual harness
+- [install](#install) · [quick start](#quick-start)
+- [the tools](#the-tools) — eleven dispatch arms and the contract behind them
+- [the TUI](#the-tui) — keys, slash commands, diff previews
+- [how it stays coherent](#how-it-stays-coherent) — layered context compaction
+- [network policy](#network-policy) — embedded Tor, and what it is not
+- [configuration](#configuration) · [architecture](#architecture) · [development](#development)
+- [safety note](#safety-note) · [disclaimer](#disclaimer)
 
 ---
 
@@ -35,6 +49,27 @@ The loop has no artificial round limit. It runs until the model answers, you
 cancel, or something genuinely breaks. `LoopGuard` is not a counter — it detects
 *no-progress cycles* (the same tool call plus the same result, twice) and stops
 those, so a stuck loop cannot spin forever while a productive one is never cut off.
+
+### where it differs
+
+| | ravyra | the usual harness |
+|---|---|---|
+| **Endpoint** | loopback only — a non-loopback `--base-url` is rejected outright | cloud API key, or loopback by convention |
+| **Cost to run** | your own GPU; no key, no telemetry | per-token billing |
+| **Network** | embedded Arti Tor client inside the binary | a tor daemon you install yourself, or none |
+| **Tool protocol** | plain-text tool blocks — any OpenAI-compatible server works | native function calling, vendor-specific |
+| **Identity** | persona, journal and memory that survive across sessions | stateless per conversation |
+| **Long context** | layered compaction; voice and lessons carried verbatim | drop the oldest messages |
+| **Distribution** | one static binary via `curl \| sh` | a Python or Node runtime to install first |
+| **Extending** | MCP servers and agent skills | varies |
+
+**Good fit** if you run llama.cpp, Ollama, LM Studio or vLLM locally and want an
+agent that edits your repository without your code leaving the machine — or you
+care that it still sounds like itself 200k tokens in.
+
+**Bad fit** if you want a hosted frontier model, a multi-user setup, or an agent
+you can run untrusted: `bash` here is unsandboxed and runs as you. That is a
+design choice, stated plainly below.
 
 ---
 

@@ -1,0 +1,47 @@
+name: Bug report
+description: Something broke or behaved wrongly.
+d_labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Paste the actual error text — Ravyra's errors are written to be read
+        verbatim, and the literal wording usually names the cause.
+  - type: input
+    id: version
+    attributes:
+      label: Ravyra version
+      description: Output of `ravyra --version`, or the release tag.
+      placeholder: 0.2.1
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and endpoint
+      description: Model id and server. Local only — a non-loopback URL is rejected.
+      placeholder: qwen4-35b via llama.cpp on 127.0.0.1:8080
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. ravyra "..."
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output or transcript
+      description: Full tool output, or the relevant slice of `~/.ravyra/sessions/`.
+      render: text

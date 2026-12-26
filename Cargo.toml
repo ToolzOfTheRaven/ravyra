@@ -3,7 +3,11 @@ name = "ravyra"
 version = "0.2.1"
 edition = "2021"
 license = "MIT"
-description = "Ravyra's own standalone agent harness — a little Rust cottage outside pi-agent"
+description = "Local-first agent harness in Rust: tool loop, TUI, memory and Tor-backed web for local LLMs"
+repository = "https://github.com/ToolzOfTheRaven/ravyra"
+readme = "README.md"
+keywords = ["agent", "llm", "tui", "cli", "tor"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1"
