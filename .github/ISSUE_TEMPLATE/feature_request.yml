@@ -1,0 +1,25 @@
+name: Feature request
+description: A capability you wish the harness had.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem, not the solution
+      description: What were you trying to do that was hard or impossible?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would want
+      description: Optional. A tool arm, a flag, a TUI keybinding?
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Does this stay local and single-user?
+      options:
+        - label: It does not require a cloud service, hosted API key, or multi-user mode.
+          required: true
+        - label: It does not weaken a guardrail (read-before-write, fail-closed match, loopback-only).
+          required: true
