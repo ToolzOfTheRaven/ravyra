@@ -57,6 +57,46 @@ impl Skill {
     }
 }
 
+/// A force-loaded skill recovered from a transcript message: the skill name
+/// and the full message body (instructions plus any arguments section) the
+/// model receives. The TUI renders this as a compact card instead of a wall
+/// of instructions in the chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForcedSkill {
+    pub name: String,
+    pub body: String,
+}
+
+/// Build the user message that force-loads a skill: a fixed marker line the
+/// transcript recognizes, then the instructions verbatim, then the user's
+/// arguments when given. The marker is the single owned place where the
+/// force-load format is spelled out — the parser below and every display
+/// path read it from here, never from a scattered copy.
+pub fn build_force_load_message(name: &str, dir: &Path, instructions: &str, args: &str) -> String {
+    let mut message = format!(
+        "[The user force-loaded the skill `{name}` from {}. Follow its instructions.]\n\n{instructions}",
+        dir.display()
+    );
+    if !args.is_empty() {
+        message.push_str(&format!("\n\nArguments for this skill: {args}"));
+    }
+    message
+}
+
+/// Recover a force-loaded skill from a message built by
+/// [`build_force_load_message`]. `None` for anything else — ordinary user
+/// text never parses. Skill names are validated to lowercase letters, digits
+/// and hyphens, so the first backtick always ends the name.
+pub fn parse_forced_skill(text: &str) -> Option<ForcedSkill> {
+    let rest = text.strip_prefix("[The user force-loaded the skill `")?;
+    let (name, after_name) = rest.split_once('`')?;
+    let body = after_name.split_once("]\n\n")?.1;
+    Some(ForcedSkill {
+        name: name.to_string(),
+        body: body.to_string(),
+    })
+}
+
 /// The discovery result: usable skills plus non-fatal warnings the caller
 /// should surface (`notify::note`).
 #[derive(Debug, Clone, Default)]
@@ -322,6 +362,43 @@ mod tests {
         content.push_str("---\n\n# Instructions\n\nDo the thing.\n");
         fs::write(dir.join("SKILL.md"), content).unwrap();
         dir
+    }
+
+    #[test]
+    fn force_load_message_round_trips_through_the_parser() {
+        let dir = Path::new("/home/test/.ravyra/skills/godot");
+        let message =
+            build_force_load_message("godot", dir, "# Godot\n\nRun the editor.", "merge x");
+        assert!(
+            message.starts_with("[The user force-loaded the skill `godot`"),
+            "marker line: {message}"
+        );
+        let parsed = parse_forced_skill(&message).expect("parses its own output");
+        assert_eq!(parsed.name, "godot");
+        assert_eq!(
+            parsed.body,
+            "# Godot\n\nRun the editor.\n\nArguments for this skill: merge x"
+        );
+    }
+
+    #[test]
+    fn force_load_message_without_args_omits_the_args_section() {
+        let dir = Path::new("/skills/pdf-tools");
+        let message = build_force_load_message("pdf-tools", dir, "Use pdftk.", "");
+        assert!(
+            !message.contains("Arguments for this skill"),
+            "no args, no section: {message}"
+        );
+        let parsed = parse_forced_skill(&message).expect("parses");
+        assert_eq!(parsed.body, "Use pdftk.");
+    }
+
+    #[test]
+    fn parse_forced_skill_rejects_ordinary_messages() {
+        assert!(parse_forced_skill("hello there").is_none());
+        assert!(parse_forced_skill("TOOL_RESULT: {\"ok\":true}").is_none());
+        // Marker-ish but malformed: no closing bracket separator.
+        assert!(parse_forced_skill("[The user force-loaded the skill `x`").is_none());
     }
 
     #[test]

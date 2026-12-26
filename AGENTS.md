@@ -418,7 +418,12 @@ name + description + path — full instructions stay out of context until the
 model `read`s a `SKILL.md`. `disable-model-invocation: true` hides a skill
 from the prompt but keeps it callable via `/skill:<name>`, which expands in
 `tui/app/input.rs::handle_enter` *before* the normal send path so queueing,
-interjection and history treat it like any other message. The slash palette
+interjection and history treat it like any other message. The expanded message
+renders in the transcript as a compact boxed **Skill card**
+(`TranscriptItem::Skill`, built by `tui/app/turn.rs::user_item` via
+`skills::parse_forced_skill`): headline `Skill: <name> loaded`, the first three
+markdown lines folded, Ctrl+O opens the whole instructions — display-only, the
+model still receives the full text. The slash palette
 lists one dynamic `/skill:<name>` command per installed skill (cached in
 `App.skill_commands`, rebuilt by `App::refresh_skill_commands` while the
 palette is open, on Enter, and from the `/skills` arm) — there is no generic

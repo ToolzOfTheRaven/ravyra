@@ -182,7 +182,7 @@ impl App {
                 // is ever lost — it is just late, which is the old behaviour.
                 if woven {
                     self.drop_queued(&content);
-                    self.transcript.push(TranscriptItem::User(content));
+                    self.transcript.push(super::turn::user_item(&content));
                     self.auto_scroll = true;
                 }
             }
@@ -299,24 +299,27 @@ impl App {
         }
     }
 
-    /// Toggle the thinking box of the newest turn that carries one (Ctrl+O).
-    /// Only that box moves: a session's boxes are independent, so opening the
-    /// last one must not unfold the ones above it.
-    pub(super) fn toggle_last_thinking(&mut self) {
+    /// Toggle the nearest expandable block, scanning the transcript from the
+    /// bottom (Ctrl+O): the last Skill card toggles its expansion, otherwise
+    /// the newest turn carrying a thinking box toggles that. Whichever comes
+    /// last wins, so one key serves both without a mode.
+    pub(super) fn toggle_nearest_expandable(&mut self) {
         for item in self.transcript.iter_mut().rev() {
-            let TranscriptItem::Assistant {
-                content,
-                thinking_open,
-                ..
-            } = item
-            else {
-                continue;
-            };
-            if split_thinking(content).1.is_none() {
-                continue;
+            match item {
+                TranscriptItem::Skill { expanded, .. } => {
+                    *expanded = !*expanded;
+                    return;
+                }
+                TranscriptItem::Assistant {
+                    content,
+                    thinking_open,
+                    ..
+                } if split_thinking(content).1.is_some() => {
+                    *thinking_open = !*thinking_open;
+                    return;
+                }
+                _ => {}
             }
-            *thinking_open = !*thinking_open;
-            return;
         }
     }
 }

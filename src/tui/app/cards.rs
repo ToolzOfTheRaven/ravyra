@@ -160,7 +160,7 @@ impl App {
     }
 
     /// Bottom border of a card, padded to exactly `width` columns.
-    fn card_bottom_border(width: usize) -> Line<'static> {
+    pub(super) fn card_bottom_border(width: usize) -> Line<'static> {
         let box_ = glyphs::tool_box();
         Line::from(Span::styled(
             format!(
@@ -174,7 +174,7 @@ impl App {
     }
 
     /// Shared top-border builder: `┌─ <title> ─── <status> ┐`.
-    fn boxed_top_border(title: &str, status: &str, width: usize) -> Line<'static> {
+    pub(super) fn boxed_top_border(title: &str, status: &str, width: usize) -> Line<'static> {
         let box_ = glyphs::tool_box();
         let fill = width.saturating_sub(title.chars().count() + status.chars().count() + 4);
         Line::from(vec![
@@ -268,7 +268,7 @@ impl App {
 
     /// One card body row: `│ content… │` padded to exactly `width` columns
     /// so both side borders line up.
-    fn card_row(
+    pub(super) fn card_row(
         box_: &glyphs::ToolBox,
         width: usize,
         content: Vec<Span<'static>>,
