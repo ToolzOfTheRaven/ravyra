@@ -35,6 +35,88 @@ pub fn is_parallel_safe(call: &Value) -> bool {
     PARALLEL_SAFE.contains(&call["tool"].as_str().unwrap_or(""))
 }
 
+/// Why a call runs alone rather than beside its siblings.
+///
+/// The reason is reported, not merely enforced: a batch that quietly ran one call
+/// at a time looks like a bug, and "because `bash` moves the working directory"
+/// is the answer anyone would otherwise have to go dig out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alone {
+    /// It moves the session's working directory, so a relative path later in the
+    /// same batch cannot be resolved without knowing whether it ran first.
+    WorkingDirectory,
+    /// It holds persistent state — a canvas, a rendered file.
+    PersistentState,
+    /// It needs `&mut ToolContext`, so nothing else may hold the context.
+    ExclusiveContext,
+}
+
+impl Alone {
+    /// The clause that goes in the note, phrased so it reads as a cause.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Alone::WorkingDirectory => "it moves the working directory",
+            Alone::PersistentState => "it holds persistent state",
+            Alone::ExclusiveContext => "it needs exclusive access to the tool context",
+        }
+    }
+}
+
+/// A maximal run of consecutive calls that may execute at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    /// Indices into the batch, in issue order.
+    pub indices: Vec<usize>,
+    /// Why this group runs alone. `None` when it ran beside siblings.
+    pub alone: Option<Alone>,
+}
+
+impl Group {
+    /// True when more than one call runs at once.
+    pub fn concurrent(&self) -> bool {
+        self.indices.len() > 1
+    }
+}
+
+/// Split a batch into the runs that can execute together.
+///
+/// **Consecutive, not pairwise.** A `bash` between two reads breaks the run even
+/// though the two reads do not conflict with each other, because a batch's *order*
+/// is part of what the model asked for. Grouping by independence alone would let
+/// a read resolve against a working directory the model had already moved — which
+/// is a wrong answer, not a slow one.
+pub fn plan(calls: &[Value]) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        match alone_reason(call) {
+            Some(alone) => groups.push(Group {
+                indices: vec![index],
+                alone: Some(alone),
+            }),
+            // A safe call joins the run before it, unless that run is already
+            // alone for a stated reason.
+            None => match groups.last_mut() {
+                Some(last) if last.alone.is_none() => last.indices.push(index),
+                _ => groups.push(Group {
+                    indices: vec![index],
+                    alone: None,
+                }),
+            },
+        }
+    }
+    groups
+}
+
+/// Why a call cannot run beside its siblings, or `None` when it can.
+fn alone_reason(call: &Value) -> Option<Alone> {
+    match call["tool"].as_str().unwrap_or("") {
+        "bash" => Some(Alone::WorkingDirectory),
+        "draw_picture" | "sound" => Some(Alone::PersistentState),
+        name if PARALLEL_SAFE.contains(&name) => None,
+        _ => Some(Alone::ExclusiveContext),
+    }
+}
+
 /// Run every parallel-safe call in the batch at once, in issue order.
 ///
 /// Returns exactly one result per safe call, in the order those calls appeared,
@@ -83,6 +165,90 @@ mod tests {
                 "{tool} must not fan out"
             );
         }
+    }
+
+    /// Three reads I know I need are the case this whole feature exists for.
+    #[test]
+    fn consecutive_reads_form_one_run() {
+        let calls = vec![
+            json!({"tool": "read", "file_path": "a.rs"}),
+            json!({"tool": "read", "file_path": "b.rs"}),
+            json!({"tool": "read", "file_path": "c.rs"}),
+        ];
+        let groups = plan(&calls);
+        assert_eq!(groups.len(), 1, "all three run together: {groups:?}");
+        assert_eq!(groups[0].indices, vec![0, 1, 2]);
+        assert!(groups[0].concurrent());
+    }
+
+    /// **The ordering bug this stage exists to close.** A read issued after a
+    /// `cd` must not resolve against the old working directory, so the `bash`
+    /// breaks the run even though a read and a `cd` touch no common bytes.
+    /// Independence is not the only thing a batch carries — order is.
+    #[test]
+    fn a_cd_breaks_the_run_even_though_nothing_overlaps() {
+        let calls = vec![
+            json!({"tool": "bash", "command": "cd crates"}),
+            json!({"tool": "read", "file_path": "main.rs"}),
+        ];
+        let groups = plan(&calls);
+        assert_eq!(groups.len(), 2, "the read waits for the cd: {groups:?}");
+        assert_eq!(groups[0].alone, Some(Alone::WorkingDirectory));
+        assert_eq!(groups[1].indices, vec![1], "the read runs after it");
+    }
+
+    /// A `bash` *between* two reads splits them, for the same reason. Pairwise
+    /// grouping would have run both reads at once and resolved the second one's
+    /// path against a directory the model had already left.
+    #[test]
+    fn a_bash_between_two_reads_splits_them() {
+        let calls = vec![
+            json!({"tool": "read", "file_path": "a.rs"}),
+            json!({"tool": "bash", "command": "cd x"}),
+            json!({"tool": "read", "file_path": "b.rs"}),
+        ];
+        let groups = plan(&calls);
+        assert_eq!(groups.len(), 3, "three runs, in issue order: {groups:?}");
+        assert_eq!(groups[0].indices, vec![0]);
+        assert_eq!(groups[1].indices, vec![1]);
+        assert_eq!(groups[2].indices, vec![2]);
+    }
+
+    /// Every reason has to be nameable, or the note reads as a shrug.
+    #[test]
+    fn each_serialized_call_carries_a_reason() {
+        let cases = [
+            (json!({"tool": "bash"}), Alone::WorkingDirectory),
+            (json!({"tool": "draw_picture"}), Alone::PersistentState),
+            (json!({"tool": "sound"}), Alone::PersistentState),
+            (json!({"tool": "edit"}), Alone::ExclusiveContext),
+            (json!({"tool": "write"}), Alone::ExclusiveContext),
+            (json!({"tool": "internet"}), Alone::ExclusiveContext),
+        ];
+        for (call, expected) in cases {
+            let groups = plan(std::slice::from_ref(&call));
+            assert_eq!(
+                groups[0].alone,
+                Some(expected),
+                "{} must say why it runs alone",
+                call["tool"]
+            );
+        }
+    }
+
+    /// A reason that cannot be stated is still a reason: an unnamed call runs
+    /// alone rather than being trusted, because dispatch decides what it is.
+    #[test]
+    fn an_unnamed_call_runs_alone_rather_than_being_trusted() {
+        let groups = plan(&[json!({"args": {}})]);
+        assert_eq!(groups[0].alone, Some(Alone::ExclusiveContext));
+    }
+
+    /// An empty batch plans nothing, so the worker never waits on a run that
+    /// does not exist.
+    #[test]
+    fn an_empty_batch_has_no_runs() {
+        assert!(plan(&[]).is_empty());
     }
 
     /// A malformed call must not be treated as safe.
