@@ -714,6 +714,14 @@ impl Worker {
                 // Siblings go out at once; a lone call dispatches by itself. Both
                 // answers land in `answered` in issue order, so the bookkeeping
                 // below never has to know which way a call arrived.
+                //
+                // KNOWN TRADE-OFF: a group's work finishes before its `ToolStart`
+                // events fire, so a batch reports as a burst rather than a trickle
+                // and the UI goes quiet while it runs. Left alone deliberately —
+                // only `read` and `view_image` can be in a group, so the quiet
+                // window is sub-second, and hoisting the announcement above
+                // `run_safe` would move the cancel check ahead of calls that may
+                // never run. That trades a cosmetic pause for wrong Esc semantics.
                 let concurrent = group.concurrent();
                 let mut answered = if concurrent {
                     fanout::run_safe(&self.tools, &group_calls)
@@ -1629,6 +1637,100 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("ran alone") && note.contains("working directory")),
             "the receipt must name the call and its cause: {notes:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A batch beyond `MAX_BATCH` is truncated, and the overflow is *named*.
+    ///
+    /// An untested ceiling is a ceiling someone will delete as dead code, and a
+    /// silently shrinking batch is indistinguishable from a model that emitted
+    /// fewer calls than it did.
+    #[tokio::test]
+    async fn a_batch_beyond_the_cap_is_truncated_and_named() {
+        let (config, dir) = temp_config();
+        let total = fanout::MAX_BATCH + 2;
+        for index in 0..total {
+            std::fs::write(dir.join(format!("f{index}.txt")), "x").unwrap();
+        }
+        let calls: Vec<Value> = (0..total)
+            .map(|index| json!({"tool": "read", "file_path": format!("f{index}.txt")}))
+            .collect();
+        let (base, _recorded) = batch_then_answer_server(&calls).await;
+        let mut config = config;
+        config.base_url = base;
+        config.model = "stub-model".to_string();
+
+        let (events, mut received) = mpsc::unbounded_channel();
+        let mut worker = stub_worker(config, events);
+        worker.run_turn("read them all").await.unwrap();
+
+        let mut notes = Vec::new();
+        while let Ok(event) = received.try_recv() {
+            if let UiEvent::Note(text) = event {
+                notes.push(text);
+            }
+        }
+        let ran: Vec<String> = worker
+            .session
+            .messages
+            .iter()
+            .filter_map(|m| m["content"].as_str().map(str::to_string))
+            .filter(|content| content.starts_with("TOOL_RESULT:"))
+            .collect();
+        assert_eq!(
+            ran.len(),
+            fanout::MAX_BATCH,
+            "only the ceiling ran, not all {total}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(&total.to_string()) && note.contains("tool calls")),
+            "the overflow must be named, not silently dropped: {notes:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A failed call keeps its slot inside a real batch.
+    ///
+    /// `run_safe`'s own test proves the helper; this proves the wiring. If a
+    /// failure were skipped rather than answered, every later result would shift
+    /// one place left and the model would read the answer to a different call —
+    /// a silent wrong answer, which is worse than a loud error.
+    #[tokio::test]
+    async fn a_failing_call_keeps_its_slot_inside_a_batch() {
+        let (config, dir) = temp_config();
+        std::fs::write(dir.join("real.txt"), "alpha").unwrap();
+
+        let calls = vec![
+            json!({"tool": "read", "file_path": "missing.txt"}),
+            json!({"tool": "read", "file_path": "real.txt"}),
+        ];
+        let (base, _recorded) = batch_then_answer_server(&calls).await;
+        let mut config = config;
+        config.base_url = base;
+        config.model = "stub-model".to_string();
+
+        let (events, _received) = mpsc::unbounded_channel();
+        let mut worker = stub_worker(config, events);
+        worker.run_turn("read both").await.unwrap();
+
+        let results: Vec<String> = worker
+            .session
+            .messages
+            .iter()
+            .filter_map(|m| m["content"].as_str().map(str::to_string))
+            .filter(|content| content.starts_with("TOOL_RESULT:"))
+            .collect();
+        assert_eq!(results.len(), 2, "both calls answered: {results:?}");
+        assert!(
+            results[0].contains("\"ok\": false") || results[0].contains("\"ok\":false"),
+            "the first call failed and said so: {results:?}"
+        );
+        assert!(
+            results[1].contains("alpha"),
+            "the second result did not shift into the first slot: {results:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
