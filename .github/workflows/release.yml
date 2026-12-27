@@ -3,6 +3,10 @@ name: release
 # Tag-driven. Asset names must stay `ravyra-<tag>-<arch>-<os>` plus a sibling
 # `.sha256`, because install.sh resolves exactly that pattern and verifies it.
 # Changing the naming here breaks `curl | sh` for everyone.
+#
+# Linux only. The macOS legs are gone on purpose: nothing outside Linux gets
+# published, and install.sh and `ravyra update` say so plainly rather than
+# resolving an asset that will never exist.
 on:
   push:
     tags: ["v*"]
@@ -21,16 +25,10 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: x86_64-linux
-          # Native arm64 runner: no cross toolchain, no osxcross, no cost.
+          # Native arm64 runner: no cross toolchain, no emulation, no cost.
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: aarch64-linux
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: aarch64-macos
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: x86_64-macos
     steps:
       - uses: actions/checkout@v4
 
@@ -50,14 +48,9 @@ jobs:
           mkdir -p out
           name="ravyra-${GITHUB_REF_NAME}-${{ matrix.asset }}"
           cp "target/${{ matrix.target }}/release/ravyra" "out/${name}"
-          # macOS runners ship `shasum`, not coreutils `sha256sum`. Pick whichever
-          # exists and emit the same `<hash>  <name>` format install.sh parses.
-          ( cd out && \
-            if command -v sha256sum >/dev/null 2>&1; then \
-              sha256sum "${name}" > "${name}.sha256"; \
-            else \
-              shasum -a 256 "${name}" > "${name}.sha256"; \
-            fi )
+          # Every leg is a Linux runner, so coreutils `sha256sum` is always here.
+          # It emits the `<hash>  <name>` format install.sh and the updater parse.
+          ( cd out && sha256sum "${name}" > "${name}.sha256" )
           cat "out/${name}.sha256"
 
       - uses: actions/upload-artifact@v4
@@ -70,7 +63,7 @@ jobs:
     name: github release
     needs: build
     # Publish whatever the matrix produced. One leg failing must not swallow the
-    # other three: a release carrying three binaries beats no release at all,
+    # other: a release carrying one binary beats no release at all,
     # and the README already tells people to expect gaps. `!cancelled()` rather
     # than `always()`, so a cancelled workflow still stops here.
     if: ${{ !cancelled() }}
@@ -103,7 +96,7 @@ jobs:
 
           # Name the platforms that are missing on the run itself, so a gap is
           # visible in the log instead of only in the asset list.
-          for asset in x86_64-linux aarch64-linux aarch64-macos x86_64-macos; do
+          for asset in x86_64-linux aarch64-linux; do
             if [ "$(find out -type f -name "*-${asset}" | wc -l)" -eq 0 ]; then
               echo "::warning::no ${asset} binary in this release"
             fi

@@ -8,8 +8,8 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-1.88%2B_edition_2024-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-1054_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
-[![Platforms](https://img.shields.io/badge/releases-linux_x86_64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
+[![Tests](https://img.shields.io/badge/tests-1055_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Platforms](https://img.shields.io/badge/releases-linux_x86__64_and_aarch64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
@@ -97,20 +97,28 @@ The script verifies the download against the release's `.sha256` and refuses to
 install on a mismatch. Options: `--prefix DIR` (default `~/.local/bin`) and
 `--version TAG` to pin a release.
 
-Every published release carries one binary today:
+Releases are **Linux only**, and both architectures build natively — no cross
+compilation, no emulation:
 
 | Platform | Asset |
 |---|---|
 | Linux x86_64 | `ravyra-<tag>-x86_64-linux` |
+| Linux aarch64 | `ravyra-<tag>-aarch64-linux` |
 
-`.github/workflows/release.yml` is configured to build `aarch64-linux`,
-`aarch64-macos` and `x86_64-macos` on native runners as well — no cross
-compilation, no emulation — but no tag has run it yet, so those assets do not
-exist. **macOS and arm64 users: build from source below** until the next release
-lands.
+`.github/workflows/release.yml` runs each on its own runner (`ubuntu-latest` and
+`ubuntu-24.04-arm`) and publishes a sibling `.sha256` for it.
 
-The script detects your platform and tells you clearly when a release has no
-build for it — build from source below in that case.
+**macOS is not published.** The script detects it and tells you plainly, because
+resolving an asset that will never exist is a worse message than a no:
+
+```text
+error: no release asset named ravyra-v0.3.0-aarch64-macos — this platform may
+       not have a build yet. Build from source instead: cargo build --release
+```
+
+macOS users: `cargo build --release` and put `target/release/ravyra` on your
+`PATH`. The harness itself is portable — the Tor client, the tools and the TUI
+all build on macOS — it is the *prebuilt binary* that does not exist.
 
 ### updating
 
@@ -499,7 +507,7 @@ Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
 
 ```sh
 cargo build            # debug
-cargo test             # 1054 inline unit tests
+cargo test             # 1055 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
