@@ -516,13 +516,16 @@ mod tests {
     /// independently, so a platform that builds but is named differently here
     /// would install as "this platform may not have a build yet". This is the
     /// list that has to move whenever the matrix does.
+    ///
+    /// Linux only: the macOS legs are gone from `release.yml`. `Platform::detect`
+    /// still maps a macOS host to the word `macos` so the failure names the
+    /// platform instead of saying "unsupported operating system" — the asset then
+    /// resolves to nothing and the user is sent to `cargo build --release`.
     #[test]
     fn every_shipped_platform_resolves_to_its_asset() {
         let cases = [
             ("x86_64", "linux", "ravyra-v0.3.0-x86_64-linux"),
             ("aarch64", "linux", "ravyra-v0.3.0-aarch64-linux"),
-            ("aarch64", "macos", "ravyra-v0.3.0-aarch64-macos"),
-            ("x86_64", "macos", "ravyra-v0.3.0-x86_64-macos"),
         ];
 
         for (arch, os, expected) in cases {

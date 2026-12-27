@@ -35,12 +35,12 @@ as a library gets a different set of modules.
 - **A composition root.** `api/src/composition.rs` wires the eight ports exactly
   once and is the only file in the workspace that names a concrete adapter.
   Swapping the JSONL session repository for another backend is a one-file change.
-- **Multi-platform release matrix.** `release.yml` declares `x86_64-linux`,
-  `aarch64-linux`, `aarch64-macos` and `x86_64-macos`, each on a native runner
-  (no cross compilation, no emulation) with a sibling `.sha256`. Asset naming is
-  unchanged, so `install.sh` and `ravyra update` pick the new platforms up
-  without a code change. **This is the first tag to run it** — every release
-  before 0.3.0 carries `x86_64-linux` only.
+- **A Linux release matrix.** `release.yml` declares `x86_64-linux` and
+  `aarch64-linux`, each on its own native runner (no cross compilation, no
+  emulation) with a sibling `.sha256`. Asset naming is unchanged, so `install.sh`
+  and `ravyra update` need no change to pick either up. macOS is deliberately
+  **not** published: the installer and updater detect it and point at
+  `cargo build --release` rather than resolving an asset that will never exist.
 - **`rust-toolchain.toml`** pins the stable toolchain and pulls in `rustfmt` and
   `clippy`, so `rustup` selects the right one without anyone remembering to.
 - **`CONTRIBUTING.md`** — the local build loop, the `SIGXFSZ` file-cap note, the
@@ -61,9 +61,8 @@ as a library gets a different set of modules.
 - **The release page carries the CHANGELOG section for the tag** instead of
   GitHub's auto-generated commit list, and is titled `Ravyra <version>`. The two
   cannot drift, because the release body is extracted from this file.
-- The install section lists the platform that actually ships and names the
-  configured-but-not-yet-built ones as pending, instead of listing all four as
-  available.
+- The install section lists the two Linux assets that ship, and says plainly that
+  macOS is not published rather than implying a build is coming.
 - The README and AGENTS.md describe the crate layout rather than a `src/` tree
   that no longer exists.
 
@@ -82,7 +81,7 @@ as a library gets a different set of modules.
 
 ### Notes
 
-- 1054 tests pass, 8 ignored; release build green.
+- 1055 tests pass, 8 ignored; release build green.
 - The two inner crates are deliberately small — `domain` 3.1k lines,
   `application` 2.2k — against `infrastructure` 36k and `api` 22.6k. Rules and
   use cases should not need 58k lines to explain themselves.
