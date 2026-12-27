@@ -1,0 +1,30 @@
+[package]
+name = "ravyra-infrastructure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Adapters implementing Ravyra's domain ports: JSONL/YAML, scoville, Arti, process and MCP"
+
+[dependencies]
+ravyra-domain = { workspace = true }
+
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+futures-util = { workspace = true }
+scoville = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+serde_yaml = { workspace = true }
+tokio = { workspace = true }
+libc = { workspace = true }
+arti-client = { workspace = true }
+tor-rtcompat = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
+flate2 = { workspace = true }
+url = { workspace = true }
+regex = { workspace = true }
+image = { workspace = true }
