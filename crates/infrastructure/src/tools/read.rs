@@ -19,7 +19,7 @@ const MAX_LINE_CHARS: usize = 2000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 
 /// Read a file window and return it with 1-based line numbers.
-pub fn read_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+pub fn read_file(ctx: &ToolContext, call: &Value) -> Result<Value> {
     let path = ctx.resolve_path(call)?;
     let content = read_text_file(&path)?;
     let offset = call["offset"].as_u64().unwrap_or(1).max(1) as usize;
@@ -200,8 +200,8 @@ mod tests {
 
     #[test]
     fn missing_file_error_names_create_and_check_remedies() {
-        let (mut ctx, dir) = test_tool_context();
-        let err = read_file(&mut ctx, &json!({"file_path": "nope.txt"})).unwrap_err();
+        let (ctx, dir) = test_tool_context();
+        let err = read_file(&ctx, &json!({"file_path": "nope.txt"})).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("does not exist"), "names the problem: {msg}");
         assert!(msg.contains("`write`"), "names the create remedy: {msg}");
@@ -312,14 +312,14 @@ mod tests {
 
     #[test]
     fn reading_a_png_names_the_image_tool() {
-        let (mut ctx, dir) = test_tool_context();
+        let (ctx, dir) = test_tool_context();
         let path = dir.join("picture.png");
         std::fs::write(
             &path,
             [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0],
         )
         .unwrap();
-        let err = read_file(&mut ctx, &json!({"file_path": "picture.png"})).unwrap_err();
+        let err = read_file(&ctx, &json!({"file_path": "picture.png"})).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("view_image"), "names the right tool: {msg}");
         assert!(msg.contains("PNG"), "names the format: {msg}");

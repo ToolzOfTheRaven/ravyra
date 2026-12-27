@@ -8,6 +8,7 @@
 pub mod bash;
 pub mod context;
 pub mod draw_picture;
+pub mod fanout;
 pub mod edit;
 pub mod internet;
 pub mod jobs;
@@ -117,7 +118,7 @@ pub struct ToolContext {
     pub config: Config,
     /// Canonicalized path -> what the last successful `read` saw, so a
     /// mutation can tell "never read" from "read, but stale".
-    reads: HashMap<PathBuf, ReadStamp>,
+    reads: std::sync::RwLock<HashMap<PathBuf, ReadStamp>>,
     /// Persistent working directory for `bash` (paper §4.4/§5.4: session-
     /// persistent state the model can verify with one `pwd`).
     pub cwd: PathBuf,
@@ -151,7 +152,7 @@ impl ToolContext {
         let cwd = config.workdir.clone();
         Self {
             config,
-            reads: HashMap::new(),
+            reads: std::sync::RwLock::new(HashMap::new()),
             cwd,
             jobs: std::collections::HashMap::new(),
             next_job_id: 1,
@@ -309,9 +310,10 @@ impl ToolContext {
     /// The stamp covers the **whole** file, never the window a paginated read
     /// returned: a partial read must still invalidate an edit to the part that
     /// was not shown, or the guard passes while the model edits blind.
-    pub fn mark_read(&mut self, path: &Path, content: &[u8]) {
-        self.reads
-            .insert(canonical_or_self(path), ReadStamp::of(content));
+    pub fn mark_read(&self, path: &Path, content: &[u8]) {
+        if let Ok(mut reads) = self.reads.write() {
+            reads.insert(canonical_or_self(path), ReadStamp::of(content));
+        }
     }
 
     /// Terminate every background job this session started (Review 2.1).
@@ -364,7 +366,7 @@ impl ToolContext {
 
     /// True when a `read` call succeeded on this path during this session.
     pub fn has_read(&self, path: &Path) -> bool {
-        self.reads.contains_key(&canonical_or_self(path))
+        self.reads.read().is_ok_and(|r| r.contains_key(&canonical_or_self(path)))
     }
 
     /// Compare the bytes about to be mutated against what was read.
@@ -373,9 +375,10 @@ impl ToolContext {
     /// exactly those bytes: checking before the read would leave a window in
     /// which the file changes between the check and the mutation.
     pub fn read_state(&self, path: &Path, current: &[u8]) -> ReadState {
-        match self.reads.get(&canonical_or_self(path)) {
+        let stamp = self.reads.read().ok().and_then(|r| r.get(&canonical_or_self(path)).copied());
+        match stamp {
             None => ReadState::Unread,
-            Some(stamp) if *stamp == ReadStamp::of(current) => ReadState::Matches,
+            Some(stamp) if stamp == ReadStamp::of(current) => ReadState::Matches,
             Some(_) => ReadState::Stale,
         }
     }
@@ -666,6 +669,17 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "sound",
     "view_image",
 ];
+
+/// Dispatch a call that is safe to run alongside its siblings. `None` for
+/// anything outside the fan-out whitelist, so the caller falls back to
+/// sequential rather than guessing.
+pub async fn dispatch_shared(ctx: &ToolContext, call: &Value) -> Option<Result<Value>> {
+    match call["tool"].as_str()? {
+        "read" => Some(read::read_file(ctx, call)),
+        "view_image" => Some(view_image::run(ctx, call)),
+        _ => None,
+    }
+}
 
 /// Dispatch a parsed tool call to its implementation.
 pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
