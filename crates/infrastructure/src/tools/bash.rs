@@ -35,6 +35,17 @@ enum Wait {
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
+/// Command shapes that reliably outlive the short default. A fixed list on
+/// purpose: guessing from output would need a pre-execution hook that does not
+/// exist, and a wrong guess here is a wedged process eating ten minutes.
+const LONG_RUNNING: &[&str] = &[
+    "cargo build",
+    "cargo test",
+    "cargo clippy",
+    "cargo check",
+    "make",
+];
+
 /// Bounded grace between SIGTERM and SIGKILL when a command must be stopped.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
@@ -61,7 +72,7 @@ pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         );
     }
     // N1: validate before any filesystem side effect (no silent coercion).
-    let timeout_ms = parse_timeout_ms(call.get("timeout"))?;
+    let (timeout_ms, raised_shape) = resolve_timeout(call.get("timeout"), command)?;
     // N5: never lossily convert the cwd into a different directory. A cwd with
     // invalid UTF-8 cannot be quoted into a shell script faithfully, so fail
     // closed instead of silently `cd`-ing to the workdir.
@@ -104,7 +115,7 @@ pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         let _ = std::fs::remove_file(&pwd_file);
         return start_background(ctx, command, &script, out_file);
     }
-    run_foreground(ctx, &script, out_file, pwd_file, timeout_ms).await
+    run_foreground(ctx, &script, out_file, pwd_file, timeout_ms, raised_shape).await
 }
 
 /// Spawn the command without waiting; return its job handle immediately
@@ -184,6 +195,40 @@ fn parse_timeout_ms(v: Option<&Value>) -> Result<u64> {
     Ok(n)
 }
 
+/// The effective timeout, plus the shape that raised it when the caller did
+/// not choose one. An explicit `timeout` always wins — raising a value the
+/// caller deliberately set would be the silent change this item exists to
+/// avoid.
+fn resolve_timeout(
+    explicit: Option<&Value>,
+    command: &str,
+) -> Result<(u64, Option<&'static str>)> {
+    if explicit.is_some() {
+        return Ok((parse_timeout_ms(explicit)?, None));
+    }
+    match long_running_shape(command) {
+        Some(shape) => Ok((MAX_TIMEOUT_MS, Some(shape))),
+        None => Ok((DEFAULT_TIMEOUT_MS, None)),
+    }
+}
+
+/// Matches a long-running shape at the start of a `&&`/`|` segment.
+///
+/// Segment-anchored rather than a bare substring: `cd x && cargo test` is the
+/// work, while `grep -r "cargo test" .` carries that string as an argument.
+/// The word boundary keeps `make` from matching `makemkv`.
+fn long_running_shape(command: &str) -> Option<&'static str> {
+    let segments: Vec<&str> = command.split(['&', '|']).map(str::trim).collect();
+    LONG_RUNNING.iter().copied().find(|shape| {
+        segments
+            .iter()
+            .any(|seg| match seg.strip_prefix(shape) {
+                Some(rest) => rest.is_empty() || rest.starts_with([' ', '\t']),
+                None => false,
+            })
+    })
+}
+
 /// Wait for the command up to `timeout_ms`, reporting partial output on expiry.
 async fn run_foreground(
     ctx: &mut ToolContext,
@@ -191,6 +236,7 @@ async fn run_foreground(
     out_file: std::path::PathBuf,
     pwd_file: std::path::PathBuf,
     timeout_ms: u64,
+    raised_shape: Option<&'static str>,
 ) -> Result<Value> {
     let out_handle = create_private_file(&out_file)?;
     let mut cmd = tokio::process::Command::new("bash");
@@ -349,6 +395,12 @@ async fn run_foreground(
             "Command terminated by signal {} ({})",
             sig,
             signal_name(sig)
+        ));
+    }
+    if let Some(shape) = raised_shape {
+        result["timeout_raised"] = json!(format!(
+            "timeout raised to {} s (matched `{shape}`)",
+            timeout_ms / 1000
         ));
     }
     if let Some(err) = &wait_failed {
@@ -1349,5 +1401,76 @@ mod tests {
     #[test]
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote("a'b"), r"'a'\''b'");
+    }
+
+    /// The shapes that outlive the default get the raised ceiling, including
+    /// when they are not the first thing on the line.
+    #[test]
+    fn long_running_shapes_raise_the_ceiling() {
+        for cmd in [
+            "cargo build",
+            "cargo test --release",
+            "cargo clippy --all-targets",
+            "cd /tmp && cargo test",
+            "make -j8",
+            "ls && make && echo done",
+        ] {
+            assert!(
+                long_running_shape(cmd).is_some(),
+                "{cmd:?} should raise the ceiling"
+            );
+        }
+    }
+
+    /// The same string as an *argument* is not the work being done. Raising on
+    /// these would hand a fast command ten minutes and hide a wedged one.
+    #[test]
+    fn long_running_strings_as_arguments_do_not_raise() {
+        for cmd in [
+            "grep -r 'cargo test' .",
+            "echo cargo test",
+            "cat notes.md",
+            "ls -la",
+        ] {
+            assert!(
+                long_running_shape(cmd).is_none(),
+                "{cmd:?} must keep the default"
+            );
+        }
+    }
+
+    /// A word boundary, not a prefix: `make` must not catch an unrelated tool.
+    #[test]
+    fn shape_matching_respects_word_boundaries() {
+        assert!(long_running_shape("makemkv foo").is_none());
+        assert!(long_running_shape("cargo buildx").is_none());
+        assert!(long_running_shape("make").is_some());
+    }
+
+    /// An explicit timeout is never overridden — that is the silent change
+    /// this item exists to avoid.
+    #[test]
+    fn explicit_timeout_wins_over_the_raised_default() {
+        let explicit = json!(5000);
+        let (ms, raised) = resolve_timeout(Some(&explicit), "cargo build").unwrap();
+        assert_eq!(ms, 5000);
+        assert!(raised.is_none(), "no note when the caller chose the value");
+
+        let (ms, raised) = resolve_timeout(None, "cargo build").unwrap();
+        assert_eq!(ms, MAX_TIMEOUT_MS);
+        assert_eq!(raised, Some("cargo build"));
+
+        let (ms, raised) = resolve_timeout(None, "ls").unwrap();
+        assert_eq!(ms, DEFAULT_TIMEOUT_MS);
+        assert!(raised.is_none());
+    }
+
+    /// A bad explicit timeout still fails loudly rather than being coerced.
+    #[test]
+    fn explicit_timeout_is_still_validated() {
+        let zero = json!(0);
+        assert!(resolve_timeout(Some(&zero), "ls").is_err());
+        let huge = json!(MAX_TIMEOUT_MS + 1);
+        assert!(resolve_timeout(Some(&huge), "cargo build").is_err());
     }
 }
