@@ -30,6 +30,9 @@ pub struct JobRecord {
     pub command: String,
     pub child: std::process::Child,
     pub out_path: PathBuf,
+    /// Bytes of output already reported to the model, so the next poll can
+    /// return only what is new instead of the same tail every time.
+    pub poll_offset: u64,
 }
 
 /// Signal a whole process group with `kill(-pgid, sig)`.
@@ -1419,6 +1422,7 @@ for line in sys.stdin:
                 command: "true".into(),
                 child,
                 out_path: dir.join("job.out"),
+                poll_offset: 0,
             },
         );
         // Wait for the child to exit but stay unreaped (zombie).

@@ -53,7 +53,14 @@ fn poll_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let id = require_job_id(ctx, call)?;
     let job = get_job_mut(ctx, &id)?;
     let (running, exit_code) = job_status(job);
-    let output = tail_output(&job.out_path);
+    // The first poll shows the tail; later ones show only what is new. Re-sending
+    // the same window every time buries the line above the error that explains it.
+    let output = if job.poll_offset == 0 {
+        tail_output(&job.out_path)
+    } else {
+        read_since(&job.out_path, job.poll_offset)
+    };
+    job.poll_offset = output.offset;
     Ok(json!({
         "ok": true,
         "job_id": id,
@@ -62,6 +69,7 @@ fn poll_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "output": output.text,
         "output_capped": output.capped,
         "output_total_bytes": output.total_bytes,
+        "output_offset": output.offset,
     }))
 }
 
@@ -118,6 +126,8 @@ struct JobOutput {
     capped: bool,
     /// Total size of the output file on disk.
     total_bytes: u64,
+    /// Byte offset the next poll should resume from.
+    offset: u64,
 }
 
 /// Last N lines of a job's output file, bounded twice over (M7).
@@ -155,6 +165,53 @@ fn tail_output(path: &std::path::Path) -> JobOutput {
         text,
         capped,
         total_bytes,
+        // The tail is the whole file's end, so the next poll resumes from there.
+        offset: total_bytes,
+    }
+}
+
+/// Output written since `from`, bounded by the same raw ceiling as the tail.
+///
+/// Returns the new bytes plus the offset to resume from, so a poll shows what
+/// changed instead of re-sending the same window. A file that shrank (truncated
+/// or replaced) restarts from the beginning rather than reporting nothing
+/// forever against an offset past its end.
+fn read_since(path: &std::path::Path, from: u64) -> JobOutput {
+    use std::io::{Read, Seek, SeekFrom};
+    let empty = |offset: u64, total_bytes: u64| JobOutput {
+        text: String::new(),
+        capped: false,
+        total_bytes,
+        offset,
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return empty(from, 0),
+    };
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = if total < from { 0 } else { from };
+    if total <= start {
+        return empty(total, total);
+    }
+    let want = (total - start).min(MAX_RAW_OUTPUT_BYTES);
+    let mut buf = vec![0u8; want as usize];
+    let ok = file
+        .seek(SeekFrom::Start(start))
+        .and_then(|_| file.read_exact(&mut buf))
+        .is_ok();
+    if !ok {
+        return empty(start, total);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    // M5 again: an incremental window can be up to the raw ceiling, so it gets
+    // the same prompt-side cap as the tail — otherwise one poll of a chatty job
+    // ships megabytes into the transcript.
+    let (text, _) = compose_prompt_output(&text, &[], "");
+    JobOutput {
+        text,
+        capped: want < total - start,
+        total_bytes: total,
+        offset: start + want,
     }
 }
 
@@ -264,6 +321,7 @@ mod tests {
                     .spawn()
                     .unwrap(),
                 out_path: std::env::temp_dir(),
+                poll_offset: 0,
             },
         );
         let err = require_job_id(&ctx, &json!({})).unwrap_err();
@@ -278,5 +336,88 @@ mod tests {
         );
         let _ = ctx.jobs.values_mut().next().map(|j| j.child.kill());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn temp_out(name: &str, content: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ravyra-jobs-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.log");
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// The point of the whole item: a second poll returns only what is new, so
+    /// the line above `error: could not compile` is not windowed away.
+    #[test]
+    fn incremental_poll_returns_only_new_bytes() {
+        let path = temp_out("incr", "first line\n");
+        let first = read_since(&path, 0);
+        assert_eq!(first.text, "first line\n");
+        assert_eq!(first.offset, 11);
+
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"second line\n")
+            .unwrap();
+
+        let second = read_since(&path, first.offset);
+        assert_eq!(second.text, "second line\n", "only the new bytes");
+        assert!(!second.text.contains("first line"), "no re-send");
+        assert_eq!(second.offset, 23);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// No new output means no text, and the offset must not move backwards.
+    #[test]
+    fn incremental_poll_with_nothing_new_is_empty() {
+        let path = temp_out("quiet", "once\n");
+        let first = read_since(&path, 0);
+        let again = read_since(&path, first.offset);
+        assert!(again.text.is_empty());
+        assert_eq!(again.offset, first.offset);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// A file that shrank (truncated or replaced) leaves the offset meaningless.
+    /// Reading from a stale offset past its end would report nothing forever.
+    #[test]
+    fn a_truncated_file_restarts_from_the_beginning() {
+        let dir = std::env::temp_dir().join(format!("ravyra-jobs-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.log");
+        std::fs::write(&path, "0123456789").unwrap();
+
+        let after = read_since(&path, 6);
+        assert_eq!(after.text, "6789");
+
+        std::fs::write(&path, "fresh\n").unwrap();
+        let restarted = read_since(&path, after.offset);
+        assert_eq!(
+            restarted.text, "fresh\n",
+            "a shrunken file must not read as silence"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The first poll keeps the tail behaviour, so a long-running job still
+    /// shows its recent history rather than starting from byte zero.
+    #[test]
+    fn first_poll_falls_back_to_the_tail() {
+        let dir = std::env::temp_dir().join(format!("ravyra-jobs-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.log");
+        let many: String = (1..=150).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&path, &many).unwrap();
+
+        let out = tail_output(&path);
+        assert!(
+            out.text.contains("earlier lines omitted"),
+            "the tail window still applies"
+        );
+        assert_eq!(out.offset, out.total_bytes, "resumes from the end");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

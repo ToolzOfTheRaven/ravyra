@@ -938,6 +938,7 @@ mod tests {
                 command: "sleep 30".to_string(),
                 child,
                 out_path: _dir.join("job-1.out"),
+                poll_offset: 0,
             },
         );
 
