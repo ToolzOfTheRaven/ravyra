@@ -8,7 +8,7 @@
 //!
 //! Read-only by construction. Nothing in here can change what the model sees.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::{Result, ToolContext};
 
@@ -26,7 +26,9 @@ pub fn run(ctx: &ToolContext) -> Result<Value> {
 fn read_handle(handle: &crate::context::ContextHandle) -> Value {
     // A poisoned lock means a writer panicked, not that the numbers are wrong;
     // reporting them beats failing the call.
-    let snapshot = handle.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let snapshot = handle
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     report(&snapshot)
 }
 

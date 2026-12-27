@@ -200,10 +200,7 @@ fn parse_timeout_ms(v: Option<&Value>) -> Result<u64> {
 /// not choose one. An explicit `timeout` always wins — raising a value the
 /// caller deliberately set would be the silent change this item exists to
 /// avoid.
-fn resolve_timeout(
-    explicit: Option<&Value>,
-    command: &str,
-) -> Result<(u64, Option<&'static str>)> {
+fn resolve_timeout(explicit: Option<&Value>, command: &str) -> Result<(u64, Option<&'static str>)> {
     if explicit.is_some() {
         return Ok((parse_timeout_ms(explicit)?, None));
     }
@@ -221,12 +218,10 @@ fn resolve_timeout(
 fn long_running_shape(command: &str) -> Option<&'static str> {
     let segments: Vec<&str> = command.split(['&', '|']).map(str::trim).collect();
     LONG_RUNNING.iter().copied().find(|shape| {
-        segments
-            .iter()
-            .any(|seg| match seg.strip_prefix(shape) {
-                Some(rest) => rest.is_empty() || rest.starts_with([' ', '\t']),
-                None => false,
-            })
+        segments.iter().any(|seg| match seg.strip_prefix(shape) {
+            Some(rest) => rest.is_empty() || rest.starts_with([' ', '\t']),
+            None => false,
+        })
     })
 }
 

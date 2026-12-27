@@ -334,17 +334,11 @@ mod tests {
         let file = dir.join("big.txt");
         std::fs::write(&file, &content).unwrap();
 
-        let out = crate::tools::read::read_file(
-            &ctx,
-            &json!({"file_path": "big.txt", "limit": 3}),
-        )
-        .unwrap();
+        let out = crate::tools::read::read_file(&ctx, &json!({"file_path": "big.txt", "limit": 3}))
+            .unwrap();
         let shown = out["content"].as_str().unwrap();
         assert!(shown.contains("line 1"));
-        assert!(
-            !shown.contains("line 100"),
-            "the window really was partial"
-        );
+        assert!(!shown.contains("line 100"), "the window really was partial");
 
         edit_file(
             &mut ctx,
@@ -400,7 +394,10 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("has not been read"), "names the problem: {err}");
+        assert!(
+            err.contains("has not been read"),
+            "names the problem: {err}"
+        );
         assert!(err.contains("Read it first"), "offers recovery: {err}");
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),

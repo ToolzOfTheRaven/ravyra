@@ -124,7 +124,9 @@ fn memory_note(config: &Config) -> String {
         }
     }
     if !facts.is_empty() {
-        note.push_str(&format!("\n--- WHAT YOU KNOW ABOUT THE USER ({scope}) ---\n"));
+        note.push_str(&format!(
+            "\n--- WHAT YOU KNOW ABOUT THE USER ({scope}) ---\n"
+        ));
         for fact in &facts {
             note.push_str("\n- ");
             note.push_str(&fact.fact);
@@ -377,7 +379,10 @@ mod tests {
 
         let note = journal_note(&config);
         assert!(note.contains("<journal-ours>"), "{note}");
-        assert!(!note.contains("<journal-mine>"), "no empty personal section: {note}");
+        assert!(
+            !note.contains("<journal-mine>"),
+            "no empty personal section: {note}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -389,9 +394,7 @@ mod tests {
         journal::append(&config.home, "## Note\nI am still me.").unwrap();
         let message = system_message(&config);
         let content = message["content"].as_str().unwrap();
-        let journal_at = content
-            .find("<journal-mine>")
-            .expect("journal is injected");
+        let journal_at = content.find("<journal-mine>").expect("journal is injected");
         let identity_at = content.find("WHO YOU ARE").expect("identity is present");
         assert!(
             identity_at < journal_at,

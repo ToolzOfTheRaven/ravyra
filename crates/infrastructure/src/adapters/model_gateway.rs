@@ -105,9 +105,13 @@ mod tests {
     use super::*;
 
     fn turn(content: &str, tool_call: Option<Value>) -> AssistantTurn {
+        // `tool_calls` mirrors `tool_call` so the two fields cannot disagree in
+        // a test: a batch of one is exactly what a single call is.
+        let tool_calls = tool_call.clone().into_iter().collect();
         AssistantTurn {
             content: content.to_string(),
             tool_call,
+            tool_calls,
             prompt_tokens: None,
             usage: None,
         }

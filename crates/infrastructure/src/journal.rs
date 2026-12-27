@@ -39,10 +39,7 @@ pub fn project_dir(home: &Path, cwd: &Path) -> PathBuf {
 /// The whole path is in the name rather than a hash of it, so two checkouts of
 /// the same project do not collide and a directory listing stays meaningful.
 fn slug(cwd: &Path) -> String {
-    let name = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("root");
+    let name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("root");
     let flat = cwd.to_string_lossy().replace(['/', '\\'], "-");
     format!("{name}--{}", flat.trim_matches('-'))
 }
@@ -664,14 +661,8 @@ mod tests {
     /// name do not collide, and it stays readable enough to `ls`.
     #[test]
     fn project_slug_is_readable_and_collision_safe() {
-        let a = project_dir(
-            Path::new("/home/r"),
-            Path::new("/home/r/dev/toolz/ravyra"),
-        );
-        let b = project_dir(
-            Path::new("/home/r"),
-            Path::new("/home/r/work/toolz/ravyra"),
-        );
+        let a = project_dir(Path::new("/home/r"), Path::new("/home/r/dev/toolz/ravyra"));
+        let b = project_dir(Path::new("/home/r"), Path::new("/home/r/work/toolz/ravyra"));
         assert_ne!(a, b, "same basename must not collide");
         let name = a.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("ravyra--"), "basename first: {name}");
@@ -718,7 +709,10 @@ mod tests {
         let entry = append(&target, "## First\nSomething only true of this tree.\n").unwrap();
         assert_eq!(entry.heading, "First");
         assert!(target.join("journal.md").exists());
-        assert!(!home.join("journal.md").exists(), "the personal journal is untouched");
+        assert!(
+            !home.join("journal.md").exists(),
+            "the personal journal is untouched"
+        );
 
         assert_eq!(read_entries(&target).len(), 1);
         std::fs::remove_dir_all(&dir).ok();
