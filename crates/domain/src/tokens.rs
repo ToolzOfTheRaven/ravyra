@@ -135,7 +135,7 @@ pub const CONSERVATIVE: ClassWeights = ClassWeights {
 ///
 /// Persisted as `token_profile` in `models.yaml`, because the right answer is a
 /// property of the endpoint, not of the harness.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TokenProfile {
     /// The fitted default. Correct for the calibration target, corrected by
     /// [`TokenCalibration`] everywhere else.
@@ -428,49 +428,18 @@ impl TokenCalibration {
 
     /// Forget everything learned.
     ///
-    /// A model switch already builds a fresh meter (see
-    /// `Worker::apply_model_config`), so this exists for the test that pins the
-    /// reset behaviour rather than for a second way to reach it.
-    #[cfg(test)]
-    fn reset(&mut self) {
+    /// Forget everything learned. Called when the model or tokenizer profile
+    /// changes, because a correction measured against the wrong tokenizer is
+    /// worse than none.
+    pub fn reset(&mut self) {
         *self = Self::default();
     }
-}
-
-/// Pull a prompt-token count out of a server-reported `usage` object.
-///
-/// The field name differs across the OpenAI-compatible ecosystem, so every
-/// spelling seen in the wild is tried. A key that is present but unusable
-/// (zero, non-numeric, out of range) is not an answer: the search continues
-/// to the next spelling instead of returning `None`, because a server that
-/// zeroes one field while filling another still reports a real count.
-/// Returns `None` only when no spelling carries a usable count — the normal
-/// case for a server that does not report usage, and the caller keeps the
-/// plain heuristic.
-pub fn parse_prompt_tokens(usage: &serde_json::Value) -> Option<usize> {
-    for key in [
-        "prompt_tokens",
-        "input_tokens",
-        "prompt_eval_count",
-        "prompt_eval_length",
-        "input_token_count",
-    ] {
-        if let Some(count) = usage
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|count| usize::try_from(count).ok())
-            .filter(|count| *count > 0)
-        {
-            return Some(count);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use alloc::string::ToString;
 
     /// The reason `weight_sum` exists: per-chunk rounding inflates a stream.
     /// A reply cut into small chunks must cost the same as the same reply whole.
@@ -724,57 +693,134 @@ mod tests {
         assert_eq!(calibration.apply(1), 2);
         assert_eq!(calibration.apply(0), 0);
     }
+}
 
-    #[test]
-    fn every_spelling_of_prompt_tokens_is_recognised() {
-        for key in [
-            "prompt_tokens",
-            "input_tokens",
-            "prompt_eval_count",
-            "prompt_eval_length",
-            "input_token_count",
-        ] {
-            assert_eq!(
-                parse_prompt_tokens(&json!({key: 4_096})),
-                Some(4_096),
-                "{key}"
-            );
+/// Tokens charged for one substantial image attachment (Review 3.1).
+///
+/// A base64 image is up to 8 MB, but vision models tile the pixels rather than
+/// tokenizing the payload — a few hundred to a few thousand tokens. The old
+/// estimate rendered `[image]` (~2 tokens), so any session with attachments was
+/// massively under-counted and the request overflowed the real window. This is
+/// deliberately an over-estimate: overflowing is the expensive failure.
+pub const IMAGE_TOKENS: usize = 1_536;
+/// Pixels per token, calibrated against a real overflow (~160 px/token).
+/// Deliberately not the more generous ~750 some encoders use.
+const PIXELS_PER_IMAGE_TOKEN: usize = 160;
+const IMAGE_TOKENS_MIN: usize = 64;
+const IMAGE_TOKENS_MAX: usize = 16_384;
+/// Bytes read from a PNG to reach IHDR (signature + chunk length + IHDR +
+/// width + height).
+pub const PNG_HEADER_BYTES: usize = 24;
+/// Bytes scanned in a JPEG to find its start-of-frame marker.
+pub const JPEG_HEADER_SCAN_BYTES: usize = 64 * 1024;
+/// Data-URL payloads at or below this many characters are charged as text.
+pub const IMAGE_BASE64_TEXT_CHARS: usize = 4_096;
+/// Per-message serialization overhead (role, separators).
+pub const MESSAGE_OVERHEAD_TOKENS: usize = 4;
+
+/// Price one image from the leading decoded header bytes (PNG IHDR / JPEG SOF).
+/// An unparseable or empty header falls back to the safe flat charge.
+pub fn image_tokens_from_header(header: &[u8]) -> usize {
+    let Some((width, height)) = png_dimensions(header).or_else(|| jpeg_dimensions(header)) else {
+        return IMAGE_TOKENS;
+    };
+    let pixels = (width as usize).saturating_mul(height as usize);
+    pixels
+        .saturating_div(PIXELS_PER_IMAGE_TOKEN)
+        .clamp(IMAGE_TOKENS_MIN, IMAGE_TOKENS_MAX)
+}
+
+/// PNG dimensions from IHDR, the first chunk after the signature.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < PNG_HEADER_BYTES || bytes[..8] != SIGNATURE {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// JPEG dimensions from the first start-of-frame marker (SOF0..SOF15, minus
+/// the Huffman/arithmetic/JPEG-extensions tables that share that range).
+///
+/// A segment is `FF <code> <length:2> <payload>`. After skipping fill bytes
+/// `index` sits *on* the code, so relative to it: length at +1, precision at
+/// +3, height at +4, width at +6, and the next segment at +2+length.
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut index = 2;
+    while index + 7 < bytes.len() {
+        while index < bytes.len() && bytes[index] == 0xFF {
+            index += 1;
         }
+        let code = *bytes.get(index)?;
+        if code == 0x01 || (0xD0..=0xD7).contains(&code) {
+            index += 2;
+            continue;
+        }
+        if code == 0xDA || code == 0xD9 {
+            return None;
+        }
+        let length = u16::from_be_bytes([bytes[index + 1], bytes[index + 2]]) as usize;
+        if length < 2 {
+            return None;
+        }
+        let is_sof = (0xC0..=0xCF).contains(&code) && !matches!(code, 0xC4 | 0xC8 | 0xCC);
+        if is_sof {
+            let height = u16::from_be_bytes([bytes[index + 4], bytes[index + 5]]) as u32;
+            let width = u16::from_be_bytes([bytes[index + 6], bytes[index + 7]]) as u32;
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        index += 2 + length;
+    }
+    None
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use alloc::{vec, vec::Vec};
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes
     }
 
-    /// A server that does not report usage is the normal case, not an error: it
-    /// yields `None` and the caller keeps the plain heuristic.
     #[test]
-    fn a_missing_or_zero_usage_count_is_not_a_number() {
-        assert_eq!(parse_prompt_tokens(&json!({"completion_tokens": 12})), None);
-        assert_eq!(parse_prompt_tokens(&json!({"prompt_tokens": 0})), None);
-        assert_eq!(parse_prompt_tokens(&json!({"prompt_tokens": "lots"})), None);
-        assert_eq!(parse_prompt_tokens(&json!({})), None);
+    fn png_dimensions_price_the_image() {
+        // 16000 pixels / 160 = 100 tokens.
+        assert_eq!(image_tokens_from_header(&png(160, 100)), 100);
     }
 
-    /// A float count is not a token count — reject it instead of truncating.
     #[test]
-    fn a_non_integer_usage_count_is_rejected() {
-        assert_eq!(parse_prompt_tokens(&json!({"prompt_tokens": 12.7})), None);
+    fn tiny_and_huge_images_are_clamped() {
+        assert_eq!(image_tokens_from_header(&png(1, 1)), IMAGE_TOKENS_MIN);
+        assert_eq!(
+            image_tokens_from_header(&png(10_000, 10_000)),
+            IMAGE_TOKENS_MAX
+        );
     }
 
-    /// A zeroed first spelling must not blind the later ones: some servers
-    /// emit `prompt_tokens: 0` next to their real count under another name.
-    /// The old code returned `None` here without trying the remaining keys.
     #[test]
-    fn an_unusable_count_does_not_stop_the_search_for_the_next_spelling() {
-        assert_eq!(
-            parse_prompt_tokens(&json!({"prompt_tokens": 0, "prompt_eval_count": 512})),
-            Some(512)
-        );
-        assert_eq!(
-            parse_prompt_tokens(&json!({"prompt_tokens": "lots", "input_token_count": 7})),
-            Some(7)
-        );
-        // And when every spelling is unusable, the honest answer is still None.
-        assert_eq!(
-            parse_prompt_tokens(&json!({"prompt_tokens": 0, "input_tokens": 0})),
-            None
-        );
+    fn unparseable_header_uses_the_safe_flat_charge() {
+        assert_eq!(image_tokens_from_header(&[]), IMAGE_TOKENS);
+        assert_eq!(image_tokens_from_header(b"not a png"), IMAGE_TOKENS);
+    }
+
+    #[test]
+    fn jpeg_sof_after_an_app0_segment_is_found() {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        bytes.extend_from_slice(&[0; 14]);
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        bytes.extend_from_slice(&100u16.to_be_bytes());
+        bytes.extend_from_slice(&160u16.to_be_bytes());
+        assert_eq!(image_tokens_from_header(&bytes), 100);
     }
 }

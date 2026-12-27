@@ -1,0 +1,15 @@
+[package]
+name = "ravyra-domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure Ravyra business rules: aggregates, value objects, domain events and ports"
+
+[dependencies]
+# The domain is #![no_std] + alloc: zero runtime deps, no tokio, no serde,
+# no filesystem, no frameworks. thiserror 2 is itself no_std (core::error::Error).
+thiserror = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true }
