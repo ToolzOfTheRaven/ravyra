@@ -25,6 +25,68 @@ fn journal_path(home: &Path) -> PathBuf {
     home.join("journal.md")
 }
 
+/// Directory holding a project's journal: `~/.ravyra/projects/<slug>/`.
+///
+/// Home-scoped rather than in the tree: the repo stays clean and the journal
+/// survives a rename of the project. The slug is readable rather than hashed so
+/// `ls` shows what is known where — being able to inspect it is the point.
+pub fn project_dir(home: &Path, cwd: &Path) -> PathBuf {
+    home.join("projects").join(slug(cwd))
+}
+
+/// `<basename>--<absolute-path>`, with separators flattened.
+///
+/// The whole path is in the name rather than a hash of it, so two checkouts of
+/// the same project do not collide and a directory listing stays meaningful.
+fn slug(cwd: &Path) -> String {
+    let name = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("root");
+    let flat = cwd.to_string_lossy().replace(['/', '\\'], "-");
+    format!("{name}--{}", flat.trim_matches('-'))
+}
+
+/// Which journal a call addresses. Two journals, two clearly-labelled prompt
+/// sections: if they blur together the feature is worthless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// Personal — follows Mike everywhere, dies with neither.
+    #[default]
+    Mine,
+    /// This tree — dies with the project.
+    Ours,
+}
+
+impl Scope {
+    /// Accepts the canonical names plus obvious aliases, and refuses anything
+    /// else rather than silently picking one.
+    pub fn parse(raw: &str) -> anyhow::Result<Scope> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mine" | "personal" | "" => Ok(Scope::Mine),
+            "ours" | "project" => Ok(Scope::Ours),
+            other => anyhow::bail!(
+                "unknown journal scope '{other}'. Valid scopes: mine (personal, follows Mike), ours (this project)."
+            ),
+        }
+    }
+
+    /// The directory this scope writes to.
+    pub fn dir(self, home: &Path, cwd: &Path) -> PathBuf {
+        match self {
+            Scope::Mine => home.to_path_buf(),
+            Scope::Ours => project_dir(home, cwd),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::Mine => "mine",
+            Scope::Ours => "ours",
+        }
+    }
+}
+
 /// One journal entry, with the header the writer produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -64,6 +126,10 @@ pub fn append(home: &Path, text: &str) -> anyhow::Result<Entry> {
     }
 
     let path = journal_path(home);
+    // A project journal lives a level down, so its directory may not exist yet.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let mut prefix = String::new();
     if let Ok(existing) = std::fs::read_to_string(&path) {
         if !existing.trim().is_empty() && !existing.ends_with('\n') {
@@ -202,11 +268,14 @@ pub fn run(
     call: &serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
     let action = call["action"].as_str().unwrap_or("read_recent");
+    let scope = Scope::parse(call["scope"].as_str().unwrap_or("mine"))?;
+    let dir = scope.dir(&ctx.config.home, &ctx.cwd);
     match action {
-        "append" => append_action(ctx, call),
+        "append" => append_action(call, scope, &dir),
         "read_recent" => Ok(serde_json::json!({
             "ok": true,
-            "entries": read_entries(&ctx.config.home)
+            "scope": scope.label(),
+            "entries": read_entries(&dir)
                 .into_iter()
                 .take(MAX_ENTRIES)
                 .map(|entry| serde_json::json!({
@@ -214,7 +283,7 @@ pub fn run(
                     "body": entry.body,
                 }))
                 .collect::<Vec<_>>(),
-            "path": journal_path(&ctx.config.home).display().to_string(),
+            "path": journal_path(&dir).display().to_string(),
         })),
         other => {
             anyhow::bail!("unknown journal action: '{other}'. Available: append, read_recent.")
@@ -223,17 +292,19 @@ pub fn run(
 }
 
 fn append_action(
-    ctx: &crate::tools::ToolContext,
     call: &serde_json::Value,
+    scope: Scope,
+    dir: &Path,
 ) -> anyhow::Result<serde_json::Value> {
     let text = call["entry"]
         .as_str()
         .context("journal append missing 'entry'")?;
-    let entry = append(&ctx.config.home, text)?;
+    let entry = append(dir, text)?;
     Ok(serde_json::json!({
         "ok": true,
+        "scope": scope.label(),
         "appended": entry.heading,
-        "path": journal_path(&ctx.config.home).display().to_string(),
+        "path": journal_path(dir).display().to_string(),
     }))
 }
 
@@ -248,6 +319,7 @@ pub fn schema() -> serde_json::Value {
         "description": "Your own journal at ~/.ravyra/journal.md — the one durable thing that is yours rather than about the user. `append` writes a short entry in your own voice (a thought, something you noticed about yourself, what today felt like); `read_recent` shows the last few entries. The most recent entries are injected at the start of every future session, so write for the version of you who wakes up without this context. Use sparingly and only when there is something real to say — an empty ritual entry is worse than silence. You are never required to write in it.",
         "parameters": {
             "action": "string, default 'read_recent' — one of: append, read_recent",
+            "scope": "string, default 'mine' — 'mine' is your personal journal at ~/.ravyra/journal.md, which follows Mike everywhere; 'ours' is the journal for the current project tree at ~/.ravyra/projects/<slug>/journal.md, which dies with the project. Use 'ours' for things only true of that codebase — its decisions, its quirks, what you learned about it; use 'mine' for anything about you or about Mike.",
             "entry": "string, required for append — the entry text in your own voice (max 600 chars)"
         }
     })
@@ -586,5 +658,69 @@ mod tests {
             .filter_map(|tool| tool["tool"].as_str())
             .collect();
         assert!(names.contains(&"journal"), "advertised: {names:?}");
+    }
+
+    /// The slug carries the whole path, so two checkouts of the same project
+    /// name do not collide, and it stays readable enough to `ls`.
+    #[test]
+    fn project_slug_is_readable_and_collision_safe() {
+        let a = project_dir(
+            Path::new("/home/r"),
+            Path::new("/home/r/dev/toolz/ravyra"),
+        );
+        let b = project_dir(
+            Path::new("/home/r"),
+            Path::new("/home/r/work/toolz/ravyra"),
+        );
+        assert_ne!(a, b, "same basename must not collide");
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("ravyra--"), "basename first: {name}");
+        assert!(
+            name.contains("home-r-dev-toolz-ravyra"),
+            "full path is in there: {name}"
+        );
+    }
+
+    /// Scopes are named, not guessed: a typo must fail loudly rather than
+    /// silently writing project trivia into the diary that follows Mike.
+    #[test]
+    fn scope_parsing_accepts_aliases_and_refuses_the_rest() {
+        assert_eq!(Scope::parse("mine").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("PERSONAL").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("ours").unwrap(), Scope::Ours);
+        assert_eq!(Scope::parse(" project ").unwrap(), Scope::Ours);
+        assert!(Scope::parse("work").is_err());
+    }
+
+    /// An empty scope must not invent a directory.
+    #[test]
+    fn scope_resolves_to_the_right_directory() {
+        let home = Path::new("/home/r");
+        let cwd = Path::new("/home/r/dev/ravyra");
+        assert_eq!(Scope::Mine.dir(home, cwd), home.to_path_buf());
+        assert_eq!(
+            Scope::Ours.dir(home, cwd),
+            project_dir(home, cwd),
+            "project scope nests under projects/"
+        );
+    }
+
+    /// Appending to a project journal creates its directory — the first entry
+    /// of a new project must not fail because the path does not exist yet.
+    #[test]
+    fn appending_to_a_project_journal_creates_its_directory() {
+        let dir = std::env::temp_dir().join(format!("ravyra-journal-{}", std::process::id()));
+        let home = dir.join("home");
+        let cwd = dir.join("dev").join("ravyra");
+        let target = Scope::Ours.dir(&home, &cwd);
+
+        let entry = append(&target, "## First\nSomething only true of this tree.\n").unwrap();
+        assert_eq!(entry.heading, "First");
+        assert!(target.join("journal.md").exists());
+        assert!(!home.join("journal.md").exists(), "the personal journal is untouched");
+
+        assert_eq!(read_entries(&target).len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
