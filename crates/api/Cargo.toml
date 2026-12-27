@@ -1,0 +1,32 @@
+[package]
+name = "ravyra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+ravyra-domain = { workspace = true }
+ravyra-application = { workspace = true }
+ravyra-infrastructure = { workspace = true }
+
+anyhow = { workspace = true }
+clap = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tokio = { workspace = true }
+unicode-width = { workspace = true }
+pulldown-cmark = { workspace = true }
+syntect = { workspace = true }
+base64 = { workspace = true }
+image = { workspace = true }
+libc = { workspace = true }
+scoville = { workspace = true }
