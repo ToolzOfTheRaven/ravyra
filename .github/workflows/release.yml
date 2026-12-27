@@ -69,6 +69,11 @@ jobs:
   publish:
     name: github release
     needs: build
+    # Publish whatever the matrix produced. One leg failing must not swallow the
+    # other three: a release carrying three binaries beats no release at all,
+    # and the README already tells people to expect gaps. `!cancelled()` rather
+    # than `always()`, so a cancelled workflow still stops here.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       # The release body comes from CHANGELOG.md, so this job needs the file.
@@ -86,6 +91,23 @@ jobs:
         run: |
           ls -la out
           version="${GITHUB_REF_NAME#v}"
+
+          # An empty release is worse than no release: it burns the tag and
+          # leaves install.sh resolving a version with nothing to install.
+          binaries=$(find out -type f ! -name '*.sha256' | wc -l)
+          if [ "$binaries" -eq 0 ]; then
+            echo '::error::no platform binaries were built — refusing to publish'
+            exit 1
+          fi
+          echo "platform binaries to publish: ${binaries}"
+
+          # Name the platforms that are missing on the run itself, so a gap is
+          # visible in the log instead of only in the asset list.
+          for asset in x86_64-linux aarch64-linux aarch64-macos x86_64-macos; do
+            if [ "$(find out -type f -name "*-${asset}" | wc -l)" -eq 0 ]; then
+              echo "::warning::no ${asset} binary in this release"
+            fi
+          done
 
           # The release page carries the CHANGELOG section for this tag rather
           # than GitHub's auto-generated commit list, so the page and the file
