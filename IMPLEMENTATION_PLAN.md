@@ -156,7 +156,7 @@ five for the timeout shapes, four for incremental polling.
 
 ---
 
-## #5 — Memory namespaces · M · 0.5–1 d
+## #5 — Memory namespaces · M · 0.5–1 d · **DONE**
 
 **Touches:** `infrastructure/src/memory.rs` (JSONL store, `load_recent_facts`),
 the `remember` tool, prompt injection.
@@ -177,6 +177,26 @@ isn't, the scope filter is doing the real work anyway.
 
 Then inject the *scoped* namespace at session start instead of "newest N",
 which is the actual complaint.
+
+**Shipped as specified.** Optional `scope` field per JSONL entry, old entries
+defaulting to `global` with no migration — `scope_of` reads the field and falls
+back, so an existing store keeps working untouched.
+
+- `memory::load_facts_for(home, scope)` — a namespace's own facts plus every
+  global one, newest first.
+- `memory::recall(home, query, scope, limit)` — token overlap with a recency
+  tiebreak, no embeddings. Tokens are lowercased alphanumeric words over two
+  characters, so `a` and `is` cannot match everything.
+- `remember` gained `scope` and an `action: "recall"`. An empty scope is
+  refused rather than silently global — that is how project trivia would end up
+  injected into every future session.
+- The prompt injects `project:<basename>` instead of "newest N", and the section
+  header names the namespace so future writes land in the right one.
+
+**One deliberate divergence:** the journal slug uses the full path, but the
+memory namespace uses `project:<basename>`. Namespaces stay readable inside the
+JSONL and greppable; the cost is that two checkouts sharing a basename share
+their one-line facts. The journal, which holds prose, keeps the full path.
 
 ---
 

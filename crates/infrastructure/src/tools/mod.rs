@@ -842,9 +842,12 @@ pub fn tool_schemas(config: &Config) -> Value {
         },
         {
             "tool": "remember",
-            "description": "Persist a durable fact (decision, preference, fix) for future sessions. The most recent stored facts are injected into the system prompt at every future session start. Use sparingly — only facts worth keeping, not transient state. Empty or overlong facts are rejected.",
+            "description": "Persist a durable fact (decision, preference, fix) for future sessions, or recall stored ones. `recall` filters by namespace and ranks by token overlap, so you can find what you already know instead of only seeing the newest. The most recent stored facts are injected into the system prompt at every future session start. Use sparingly — only facts worth keeping, not transient state. Empty or overlong facts are rejected.",
             "parameters": {
-                "fact": "string, required — concise durable fact to store (max 500 chars)"
+                "action": "string, optional, default 'store' — 'recall' searches instead of writing",
+                "fact": "string, required to store — concise durable fact (max 500 chars)",
+                "scope": "string, optional, default 'global' — the namespace. 'global' is injected everywhere; a project namespace like 'project:ravyra' is only visible when working in that tree. Recall a namespace sees its own facts plus every global one.",
+                "query": "string, required for recall — what you are looking for; ranked by token overlap"
             }
         },
         journal::schema(),
@@ -956,7 +959,14 @@ pub(crate) fn truncate_output_report(text: &str) -> (String, Option<usize>) {
     )
 }
 
+/// How many facts a `recall` returns — enough to be useful, few enough that a
+/// bad query cannot flood the context.
+const RECALL_LIMIT: usize = 8;
+
 fn remember(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+    if call["action"].as_str() == Some("recall") {
+        return recall_facts(ctx, call);
+    }
     let fact = call["fact"]
         .as_str()
         .context("remember missing 'fact'")?
@@ -970,6 +980,7 @@ fn remember(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
             fact.chars().count()
         );
     }
+    let scope = fact_scope(call)?;
     let memory_file = ctx.config.home.join("memory.jsonl");
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
@@ -982,10 +993,57 @@ fn remember(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
-        "fact": fact
+        "fact": fact,
+        "scope": scope
     });
     writeln!(file, "{}", serde_json::to_string(&entry)?).context("writing memory")?;
-    Ok(json!({"ok": true, "stored": fact}))
+    Ok(json!({"ok": true, "stored": fact, "scope": scope}))
+}
+
+/// The namespace a fact belongs to, defaulting to global. An empty scope is
+/// refused rather than silently global, because "no namespace" is how project
+/// trivia ends up injected into every future session.
+fn fact_scope(call: &Value) -> Result<String> {
+    match call.get("scope") {
+        None | Some(Value::Null) => Ok(crate::memory::GLOBAL_SCOPE.to_string()),
+        Some(value) => {
+            let scope = value
+                .as_str()
+                .with_context(|| "remember 'scope' must be a string")?
+                .trim();
+            anyhow::ensure!(
+                !scope.is_empty(),
+                "remember 'scope' is empty — use 'global', or a project namespace like 'project:ravyra'"
+            );
+            Ok(scope.to_string())
+        }
+    }
+}
+
+/// Ranked recall: filter by namespace, then rank by token overlap.
+fn recall_facts(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+    let query = call["query"]
+        .as_str()
+        .context("remember recall missing 'query'")?
+        .trim();
+    anyhow::ensure!(
+        !query.is_empty(),
+        "remember recall missing non-empty 'query' — describe what you are looking for"
+    );
+    let scope = call.get("scope").and_then(Value::as_str).unwrap_or("");
+    let scope = if scope.trim().is_empty() {
+        crate::memory::GLOBAL_SCOPE
+    } else {
+        scope.trim()
+    };
+    let facts = crate::memory::recall(&ctx.config.home, query, scope, RECALL_LIMIT);
+    Ok(json!({
+        "ok": true,
+        "query": query,
+        "scope": scope,
+        "count": facts.len(),
+        "facts": facts,
+    }))
 }
 /// Build a throwaway ToolContext over a unique temp workdir for unit tests
 /// (no tempfile crate; the dir is the caller's to clean up).

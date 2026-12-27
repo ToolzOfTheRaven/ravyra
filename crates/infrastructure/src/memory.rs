@@ -41,6 +41,94 @@ pub struct Episode {
     pub mood: Option<String>,
 }
 
+/// The namespace an entry belongs to when it does not say. Entries written
+/// before scoping existed have no `scope` field and land here, so the store
+/// stays backwards-compatible without a migration.
+pub const GLOBAL_SCOPE: &str = "global";
+
+/// A stored fact together with the namespace it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Fact {
+    pub fact: String,
+    pub scope: String,
+}
+
+/// The namespace of a stored entry, defaulting to [`GLOBAL_SCOPE`].
+fn scope_of(value: &Value) -> String {
+    optional_field(&value["scope"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GLOBAL_SCOPE.to_string())
+}
+
+/// Facts visible to a namespace: its own, plus everything global. Newest
+/// first, because that is the order the prompt wants them in.
+pub fn load_facts_for(home: &Path, scope: &str) -> Vec<Fact> {
+    let mut facts: Vec<Fact> = read_jsonl(&memory_path(home))
+        .into_iter()
+        .filter(|value| value["kind"].as_str() != Some("episode"))
+        .filter(|value| {
+            let entry_scope = scope_of(value);
+            entry_scope == scope || entry_scope == GLOBAL_SCOPE
+        })
+        .filter_map(|value| {
+            let fact = value["fact"].as_str()?.trim();
+            (!fact.is_empty()).then(|| Fact {
+                fact: truncate_chars(fact, MAX_FACT_CHARS),
+                scope: scope_of(&value),
+            })
+        })
+        .collect();
+    // Append-only file, so reversing the read order is the whole sort.
+    facts.reverse();
+    if facts.len() > MAX_FACTS {
+        facts.drain(MAX_FACTS..);
+    }
+    facts
+}
+
+/// Facts matching `query`, ranked by token overlap with a recency tiebreak.
+///
+/// Token overlap rather than embeddings on purpose: embeddings mean a model
+/// call per query, a dependency, and a cache-invalidation problem — for a store
+/// that will hold a few hundred facts. Where overlap is weak the scope filter
+/// is doing the real work anyway.
+pub fn recall(home: &Path, query: &str, scope: &str, limit: usize) -> Vec<Fact> {
+    let tokens = query_tokens(query);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u32, usize, Fact)> = load_facts_for(home, scope)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(rank, fact)| {
+            let score = overlap(&tokens, &fact.fact);
+            (score > 0).then_some((score, rank, fact))
+        })
+        .collect();
+    // Most overlap first; a tie falls back to recency, and the original file
+    // order breaks anything left so the result is deterministic.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, _, fact)| fact).collect()
+}
+
+/// Lowercased alphanumeric words longer than two characters — enough to tell
+/// facts apart without letting `a` or `is` match everything.
+fn query_tokens(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|token| token.chars().count() > 2)
+        .collect()
+}
+
+/// How many of the query's tokens appear in the fact.
+fn overlap(query: &[String], fact: &str) -> u32 {
+    let haystack = fact.to_ascii_lowercase();
+    query.iter().filter(|t| haystack.contains(*t)).count() as u32
+}
+
 /// The most recent stored facts, oldest first. A missing file, malformed
 /// lines, or entries without a string `fact` are skipped silently — a
 /// corrupt memory file must never block a session (paper §4.7, P8).
@@ -184,6 +272,108 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    /// Write raw JSONL lines to the store, as the `remember` tool would.
+    fn write_facts(home: &std::path::Path, lines: &[serde_json::Value]) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(memory_path(home))
+            .unwrap();
+        for line in lines {
+            writeln!(file, "{}", serde_json::to_string(line).unwrap()).unwrap();
+        }
+    }
+
+    /// A fact entry, with or without a namespace — the `None` case is what a
+    /// pre-scoping store looks like.
+    fn fact_json(fact: &str, scope: Option<&str>) -> serde_json::Value {
+        let mut value = serde_json::json!({"ts": 1, "fact": fact});
+        if let Some(scope) = scope {
+            value["scope"] = serde_json::json!(scope);
+        }
+        value
+    }
+
+    /// Entries written before scoping existed have no `scope` field. They must
+    /// land in `global` and stay visible, or upgrading would silently amnesia.
+    #[test]
+    fn an_unscoped_entry_is_global_and_still_visible() {
+        let home = temp_home("unscoped");
+        write_facts(&home, &[fact_json("Mike is in Germany.", None)]);
+        let facts = load_facts_for(&home, "project:ravyra");
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].scope, GLOBAL_SCOPE);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Another project's facts must not leak into this tree.
+    #[test]
+    fn another_projects_facts_are_not_injected() {
+        let home = temp_home("isolation");
+        write_facts(
+            &home,
+            &[
+                fact_json("This repo uses edition 2024.", Some("project:ravyra")),
+                fact_json("Unrelated project note.", Some("project:other")),
+            ],
+        );
+        let facts = load_facts_for(&home, "project:ravyra");
+        assert_eq!(facts.len(), 1, "only this namespace: {facts:?}");
+        assert!(facts[0].fact.contains("edition 2024"));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Recall ranks by token overlap rather than insertion order, which is the
+    /// whole reason it exists over "newest N".
+    #[test]
+    fn recall_ranks_by_overlap_not_recency() {
+        let home = temp_home("recall");
+        write_facts(
+            &home,
+            &[
+                fact_json("Mike prefers Rust.", Some("global")),
+                fact_json("The ulimit cap is 64 MiB in this shell.", Some("global")),
+                fact_json("Mike lives in Germany.", Some("global")),
+            ],
+        );
+        let hits = recall(&home, "ulimit cap", "global", 8);
+        assert!(!hits.is_empty());
+        assert!(
+            hits[0].fact.contains("ulimit"),
+            "best overlap first, not newest: {:?}",
+            hits[0]
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A query with no usable tokens returns nothing rather than everything.
+    #[test]
+    fn recall_with_no_meaningful_tokens_is_empty() {
+        let home = temp_home("recall-empty");
+        write_facts(&home, &[fact_json("Mike prefers Rust.", Some("global"))]);
+        assert!(recall(&home, "a is of", "global", 8).is_empty());
+        assert!(recall(&home, "", "global", 8).is_empty());
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// Episodes are a different kind of record and must never surface as facts.
+    #[test]
+    fn episodes_are_not_recalled_as_facts() {
+        let home = temp_home("episodes");
+        write_facts(
+            &home,
+            &[serde_json::json!({
+                "ts": 1,
+                "kind": "episode",
+                "summary": "We argued about naming."
+            })],
+        );
+        assert!(load_facts_for(&home, "global").is_empty());
+        assert!(recall(&home, "naming", "global", 8).is_empty());
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     fn temp_home(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
