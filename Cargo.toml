@@ -1,7 +1,16 @@
-[package]
-name = "ravyra"
-version = "0.2.1"
-edition = "2021"
+[workspace]
+members = [
+    "crates/domain",
+    "crates/application",
+    "crates/infrastructure",
+    "crates/api",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "Local-first agent harness in Rust: tool loop, TUI, memory and Tor-backed web for local LLMs"
 repository = "https://github.com/ToolzOfTheRaven/ravyra"
@@ -9,8 +18,16 @@ readme = "README.md"
 keywords = ["agent", "llm", "tui", "cli", "tor"]
 categories = ["command-line-utilities"]
 
-[dependencies]
+[workspace.dependencies]
+# Inward layers first; the dependency graph itself enforces the architecture.
+ravyra-domain = { path = "crates/domain" }
+ravyra-application = { path = "crates/application" }
+ravyra-infrastructure = { path = "crates/infrastructure" }
+
+# Domain/application errors are typed; `anyhow` belongs only to the outer layers.
+thiserror = "2"
 anyhow = "1"
+
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 # Scoville — the common AI-inference API we wrote together. `streaming` pulls in
