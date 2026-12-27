@@ -3439,30 +3439,68 @@ dependencies = [
 
 [[package]]
 name = "ravyra"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
- "arti-client",
  "base64 0.23.1",
  "clap",
  "crossterm",
- "flate2",
- "futures-util",
  "image",
  "libc",
  "pulldown-cmark",
  "ratatui",
- "regex",
- "rustls",
+ "ravyra-application",
+ "ravyra-domain",
+ "ravyra-infrastructure",
  "scoville",
  "serde",
  "serde_json",
  "serde_yaml",
  "syntect",
  "tokio",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "ravyra-application"
+version = "0.3.0"
+dependencies = [
+ "ravyra-domain",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
+name = "ravyra-domain"
+version = "0.3.0"
+dependencies = [
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
+name = "ravyra-infrastructure"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "arti-client",
+ "base64 0.23.1",
+ "flate2",
+ "futures-util",
+ "image",
+ "libc",
+ "ravyra-domain",
+ "regex",
+ "rustls",
+ "scoville",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.24",
+ "tokio",
  "tokio-rustls",
  "tor-rtcompat",
- "unicode-width 0.2.0",
  "url",
  "webpki-roots",
 ]
