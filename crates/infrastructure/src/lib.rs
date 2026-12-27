@@ -9,6 +9,7 @@
 pub mod adapters;
 pub mod compaction;
 pub mod config;
+pub mod context;
 pub mod journal;
 pub mod llm;
 pub mod mcp;
