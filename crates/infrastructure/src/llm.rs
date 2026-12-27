@@ -1162,7 +1162,8 @@ fn one_line_truncated(text: &str, max: usize) -> String {
 /// (preferred), a `<function=name>…</function>` tag block, or a
 /// `<tool_call>{…} wrapper around a raw JSON object. All failing (or only partial
 /// blocks present) yields `None`.
-pub fn extract_tool_call(content: &str) -> Option<Value> {
+pub fn extract_tool_calls(content: &str) -> Vec<Value> {
+    let mut calls = Vec::new();
     // Scan every fence, not just the first: prose may quote an example tool
     // block before the real call, and a quoted example is usually not a valid
     // call. The first fence that parses into a real call wins.
@@ -1181,17 +1182,29 @@ pub fn extract_tool_call(content: &str) -> Option<Value> {
             && let Some(value) = parse_lenient_json(object)
             && is_tool_call(&value)
         {
-            return Some(value);
+            calls.push(value);
+            continue;
         }
         // Fallback for bodies without a closed object: strict region up to the
         // next fence (covers trailing text between object and closer).
         if let Some(value) = parse_lenient_json(body[..closer].trim())
             && is_tool_call(&value)
         {
-            return Some(value);
+            calls.push(value);
         }
     }
-    extract_tag_tool_call(content).or_else(|| extract_wrapper_tool_call(content))
+    if calls.is_empty()
+        && let Some(v) =
+            extract_tag_tool_call(content).or_else(|| extract_wrapper_tool_call(content))
+    {
+        calls.push(v);
+    }
+    calls
+}
+
+/// The first tool call the turn contains, or `None`.
+pub fn extract_tool_call(content: &str) -> Option<Value> {
+    extract_tool_calls(content).into_iter().next()
 }
 
 /// True when a parsed value names a tool this harness actually implements, so
@@ -1445,7 +1458,7 @@ fn json_object_in(text: &str) -> Option<&str> {
 mod tests {
     use super::MAX_REDIRECTS;
     use super::{
-        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN, close_reasoning, extract_tool_call,
+        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN, close_reasoning, extract_tool_call, extract_tool_calls,
         finish_reason_warning, has_tool_block, human_size, json_object_in, message_from_value,
         open_reasoning, parse_model_supports_images, pick_catalog_model, rejected_tool_call_reason,
         salvage_live_tool_call, sorted_catalog, split_tool_block, text_without_tool_call,
@@ -2532,6 +2545,41 @@ mod tests {
         assert_eq!(call["tool"].as_str(), Some("bash"));
         // `rejected_tool_call_reason` is the gate; a known name must pass it.
         assert_eq!(rejected_tool_call_reason(&call), None);
+    }
+
+    /// A turn may carry several calls — "read these three files" is the case the
+    /// fan-out exists for. They must come back in emission order.
+    #[test]
+    fn it_collects_every_call_in_order() {
+        let content = "```tool\n{\"tool\": \"read\", \"file_path\": \"a.txt\"}\n```\n\
+                       text\n\
+                       ```tool\n{\"tool\": \"read\", \"file_path\": \"b.txt\"}\n```";
+        let calls = extract_tool_calls(content);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["file_path"].as_str(), Some("a.txt"));
+        assert_eq!(calls[1]["file_path"].as_str(), Some("b.txt"));
+    }
+
+    /// A single call must still yield exactly one, so the existing loop is
+    /// unchanged for the common case.
+    #[test]
+    fn a_single_call_yields_one() {
+        let content = "```tool\n{\"tool\": \"bash\", \"command\": \"ls\"}\n```";
+        assert_eq!(extract_tool_calls(content).len(), 1);
+    }
+
+    /// Prose quoting an example must not inflate the batch.
+    #[test]
+    fn a_quoted_example_is_not_a_call() {
+        let content = "Here is an example:\n```tool\n{\"tool\": \"not_a_real_tool\"}\n```\n\
+                       ```tool\n{\"tool\": \"read\", \"file_path\": \"a.txt\"}\n```";
+        assert_eq!(extract_tool_calls(content).len(), 1);
+    }
+
+    /// No call at all must yield an empty batch, not a panic.
+    #[test]
+    fn prose_yields_an_empty_batch() {
+        assert!(extract_tool_calls("just prose, no tools here").is_empty());
     }
 
     /// A quoted example in prose must not be mistaken for the real failure.
