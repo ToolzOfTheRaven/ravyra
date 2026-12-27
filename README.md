@@ -7,8 +7,8 @@
 *A small Rust binary that talks to any local OpenAI-compatible LLM server —
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
-[![Rust](https://img.shields.io/badge/rust-2021_edition-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-973_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Rust](https://img.shields.io/badge/rust-1.88%2B_edition_2024-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
+[![Tests](https://img.shields.io/badge/tests-1054_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Platforms](https://img.shields.io/badge/releases-linux_x86_64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
@@ -28,7 +28,7 @@ and paints, listens, remembers and wanders the web through Tor while it works.*
 - [the TUI](#the-tui) — keys, slash commands, diff previews
 - [how it stays coherent](#how-it-stays-coherent) — layered context compaction
 - [network policy](#network-policy) — embedded Tor, and what it is not
-- [configuration](#configuration) · [architecture](#architecture) · [development](#development)
+- [configuration](#configuration) · [architecture](#architecture) — four crates, eight ports · [development](#development)
 - [contributing](#contributing) · [safety note](#safety-note) · [disclaimer](#disclaimer)
 
 ---
@@ -90,7 +90,7 @@ Open a new shell, then:
 
 ```sh
 ravyra                      # interactive TUI
-ravyra "read src/main.rs and summarize it"   # one-shot
+ravyra "read crates/domain/src/ports.rs and summarize it"   # one-shot
 ```
 
 The script verifies the download against the release's `.sha256` and refuses to
@@ -144,7 +144,7 @@ Two things worth knowing:
 cargo build --release
 
 # one-shot: print the final answer and exit
-./target/release/ravyra "read src/main.rs and summarize it"
+./target/release/ravyra "read crates/domain/src/ports.rs and summarize it"
 
 # interactive TUI
 ./target/release/ravyra
@@ -169,7 +169,7 @@ Point it at any OpenAI-compatible server on loopback:
 Eleven dispatch arms. The model emits them as **text**, not native
 function-calling:
 
-```tool {"tool": "edit", "file_path": "src/main.rs", "old_string": "…"}
+```tool {"tool": "edit", "file_path": "crates/domain/src/ports.rs", "old_string": "…"}
 ```
 
 | | tool | what it does |
@@ -400,6 +400,54 @@ per request:
 
 ## 🏗️ architecture
 
+Two questions, answered separately: **how the code is layered** at compile time,
+and **how the process is split** at runtime.
+
+### the layers
+
+Four crates, and dependencies only ever point **inwards**. The graph enforces it:
+`domain` cannot name `application`, `application` cannot name `infrastructure`.
+A dependency pointing the wrong way is a compile error, not a review comment.
+
+```
+   ┌──────────────────────────────────────────────────────┐
+   │  api           TUI · CLI · composition root · worker │
+   └───────┬──────────────────┬───────────────────┬───────┘
+           │                  │                   │
+           ▼                  ▼                   │
+   ┌───────────────┐  ┌───────────────────┐       │
+   │ application   │  │ infrastructure    │       │
+   │ RunTurn       │  │ adapters · tools  │       │
+   │ CompactContext│  │ mcp · llm · net   │       │
+   └───────┬───────┘  └─────────┬─────────┘       │
+           │                    │                 │
+           ▼                    ▼                 ▼
+   ┌──────────────────────────────────────────────────────┐
+   │  domain        #![no_std] + alloc                    │
+   │  messages · sessions · tokens · compaction · ports   │
+   └──────────────────────────────────────────────────────┘
+```
+
+`domain` is `#![no_std]` by construction — no serde, no tokio, no JSON, no I/O.
+That is not discipline, it is the compiler: making `std` unavailable at the crate
+root is what keeps `std::fs` and `std::process` out of business rules
+mechanically rather than by convention.
+
+`application` depends on `domain` and nothing else, so it sees the world only
+through **eight port traits** — `SessionRepository`, `CompactionArchive`,
+`MessageCodec`, `ModelGateway`, `ToolExecutor`, `Shutdown`, `Clock`,
+`ProgressSink` — each object-safe and used as `Arc<dyn Port>`. `infrastructure`
+implements them; `api/src/composition.rs` is the only file in the workspace that
+names a concrete adapter. That is what makes the use cases testable against
+fakes, and swapping the JSONL repository for another backend a one-file change.
+
+The worker still runs its own streaming loop: deltas, mid-turn interjections,
+vision probes and tool diffs have no representation in the buffered `RunTurn`
+use case. What the root guarantees is that the composed path exists, is wired
+once, and is reachable by anything that does not need to stream.
+
+### the process
+
 Two halves that never share state. The agent worker is a tokio task owning the
 model connection and every side effect; the TUI is the main task owning the
 screen. Between them: **two `mpsc` channels, nothing else.**
@@ -451,18 +499,26 @@ Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
 
 ```sh
 cargo build            # debug
-cargo test             # 973 inline unit tests
+cargo test             # 1054 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
 
+Rust **1.88 or newer**, edition 2024. `rust-toolchain.toml` pins stable and
+pulls in `rustfmt` and `clippy`, so `rustup` selects the right one without
+anyone remembering to.
+
 Tests live inline in the modules they cover; `#[tokio::test]` for async code.
-Seven are `#[ignore]`d because they need a live inference server, a real Tor
-bootstrap, or they render audio for manual listening.
+Eight are `#[ignore]`d because they need a live inference server, a real Tor
+bootstrap, or they write files into `target/` for manual listening.
 
 ```sh
-find src -name '*.rs' | xargs wc -l | tail -1   # ~57,600 lines
+find crates -name '*.rs' | xargs wc -l | tail -1   # ~63,950 lines
 ```
+
+The split is roughly `infrastructure` 36k · `api` 22.6k · `domain` 3.1k ·
+`application` 2.2k. The two inner crates stay small on purpose — 58k lines of
+adapters and presentation should not be the only place the rules can be read.
 
 There is no CI. `cargo fmt --check`, `cargo clippy --all --all-targets -- -D
 warnings` and `cargo test --all` are a manual step you run before pushing, so a
