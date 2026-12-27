@@ -4,31 +4,68 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] — 2026-12-27
+
+The release that reorganised the harness without changing what it does.
+
+**No new tools, commands or settings.** This is a structural release: the same
+eleven dispatch arms, the same TUI and the same configuration, rearranged so the
+rules no longer live in the same crate as the syscalls. It is a minor bump rather
+than a patch because the crate graph changed — anything that depended on ravyra
+as a library gets a different set of modules.
 
 ### Added
 
-- **Multi-platform releases, configured.** `.github/workflows/release.yml` now
-  declares `x86_64-linux`, `aarch64-linux`, `aarch64-macos` and `x86_64-macos`,
-  each on a native runner (no cross compilation, no emulation) and published with
-  a sibling `.sha256`. Asset naming is unchanged, so `install.sh` and
-  `ravyra update` pick the new platforms up without a code change. **No tag has
-  run this workflow yet** — every release to date carries `x86_64-linux` only,
-  and the first `v*` tag cut after this commit is the first to produce the other
-  three.
+- **The harness is now a four-crate workspace, layered inwards.** `domain` holds
+  the pure rules, `application` the use cases, `infrastructure` the adapters and
+  everything that touches the world, and `api` the presentation plus the
+  composition root. Dependencies only ever point inwards, and the manifest
+  enforces it: `domain` cannot name `application`, `application` cannot name
+  `infrastructure`. A dependency pointing the wrong way is a compile error, not a
+  review comment.
+- **`domain` is `#![no_std]` + `alloc`.** No serde, no tokio, no JSON, no I/O.
+  Making `std` unavailable at the crate root is what keeps `std::fs`, `std::env`
+  and `std::process` out of the business rules mechanically, rather than by a
+  convention anyone has to remember.
+- **Eight port traits on the boundary** — `SessionRepository`,
+  `CompactionArchive`, `MessageCodec`, `ModelGateway`, `ToolExecutor`,
+  `Shutdown`, `Clock` and `ProgressSink` — each object-safe and used as
+  `Arc<dyn Port>`. `application` depends on `domain` and nothing else, so the use
+  cases are tested against fakes instead of a live model.
+- **A composition root.** `api/src/composition.rs` wires the eight ports exactly
+  once and is the only file in the workspace that names a concrete adapter.
+  Swapping the JSONL session repository for another backend is a one-file change.
+- **Multi-platform release matrix.** `release.yml` declares `x86_64-linux`,
+  `aarch64-linux`, `aarch64-macos` and `x86_64-macos`, each on a native runner
+  (no cross compilation, no emulation) with a sibling `.sha256`. Asset naming is
+  unchanged, so `install.sh` and `ravyra update` pick the new platforms up
+  without a code change. **This is the first tag to run it** — every release
+  before 0.3.0 carries `x86_64-linux` only.
 - **`rust-toolchain.toml`** pins the stable toolchain and pulls in `rustfmt` and
   `clippy`, so `rustup` selects the right one without anyone remembering to.
 - **`CONTRIBUTING.md`** — the local build loop, the `SIGXFSZ` file-cap note, the
   rules for adding a tool, and what a good pull request looks like.
 - **`CODE_OF_CONDUCT.md`** — Contributor Covenant 2.1.
+- **`llms.txt`** — a machine-readable map of the project for agent consumers.
 - **Dependabot** for cargo and GitHub Actions, grouped into tui / tls / tokio so
   a routine week is three pull requests rather than fifteen.
+- **The README's TUI screenshot is rendered, not drawn.** The app's own test kit
+  renders a real frame through `App::render` and rasterises it, so the image
+  cannot drift from the UI it documents.
 
 ### Changed
 
-- The install section lists the one platform that actually ships
-  (`x86_64-linux`) and names the configured-but-not-yet-built ones as pending,
-  instead of listing all four as available.
+- **Edition 2021 → 2024, `rust-version` 1.88, resolver 3.** Dependency versions
+  moved to `[workspace.dependencies]` so the crates inherit them instead of each
+  pinning its own.
+- **The release page carries the CHANGELOG section for the tag** instead of
+  GitHub's auto-generated commit list, and is titled `Ravyra <version>`. The two
+  cannot drift, because the release body is extracted from this file.
+- The install section lists the platform that actually ships and names the
+  configured-but-not-yet-built ones as pending, instead of listing all four as
+  available.
+- The README and AGENTS.md describe the crate layout rather than a `src/` tree
+  that no longer exists.
 
 ### Removed
 
@@ -36,6 +73,19 @@ All notable changes to ravyra. The format follows
   runs no GitHub Actions for checks. `cargo fmt`, `cargo clippy` and
   `cargo test` are run locally before pushing. Release builds are unaffected —
   `release.yml` still publishes on `v*` tags.
+- **The root `src/` tree.** Every module moved into `crates/`; git records most
+  of these as renames. `src/main.rs` split into `cli.rs` (the clap surface) and
+  `main.rs` (the entry point), because the argument grammar and the wiring are
+  different jobs that happened to share a file.
+- **The ASCII TUI sketch** in the README, replaced by the rendered screenshot,
+  and the note implying Nerd Fonts are required — they are not.
+
+### Notes
+
+- 1054 tests pass, 8 ignored; release build green.
+- The two inner crates are deliberately small — `domain` 3.1k lines,
+  `application` 2.2k — against `infrastructure` 36k and `api` 22.6k. Rules and
+  use cases should not need 58k lines to explain themselves.
 
 ## [0.2.1] — 2026-12-26
 

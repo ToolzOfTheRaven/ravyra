@@ -71,6 +71,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      # The release body comes from CHANGELOG.md, so this job needs the file.
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -82,6 +85,40 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la out
+          version="${GITHUB_REF_NAME#v}"
+
+          # The release page carries the CHANGELOG section for this tag rather
+          # than GitHub's auto-generated commit list, so the page and the file
+          # cannot drift apart. Rewrite the section heading to the release title
+          # (`## Ravyra 0.3.0 — date`) and stop at the next version heading.
+          awk -v v="$version" '
+            index($0, "## [") == 1 {
+              rest = substr($0, 5)
+              cb = index(rest, "]")
+              if (cb == 0) { if (found) exit; next }
+              if (substr(rest, 1, cb - 1) == v) {
+                printf "## Ravyra %s%s\n", v, substr(rest, cb + 1)
+                found = 1
+                next
+              }
+              if (found) exit
+              next
+            }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+
+          # An empty body is worse than a generated one, so fall back rather than
+          # publishing a release that explains nothing.
+          if [ ! -s release-notes.md ]; then
+            echo "No CHANGELOG section for ${version} — falling back to generated notes."
+            gh release create "${GITHUB_REF_NAME}" out/* \
+              --title "Ravyra ${version}" \
+              --generate-notes
+            exit 0
+          fi
+
+          echo '--- release body (first lines) ---'
+          head -5 release-notes.md
           gh release create "${GITHUB_REF_NAME}" out/* \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+            --title "Ravyra ${version}" \
+            --notes-file release-notes.md
