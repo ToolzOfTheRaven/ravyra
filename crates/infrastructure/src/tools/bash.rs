@@ -146,6 +146,7 @@ fn start_background(
             command: command.to_string(),
             child,
             out_path: out_file,
+            poll_offset: 0,
         },
     );
     Ok(json!({
