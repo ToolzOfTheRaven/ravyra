@@ -3,6 +3,8 @@
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
+use crate::tui::chrome::widgets::chat_inner_width;
+
 use super::App;
 use super::selection::visual_line_count;
 /// Bounds of the per-frame scroll step while easing: small enough that a
@@ -109,7 +111,10 @@ impl App {
     /// lag behind the transcript tail); a manual scroll eases towards its
     /// target so a wheel flick or a page jump glides instead of teleporting.
     pub(super) fn chat_scroll(&mut self, lines: &[Line<'static>], area: Rect) -> u16 {
-        let inner_width = area.width.saturating_sub(2);
+        // The same width the frame wraps at: a scrollback measured at any other
+        // width has a different row count, so `view_scroll` — and every row the
+        // pointer maps to — drifts away from what is on screen.
+        let inner_width = chat_inner_width(area);
         let inner_height = area.height.saturating_sub(2);
         let visual_rows = visual_line_count(lines, inner_width);
         self.max_scroll = visual_rows.saturating_sub(inner_height);

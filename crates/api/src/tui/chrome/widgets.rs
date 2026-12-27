@@ -27,6 +27,21 @@ pub fn chat_inner_width(area: Rect) -> u16 {
     area.width.saturating_sub(2 + CHAT_INSET * 2)
 }
 
+/// The rect the conversation's text actually occupies: inside both borders and
+/// the inset on each side.
+///
+/// Pointer mapping MUST use this rather than the pane rect. The border and the
+/// inset are cells too, so a column measured from the pane edge lands one cell
+/// left of the glyph the user clicked — and a drag then copies the wrong text.
+pub fn chat_text_rect(area: Rect) -> Rect {
+    Rect {
+        x: area.x + 1 + CHAT_INSET,
+        y: area.y + 1,
+        width: chat_inner_width(area),
+        height: area.height.saturating_sub(2),
+    }
+}
+
 /// What the header bar needs to draw itself (built by the app each frame).
 pub struct HeaderInfo<'a> {
     pub workdir: &'a str,

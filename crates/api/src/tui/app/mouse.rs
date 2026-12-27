@@ -1,7 +1,7 @@
 //! Pointer and wheel: drag-select, click routing, scrolling.
 
 use crate::tui::chrome::glyphs;
-use crate::tui::chrome::widgets;
+use crate::tui::chrome::widgets::{self, chat_inner_width};
 use ratatui::text::Line;
 
 use super::App;
@@ -67,7 +67,7 @@ impl App {
             end,
         };
         self.selection = Some(selection);
-        let width = self.chat_area.width.saturating_sub(2).max(1);
+        let width = chat_inner_width(self.chat_area);
         let (lines, _) = self.chat_lines(width);
         let text = selection_text(&lines, width, selection);
         if !text.is_empty() {
@@ -78,26 +78,27 @@ impl App {
     /// Map a screen point to a virtual transcript cell. With `clamp`, points
     /// outside the viewport snap to the nearest visible cell (drag release).
     fn mouse_cell(&self, x: u16, y: u16, clamp: bool) -> Option<CellPos> {
-        let area = self.chat_area;
-        if area.width < 3 || area.height < 3 {
+        // Measured against the text box, not the pane: the border and the inset
+        // are cells too, so counting from the pane edge put every column one
+        // cell left of the glyph the user actually clicked.
+        let text = widgets::chat_text_rect(self.chat_area);
+        if text.width < 2 || text.height < 2 {
             return None;
         }
-        let left = area.x + 1;
-        let top = area.y + 1;
-        let right = area.right() - 1; // exclusive inner edge
-        let bottom = area.bottom() - 1;
-        if !clamp && (x < left || y < top || x >= right || y >= bottom) {
+        let right = text.right(); // exclusive
+        let bottom = text.bottom(); // exclusive
+        if !clamp && (x < text.x || y < text.y || x >= right || y >= bottom) {
             return None;
         }
         Some(CellPos {
-            row: (y.clamp(top, bottom - 1) - top).saturating_add(self.view_scroll),
-            col: x.clamp(left, right - 1) - left,
+            row: (y.clamp(text.y, bottom - 1) - text.y).saturating_add(self.view_scroll),
+            col: x.clamp(text.x, right - 1) - text.x,
         })
     }
 
     /// Route a no-drag click to the tool card or path under the pointer.
     fn handle_click_cell(&mut self, cell: CellPos) {
-        let width = self.chat_area.width.saturating_sub(2).max(1);
+        let width = chat_inner_width(self.chat_area);
         let (lines, owners) = self.chat_lines(width);
         let rows = visual_rows_map(&lines, width);
         let Some(row) = rows.get(cell.row as usize) else {
@@ -172,31 +173,66 @@ mod tests {
     use crossterm::event::KeyCode;
     use ratatui::text::Line;
 
+    use crate::tui::app::model::TranscriptItem;
     use crate::tui::app::selection::{
         CellPos, TextSelection, apply_selection, line_text, selection_text,
     };
-    use crate::tui::chrome::theme;
+    use crate::tui::chrome::{theme, widgets};
+    use unicode_width::UnicodeWidthStr;
 
     use super::App;
 
-    /// Terminal column the user's message text starts on: the chat border is
-    /// one cell, then the `[name] ★ > ` label. Derived so renaming the user
-    /// cannot silently break these drags.
+    /// Width the frame wraps the transcript at. Every drag below measures
+    /// against this, so a change to the pane's chrome cannot silently change
+    /// what a selection means.
+    fn chat_width(app: &App) -> u16 {
+        widgets::chat_inner_width(app.chat_area)
+    }
+
+    /// Terminal column the user's message text starts on: the chat's text box
+    /// (border plus inset), then the `[name] ★ > ` label. Measured in display
+    /// cells, not chars — a wide glyph in the label shifts everything after it.
     fn user_text_col(app: &App) -> u16 {
-        1 + app.user_label_prefix().chars().count() as u16
+        widgets::chat_text_rect(app.chat_area).x
+            + UnicodeWidthStr::width(app.user_label_prefix().as_str()) as u16
+    }
+
+    /// Render one frame and return the cells of the first transcript row, as
+    /// `(x, symbol)`. Screen coordinates for a drag come from here, never from
+    /// the app's own arithmetic: that is what lets a test catch drift between
+    /// what is drawn and what a pointer maps back to.
+    fn rendered_text_row(
+        app: &mut App,
+        w: u16,
+        h: u16,
+    ) -> (ratatui::layout::Rect, Vec<(u16, String)>) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+        }
+        let text = widgets::chat_text_rect(app.chat_area);
+        let cells = rendered_symbols(terminal.current_buffer_mut(), text.y, text.x, text.right())
+            .into_iter()
+            .map(|(x, s)| (x, s.to_string()))
+            .collect();
+        (text, cells)
     }
 
     #[test]
     fn mouse_drag_highlights_and_collects_transcript_text() {
         let mut app = mouse_app("mouse-drag");
-        // Inner chat starts at (1,1); the drag covers "hello" after the label.
+        // The drag covers "hello": the first five cells after the label.
         let first = user_text_col(&app);
-        app.handle_mouse_down(first, 1);
-        app.handle_mouse_drag(first + 5, 1);
+        let row = widgets::chat_text_rect(app.chat_area).y;
+        app.handle_mouse_down(first, row);
+        app.handle_mouse_drag(first + 4, row);
         assert!(app.selection.is_some(), "drag must create a selection");
 
-        let (lines, _) = app.chat_lines(58);
-        let decorated = apply_selection(lines.clone(), 58, app.selection);
+        let width = chat_width(&app);
+        let (lines, _) = app.chat_lines(width);
+        let decorated = apply_selection(lines.clone(), width, app.selection);
         assert!(
             line_text(&decorated[0]).contains("hello"),
             "selection must not change line contents"
@@ -208,12 +244,13 @@ mod tests {
             "selected text must be visibly highlighted"
         );
 
-        app.handle_mouse_up(first + 5, 1);
-        let (lines, _) = app.chat_lines(58);
+        // Release on the word's last cell: the drag is inclusive of it.
+        app.handle_mouse_up(first + 4, row);
+        let (lines, _) = app.chat_lines(width);
         assert_eq!(
             selection_text(
                 &lines,
-                58,
+                width,
                 app.selection.expect("selection survives release")
             ),
             "hello"
@@ -224,17 +261,25 @@ mod tests {
     fn mouse_drag_backwards_selects_the_same_text() {
         let mut app = mouse_app("mouse-drag-backwards");
         let first = user_text_col(&app);
-        app.handle_mouse_down(first + 5, 1);
-        app.handle_mouse_drag(first, 1);
-        app.handle_mouse_up(first, 1);
+        let row = widgets::chat_text_rect(app.chat_area).y;
+        app.handle_mouse_down(first + 4, row);
+        app.handle_mouse_drag(first, row);
+        app.handle_mouse_up(first, row);
 
-        let (lines, _) = app.chat_lines(58);
+        let width = chat_width(&app);
+        let (lines, _) = app.chat_lines(width);
         assert_eq!(
-            selection_text(&lines, 58, app.selection.expect("backwards drag selects")),
+            selection_text(
+                &lines,
+                width,
+                app.selection.expect("backwards drag selects")
+            ),
             "hello"
         );
     }
 
+    /// A drag across wrapped rows selects every cell it crosses exactly once:
+    /// the end cell is included, and the wrap seam adds no duplicate.
     #[test]
     fn selection_across_wrapped_rows_has_no_duplicate_text() {
         let lines = vec![Line::from("abcdefghij")];
@@ -242,7 +287,81 @@ mod tests {
             start: CellPos { row: 0, col: 1 },
             end: CellPos { row: 1, col: 3 },
         };
-        assert_eq!(selection_text(&lines, 5, selection), "bcdefgh");
+        assert_eq!(selection_text(&lines, 5, selection), "bcdefghi");
+    }
+
+    /// The drag must copy the word actually under the pointer. Screen
+    /// coordinates come from the rendered buffer, never from the app's own
+    /// arithmetic, so this catches drift between what is drawn and what a
+    /// pointer maps back to — the border and the inset are cells too.
+    #[test]
+    fn drag_copies_the_word_rendered_under_the_pointer() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript
+            .push(TranscriptItem::User("hello world".to_string()));
+        let (text, cells) = rendered_text_row(&mut app, 60, 20);
+        // Find "world" where the terminal actually drew it.
+        let found = cells
+            .iter()
+            .position(|(_, symbol)| symbol == "w")
+            .expect("the word must be on screen");
+        let (x0, _) = cells[found];
+        let x1 = x0 + 4; // the 'd'
+
+        app.handle_mouse_down(x0, text.y);
+        app.handle_mouse_drag(x1, text.y);
+        app.handle_mouse_up(x1, text.y);
+
+        let width = chat_width(&app);
+        let (lines, _) = app.chat_lines(width);
+        assert_eq!(
+            selection_text(&lines, width, app.selection.expect("drag selects")),
+            "world"
+        );
+    }
+
+    /// The case that broke: a message long enough to wrap. `chat_lines` does
+    /// the wrapping itself, at whatever width it is handed — so a drag that
+    /// rebuilds the rows at the wrong width gets a different set of logical
+    /// lines than the frame drew, and copies the wrong text.
+    #[test]
+    fn drag_over_a_wrapped_line_copies_the_rendered_row() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::User(
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda".to_string(),
+        ));
+        let (text, first_row) = rendered_text_row(&mut app, 24, 20);
+        let width = chat_width(&app);
+
+        // The message must actually have been wrapped into several rows, or the
+        // test proves nothing.
+        let (lines, _) = app.chat_lines(width);
+        assert!(
+            lines.len() > 1,
+            "test needs a message that wraps at width {width}, got {} row(s)",
+            lines.len()
+        );
+
+        // Drag the whole first visual row, using the cells the terminal drew.
+        let x0 = first_row.first().map(|(x, _)| *x).unwrap_or(text.x);
+        let last_x = first_row.last().map(|(x, _)| *x).unwrap_or(text.x);
+        app.handle_mouse_down(x0, text.y);
+        app.handle_mouse_drag(last_x, text.y);
+        app.handle_mouse_up(last_x, text.y);
+
+        let copied = selection_text(&lines, width, app.selection.expect("drag selects"));
+        // The row under the pointer holds the opening words; a drag across it
+        // must not reach the words the frame pushed onto the next row.
+        assert!(
+            copied.contains("alpha"),
+            "copied {copied:?} missed the row's first word"
+        );
+        assert!(
+            !copied.contains("lambda"),
+            "copied {copied:?} reached past the row under the pointer"
+        );
     }
 
     #[test]

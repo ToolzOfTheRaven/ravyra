@@ -135,7 +135,9 @@ fn selection_ranges(
             row.start
         };
         let to = if row_idx == end_row {
-            row.start + (end.col as usize).min(row_len)
+            // Inclusive of the cell under the pointer: releasing on the last
+            // character of a word must copy it, the way every terminal does.
+            row.start + ((end.col as usize) + 1).min(row_len)
         } else {
             row.end
         };
