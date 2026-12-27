@@ -4,6 +4,100 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
+## [0.3.1] — 2026-12-27
+
+The release that made the harness read the world once instead of twice.
+
+**No crate-graph change**, so this is a patch rather than a minor bump — but it
+is not a quiet one. Independent tool calls now cost one model round trip instead
+of N, the agent can read its own context budget, and memory and journal are
+namespaced per project. Two of the fixes below were wrong answers dressed up as
+missing files, which is why they are worth reading rather than skimming.
+
+### Added
+
+- **Independent tool calls fan out.** A turn can carry several tool calls, and
+  the ones that touch nothing but reads now run concurrently — `read` and
+  `view_image`, and nothing else. The whitelist is asserted by a test rather
+  than trusted, because it *is* the safety property: anything that mutates stays
+  out. `bash` is excluded on purpose — it owns the session's working directory,
+  so two of them racing would make `pwd` a lie.
+- **Fan-out runs in consecutive runs, not pairwise.** A `cd` between two reads
+  splits them, even though the two reads share no bytes. Independence alone does
+  not license reordering what the model asked for, and stage 1's fan-out-everything
+  was a latent ordering bug: a `cd` in the same message as a read took effect
+  *after* the read resolved, so the read looked in the directory the model had
+  already left. A call that runs alone says why in the receipt — `WorkingDirectory`,
+  `PersistentState` or `ExclusiveContext` — because a batch that quietly ran one
+  at a time otherwise looks like a bug.
+- **`context` — the agent can read its own budget.** Tokens used, what is left,
+  and whether the window is exhausted, written by the worker at each turn
+  boundary from its own meter, so the numbers come from the session rather than a
+  second estimate that would eventually disagree with what it reports on. Read-only
+  by construction. An unknown window says "not known yet" instead of clamping to
+  zero, which would read as a crisis on the first call of every session.
+- **Facts are namespaced by project.** Each store entry gains an optional scope;
+  the prompt injects the project's own facts plus every global one, and `recall`
+  ranks by token overlap with a recency tiebreak instead of "newest N" — what a
+  session saw was whatever was written last rather than what was relevant. No
+  embeddings: that would mean a model call per query for a store of a few hundred
+  facts. Entries written before this have no field and read as `global`, so an
+  existing store needs no migration.
+- **Every project gets its own journal.** `~/.ravyra/projects/<slug>/journal.md`
+  holds what is only true of that codebase, and the personal journal keeps
+  following Mike everywhere — project trivia and personal continuity were sharing
+  one file. The slug carries the full absolute path so two checkouts of the same
+  project do not collide, and an unparseable scope is refused rather than
+  silently picked.
+- **Job polls return only what is new.** Polling re-sent the same tail every
+  time, so the line above `error: could not compile` — the one that says why —
+  was windowed away before it could be read. The first poll keeps the tail
+  behaviour; later ones resume from an offset, and a file that shrank restarts
+  from zero rather than reading as permanent silence.
+- **Long commands get the 600 s ceiling.** `cargo build`/`test`/`clippy`/`check`
+  and `make` were dying at 120 s and losing the whole run. Matched at the start
+  of a `&&`/`|` segment with a word boundary, so `grep -r "cargo test" .` keeps
+  the default instead of getting ten free minutes. An explicit timeout always
+  wins, and the receipt says when the default was raised.
+
+### Fixed
+
+- **`edit` and `write` fail closed when the file changed since the read.** The
+  guard recorded only *that* a path had been read, so a file modified afterwards
+  still passed and an `old_string` copied from a version that no longer existed
+  landed somewhere invisible. Reads now fingerprint the whole file and report
+  `Unread | Stale | Matches` — a bool could not carry both failures, and saying
+  "never read" when the real problem is "changed under you" was wrong half the
+  time. The stamp covers the whole file, never the paginated window, or every
+  edit past the first page would look stale.
+- **Copying text from the conversation window grabbed the wrong text.** Three
+  separate guesses at the pane's geometry, all wrong: columns measured from the
+  pane edge when the text box is a border *plus* `CHAT_INSET` in, rows rebuilt at
+  `width - 2` while the frame wraps at `width - 4`, and the drag end treated as
+  exclusive so releasing on a word's last character dropped it. Short lines
+  matched by luck, which is why it read as intermittent. `widgets::chat_text_rect`
+  is now the one definition and both consumers go through it. The existing
+  selection tests passed throughout — they took their coordinates from the app's
+  own arithmetic, so they checked the bug against itself; the new ones read them
+  off the rendered buffer instead.
+
+### Declined
+
+- **A general tool-call DAG, on measurement.** Stage 3 was gated on "does the
+  model batch well?" and the gate shipped unread. Six hours after fan-out: 1272
+  assistant messages, 10 carrying more than one tool call — 0.8%, and those
+  batches are flat (mostly 2s and 3s). Flat is already optimal as one consecutive
+  run, so a topological executor would have had no edges to schedule. The numbers
+  and the re-measurement recipe live in `fanout.rs`'s module doc, where anyone
+  considering it will look first.
+
+### Notes
+
+- 1118 tests pass; release build green, `clippy` silent, `fmt` clean.
+- `AGENTS.md` and `llms.txt` described pre-fan-out behaviour — one tool call per
+  message, no `context` tool. Corrected rather than left to rot: a file that
+  exists to describe the project to LLMs cannot afford a known-false line.
+
 ## [0.3.0] — 2026-12-27
 
 The release that reorganised the harness without changing what it does.
@@ -287,5 +381,6 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.3.1]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.1
 [0.2.0]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.2.0
 [0.1.9]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.1.9
