@@ -29,7 +29,9 @@ pub fn read_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         .max(1) as usize;
 
     let rendered = render_window(&content, offset, limit);
-    ctx.mark_read(&path);
+    // The whole file, not the window above: a paginated read still has to
+    // invalidate an edit to the part it never showed.
+    ctx.mark_read(&path, content.as_bytes());
     Ok(json!({"ok": true, "content": rendered}))
 }
 

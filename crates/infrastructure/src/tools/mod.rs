@@ -17,7 +17,7 @@ pub mod write;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,8 +111,9 @@ pub fn own_process_group(_command: &mut std::process::Command) {}
 /// (paper §4.2–4.3, principle P4 "guardrails before mutation").
 pub struct ToolContext {
     pub config: Config,
-    /// Canonicalized paths a `read` call succeeded on this session.
-    reads: HashSet<PathBuf>,
+    /// Canonicalized path -> what the last successful `read` saw, so a
+    /// mutation can tell "never read" from "read, but stale".
+    reads: HashMap<PathBuf, ReadStamp>,
     /// Persistent working directory for `bash` (paper §4.4/§5.4: session-
     /// persistent state the model can verify with one `pwd`).
     pub cwd: PathBuf,
@@ -142,7 +143,7 @@ impl ToolContext {
         let cwd = config.workdir.clone();
         Self {
             config,
-            reads: HashSet::new(),
+            reads: HashMap::new(),
             cwd,
             jobs: std::collections::HashMap::new(),
             next_job_id: 1,
@@ -294,9 +295,14 @@ impl ToolContext {
         Ok(joined)
     }
 
-    /// Record a file as read this session (guard bookkeeping).
-    pub fn mark_read(&mut self, path: &Path) {
-        self.reads.insert(canonical_or_self(path));
+    /// Record the content a `read` put in front of the model (guard bookkeeping).
+    ///
+    /// The stamp covers the **whole** file, never the window a paginated read
+    /// returned: a partial read must still invalidate an edit to the part that
+    /// was not shown, or the guard passes while the model edits blind.
+    pub fn mark_read(&mut self, path: &Path, content: &[u8]) {
+        self.reads
+            .insert(canonical_or_self(path), ReadStamp::of(content));
     }
 
     /// Terminate every background job this session started (Review 2.1).
@@ -349,7 +355,20 @@ impl ToolContext {
 
     /// True when a `read` call succeeded on this path during this session.
     pub fn has_read(&self, path: &Path) -> bool {
-        self.reads.contains(&canonical_or_self(path))
+        self.reads.contains_key(&canonical_or_self(path))
+    }
+
+    /// Compare the bytes about to be mutated against what was read.
+    ///
+    /// Callers pass the content they are about to write, so the guard judges
+    /// exactly those bytes: checking before the read would leave a window in
+    /// which the file changes between the check and the mutation.
+    pub fn read_state(&self, path: &Path, current: &[u8]) -> ReadState {
+        match self.reads.get(&canonical_or_self(path)) {
+            None => ReadState::Unread,
+            Some(stamp) if *stamp == ReadStamp::of(current) => ReadState::Matches,
+            Some(_) => ReadState::Stale,
+        }
     }
 
     /// True when the configured model can actually receive image input.
@@ -360,6 +379,37 @@ impl ToolContext {
     /// gate on this so a text-only model never sees a tool it cannot use.
     pub fn image_support(&self) -> bool {
         self.config.model_supports_images
+    }
+}
+
+/// What the read-before-write guard concluded about a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadState {
+    /// No `read` succeeded on this path this session.
+    Unread,
+    /// Read, and the bytes on disk still match what the model saw.
+    Matches,
+    /// Read, but the file changed on disk since — the model's copy is stale.
+    Stale,
+}
+
+/// What a `read` recorded about a file.
+///
+/// The fingerprint catches content changes; the length makes an accidental
+/// collision between two different files essentially impossible at the sizes
+/// this guard actually sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadStamp {
+    len: u64,
+    fingerprint: u64,
+}
+
+impl ReadStamp {
+    fn of(content: &[u8]) -> Self {
+        Self {
+            len: content.len() as u64,
+            fingerprint: ravyra_domain::turn::fingerprint(content),
+        }
     }
 }
 

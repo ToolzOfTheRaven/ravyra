@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::Path;
 
-use super::{ToolContext, atomic_write, render_guttered};
+use super::{ReadState, ToolContext, atomic_write, render_guttered};
 
 /// Lines of context shown around an edit in the verify-by-return payload.
 const CONTEXT_LINES: usize = 3;
@@ -38,22 +38,30 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let path = ctx.resolve_path(call)?;
     let ops = parse_ops(call)?;
 
-    // The old strings are only trustworthy copied from current content — a
-    // stale or hallucinated match can land somewhere invisible (P4).
-    if !ctx.has_read(&path) {
-        anyhow::bail!(
-            "{} has not been read this session. Read it first: old_string must be copied verbatim from the read output.",
-            path.display()
-        );
-    }
-
+    // Read first, then judge the bytes actually on disk: checking the guard
+    // before the read would leave a window in which the file changes between
+    // the check and the mutation.
     let mut content = std::fs::read_to_string(&path).map_err(|err| {
         anyhow::anyhow!(
-            "reading {}: {err} — the file vanished or changed since the read. \
-             Re-read it, or use `write` to (re)create it.",
+            "reading {}: {err} — the file vanished or is unreadable. \
+             Re-read it to confirm, or use `write` to (re)create it.",
             path.display()
         )
     })?;
+
+    // The old strings are only trustworthy copied from current content — a
+    // stale or hallucinated match can land somewhere invisible (P4).
+    match ctx.read_state(&path, content.as_bytes()) {
+        ReadState::Unread => anyhow::bail!(
+            "{} has not been read this session. Read it first: old_string must be copied verbatim from the read output.",
+            path.display()
+        ),
+        ReadState::Stale => anyhow::bail!(
+            "{} changed on disk since you read it — your old_string was copied from a version that no longer exists, and a stale match can land somewhere invisible. Re-read it, then edit.",
+            path.display()
+        ),
+        ReadState::Matches => {}
+    }
 
     let mut applied = 0;
     for (i, op) in ops.iter().enumerate() {
@@ -312,8 +320,94 @@ mod tests {
     fn prep(ctx: &mut ToolContext, dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
         let file = dir.join(name);
         std::fs::write(&file, content).unwrap();
-        ctx.mark_read(&file);
+        ctx.mark_read(&file, content.as_bytes());
         file
+    }
+
+    /// The guard is about the whole file, not the window: a paginated read
+    /// stamps every byte, so editing a line it never displayed is legitimate —
+    /// while a change on disk after that read is still caught.
+    #[test]
+    fn paginated_read_stamps_the_whole_file() {
+        let (mut ctx, dir) = test_tool_context();
+        let content: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+        let file = dir.join("big.txt");
+        std::fs::write(&file, &content).unwrap();
+
+        let out = crate::tools::read::read_file(
+            &mut ctx,
+            &json!({"file_path": "big.txt", "limit": 3}),
+        )
+        .unwrap();
+        let shown = out["content"].as_str().unwrap();
+        assert!(shown.contains("line 1"));
+        assert!(
+            !shown.contains("line 100"),
+            "the window really was partial"
+        );
+
+        edit_file(
+            &mut ctx,
+            &json!({
+                "file_path": "big.txt",
+                "old_string": "line 100",
+                "new_string": "line 100 edited"
+            }),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("line 100 edited"),
+            "the unseen tail was still editable"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// P4: an old_string copied from a version that no longer exists can land
+    /// somewhere invisible. The guard fails the call closed instead.
+    #[test]
+    fn edit_after_the_file_changed_on_disk_is_refused() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "d.txt", "original\n");
+        std::fs::write(&file, "rewritten by someone else\n").unwrap();
+
+        let err = edit_file(
+            &mut ctx,
+            &json!({"file_path": "d.txt", "old_string": "original", "new_string": "mine"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("changed on disk"), "names the problem: {err}");
+        assert!(err.contains("Re-read"), "offers recovery: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "rewritten by someone else\n",
+            "the newer content survives"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn edit_of_an_unread_file_is_refused() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = dir.join("e.txt");
+        std::fs::write(&file, "never read\n").unwrap();
+
+        let err = edit_file(
+            &mut ctx,
+            &json!({"file_path": "e.txt", "old_string": "never", "new_string": "always"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("has not been read"), "names the problem: {err}");
+        assert!(err.contains("Read it first"), "offers recovery: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "never read\n",
+            "content untouched"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

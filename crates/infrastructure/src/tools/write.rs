@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
 
-use super::{ToolContext, atomic_write};
+use super::{ReadState, ToolContext, atomic_write};
 
 /// Create or overwrite a file with full content.
 pub fn write_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
@@ -39,17 +39,42 @@ pub fn write_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
 
     // Never clobber a file whose content the agent has not seen this session.
     // New files are fine — there is nothing to clobber yet.
+    //
+    // One read serves both the guard and the no-op check below, and the guard
+    // judges those exact bytes: checking before the read would leave a window
+    // in which the file changes between the check and the mutation.
     let existed = path.exists();
-    if existed && !ctx.has_read(&path) {
-        bail!(
-            "{} already exists and has not been read this session. Read it first before \
-             overwriting it.",
-            path.display()
-        );
+    let on_disk = if existed {
+        Some(std::fs::read(&path).map_err(|err| {
+            anyhow::anyhow!(
+                "reading {}: {err} — the file vanished or is unreadable. \
+                 Check it with bash (`ls -l {}`), or remove it and `write` again.",
+                path.display(),
+                path.display()
+            )
+        })?)
+    } else {
+        None
+    };
+
+    if let Some(current) = on_disk.as_deref() {
+        match ctx.read_state(&path, current) {
+            ReadState::Unread => bail!(
+                "{} already exists and has not been read this session. Read it first before \
+                 overwriting it.",
+                path.display()
+            ),
+            ReadState::Stale => bail!(
+                "{} changed on disk since you read it — overwriting it now would discard \
+                 edits you have not seen. Re-read it first, then write.",
+                path.display()
+            ),
+            ReadState::Matches => {}
+        }
     }
 
     // No-op short-circuit: identical bytes on disk mean the write is already done.
-    if existed && std::fs::read(&path).is_ok_and(|on_disk| on_disk == content.as_bytes()) {
+    if on_disk.as_deref() == Some(content.as_bytes()) {
         return Ok(json!({
             "ok": true,
             "written": path.display().to_string(),
@@ -64,7 +89,7 @@ pub fn write_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
 
     // The agent just emitted the full content — treat it as read so a follow-up
     // write/edit needs no extra read round-trip (P8: cheapest next action).
-    ctx.mark_read(&path);
+    ctx.mark_read(&path, content.as_bytes());
 
     Ok(json!({
         "ok": true,
@@ -151,7 +176,7 @@ mod tests {
         let (mut ctx, dir) = ctx();
         let file = dir.join("same.txt");
         std::fs::write(&file, "unchanged me\n").unwrap();
-        ctx.mark_read(&file);
+        ctx.mark_read(&file, b"unchanged me\n");
 
         let out = write_file(&mut ctx, &call("same.txt", "unchanged me\n")).unwrap();
         assert_eq!(out["unchanged"], true);
@@ -192,7 +217,7 @@ mod tests {
     fn overwrite_after_read_marks_not_created_and_leaves_no_temp_files() {
         let (mut ctx, dir) = ctx();
         std::fs::write(dir.join("g.txt"), "old").unwrap();
-        ctx.mark_read(&dir.join("g.txt"));
+        ctx.mark_read(&dir.join("g.txt"), b"old");
 
         let out = write_file(&mut ctx, &call("g.txt", "new content\n")).unwrap();
         assert_eq!(out["created"], false);
@@ -210,6 +235,28 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The Stale branch: overwriting a file that changed after the read would
+    /// silently discard someone else's work. It must fail closed instead.
+    #[test]
+    fn overwrite_after_the_file_changed_on_disk_is_refused() {
+        let (mut ctx, dir) = ctx();
+        std::fs::write(dir.join("stale.txt"), "mine").unwrap();
+        ctx.mark_read(&dir.join("stale.txt"), b"mine");
+        std::fs::write(dir.join("stale.txt"), "theirs").unwrap();
+
+        let err = write_file(&mut ctx, &call("stale.txt", "clobbered"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("changed on disk"), "names the problem: {err}");
+        assert!(err.contains("Re-read"), "offers recovery: {err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("stale.txt")).unwrap(),
+            "theirs",
+            "the newer content survives"
         );
         std::fs::remove_dir_all(dir).ok();
     }
