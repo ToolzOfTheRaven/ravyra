@@ -510,6 +510,30 @@ mod tests {
         assert_eq!(platform.asset_name("v0.1.8"), "ravyra-v0.1.8-x86_64-linux");
     }
 
+    /// Every leg of the release matrix, spelled the way the workflow spells it.
+    ///
+    /// `release.yml` and `install.sh` each build or resolve these names
+    /// independently, so a platform that builds but is named differently here
+    /// would install as "this platform may not have a build yet". This is the
+    /// list that has to move whenever the matrix does.
+    #[test]
+    fn every_shipped_platform_resolves_to_its_asset() {
+        let cases = [
+            ("x86_64", "linux", "ravyra-v0.3.0-x86_64-linux"),
+            ("aarch64", "linux", "ravyra-v0.3.0-aarch64-linux"),
+            ("aarch64", "macos", "ravyra-v0.3.0-aarch64-macos"),
+            ("x86_64", "macos", "ravyra-v0.3.0-x86_64-macos"),
+        ];
+
+        for (arch, os, expected) in cases {
+            let platform = Platform {
+                arch: arch.into(),
+                os: os.into(),
+            };
+            assert_eq!(platform.asset_name("v0.3.0"), expected, "{arch}-{os}");
+        }
+    }
+
     #[test]
     fn tag_comes_out_of_a_redirect() {
         assert_eq!(
