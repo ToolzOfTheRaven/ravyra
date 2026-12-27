@@ -10,6 +10,28 @@
 //!   model lose the thread, which costs more than the parallelism saves.
 //! - **Anything not whitelisted runs sequentially.** A mixed batch is split, not
 //!   guessed at.
+//!
+//! ## Why there is no DAG here (stage 3, measured and declined)
+//!
+//! The plan carried a stage 3: real dependency edges, topological execution, and
+//! a `ToolContext` split into shared-read plus per-call-mutable so `internet` and
+//! `jobs` could join a batch. It was gated on one question — *does the model
+//! batch well?* — and the answer from 156 sessions of real usage is no.
+//!
+//! Measured over the six hours after this shipped: 16 sessions, 1272 assistant
+//! messages, **10 messages carried more than one tool call — 0.8%.** And the
+//! batches that do occur are small and *flat*: mostly 2s and 3s, one 6. Flat is
+//! the shape `plan` already handles optimally, as a single consecutive run.
+//!
+//! That is the whole argument. A DAG exists to schedule *dependencies*, and the
+//! model is not emitting graphs — it is emitting two or three independent reads,
+//! which is one run with no edges in it. A topological executor would have
+//! nothing to schedule, and the `ToolContext` restructure it requires would buy
+//! two more whitelisted tools for a 0.8% slice of turns.
+//!
+//! Revisit it if the batching rate rises and the batches grow *edges*. The
+//! measurement is cheap: count `<tool_call>` blocks per assistant message in
+//! `~/.ravyra/sessions/*.jsonl`.
 
 use serde_json::Value;
 
