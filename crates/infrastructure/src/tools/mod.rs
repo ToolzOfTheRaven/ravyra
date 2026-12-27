@@ -6,6 +6,7 @@
 //! that carries state across calls within one agent run.
 
 pub mod bash;
+pub mod context;
 pub mod draw_picture;
 pub mod edit;
 pub mod internet;
@@ -129,6 +130,10 @@ pub struct ToolContext {
     /// The process-wide Tor connection established at startup and shared by
     /// every `internet` call (dropped at agent shutdown).
     tor: Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>,
+    /// The session's published context snapshot, refreshed by the worker at each
+    /// turn boundary. A tool call has no path to the message list, so this is how
+    /// `context` can report real numbers instead of a second, disagreeing guess.
+    pub context: crate::context::ContextHandle,
     /// The loopback SOCKS5 relay in front of that connection, started on first
     /// use by the `internet` `video` action so yt-dlp can share the circuit.
     /// `None` for runs that never download video — nothing binds a port then.
@@ -152,6 +157,7 @@ impl ToolContext {
             next_job_id: 1,
             cancel: Arc::new(AtomicBool::new(false)),
             tor: None,
+            context: crate::context::new_handle(),
             tor_proxy: None,
             drawing: None,
             mcp: crate::mcp::McpManager::empty(),
@@ -654,6 +660,7 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "jobs",
     "remember",
     "journal",
+    "context",
     "internet",
     "draw_picture",
     "sound",
@@ -673,6 +680,7 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "jobs" => jobs::run_jobs(ctx, call),
         "remember" => remember(ctx, call),
         "journal" => journal::run(ctx, call),
+        "context" => context::run(ctx),
         "internet" => internet::run_internet(ctx, call).await,
         "draw_picture" => draw_picture::run(ctx, call),
         "sound" => sound::run(ctx, call),
@@ -823,6 +831,11 @@ pub fn tool_schemas(config: &Config) -> Value {
                 "action": "string, default 'list' — one of: list, poll, kill, prune",
                 "job_id": "string, required for poll/kill — id returned by bash run_in_background"
             }
+        },
+        {
+            "tool": "context",
+            "description": "Report the session's own context budget: token cost per prompt section, the model's window, what is left, and what compaction has dropped. Numbers come from the session's own meter and the compaction outcome, not an estimate. Read-only — nothing here changes what the model sees. Use it to decide whether to summarise, offload a finding to a file, or start a new session. Takes no arguments.",
+            "parameters": {}
         },
         {
             "tool": "internet",

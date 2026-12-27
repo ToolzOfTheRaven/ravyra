@@ -42,6 +42,9 @@ pub(crate) struct Worker {
     plan_mode: bool,
     /// Compaction give-up state for this session (Review Bug 1).
     compaction_gate: CompactionGate,
+    /// What compaction has dropped, newest first — published so the `context`
+    /// tool can say what was lost rather than only what is left.
+    evicted: Vec<String>,
     /// M11: prices this endpoint's context — the configured character weights
     /// plus the correction learned from the server's own `usage.prompt_tokens`.
     /// Uncalibrated on a server that never reports usage, where the plain
@@ -98,6 +101,7 @@ pub async fn worker(
         policy: CompactionPolicy::for_window(context_window),
         plan_mode: false,
         compaction_gate: CompactionGate::default(),
+        evicted: Vec::new(),
         token_meter: TokenMeter::new(token_profile),
         events,
         interject,
@@ -408,6 +412,30 @@ impl Worker {
         self.session.push("user", &content)
     }
 
+    /// Publish the session's context so the `context` tool reports real numbers
+    /// instead of a second guess. Called at the turn boundary.
+    fn publish_context(&self) {
+        let system = self
+            .session
+            .messages
+            .first()
+            .map(|m| self.token_meter.messages(std::slice::from_ref(m)))
+            .unwrap_or(0);
+        let total = self.token_meter.messages(&self.session.messages);
+        let snapshot = ravyra_infrastructure::context::ContextSnapshot {
+            sections: vec![
+                ("system".to_string(), system),
+                ("history".to_string(), total.saturating_sub(system)),
+            ],
+            budget: self.policy.as_ref().map_or(0, |policy| policy.window),
+            evicted: self.evicted.clone(),
+            exhausted: self.compaction_gate.exhausted(),
+        };
+        if let Ok(mut guard) = self.tools.context.write() {
+            *guard = snapshot;
+        }
+    }
+
     /// Messages for the next model call: the session plus a transient
     /// `<plan_reminder>` while planning mode is on. The reminder is never
     /// appended to the session, so the JSONL transcript stays clean.
@@ -457,6 +485,7 @@ impl Worker {
             // in the session. Measure that transient part once so the compaction
             // trigger, the exhaustion check and the UI meter all use the same
             // token count as the payload actually sent to the model.
+            self.publish_context();
             let planned_request = self.request_messages();
             let transient_tokens = self
                 .token_meter
@@ -476,6 +505,7 @@ impl Worker {
             )
             .await
             {
+                self.evicted.insert(0, outcome.note.clone());
                 let exhausted = self.compaction_gate.exhausted();
                 let _ = self.events.send(UiEvent::Compacted {
                     tokens_freed: outcome.tokens_freed,
@@ -915,6 +945,7 @@ mod tests {
             policy: None,
             plan_mode: false,
             compaction_gate: CompactionGate::default(),
+            evicted: Vec::new(),
             token_meter: TokenMeter::new(config.token_profile),
             events,
             interject: no_interjections(),
@@ -1009,6 +1040,7 @@ mod tests {
                 gate.give_up();
                 gate
             },
+            evicted: Vec::new(),
             token_meter: TokenMeter::new(config.token_profile),
             events,
             interject: no_interjections(),
@@ -1152,6 +1184,7 @@ mod tests {
             policy: None,
             plan_mode: false,
             compaction_gate: CompactionGate::default(),
+            evicted: Vec::new(),
             token_meter: TokenMeter::new(config.token_profile),
             events,
             interject: no_interjections(),
@@ -1287,6 +1320,7 @@ mod tests {
             policy: None,
             plan_mode: false,
             compaction_gate: CompactionGate::default(),
+            evicted: Vec::new(),
             token_meter: TokenMeter::new(config.token_profile),
             events,
             interject,
@@ -1449,6 +1483,7 @@ mod tests {
             policy: None,
             plan_mode: false,
             compaction_gate: CompactionGate::default(),
+            evicted: Vec::new(),
             token_meter: TokenMeter::new(config.token_profile),
             events,
             interject: no_interjections(),
@@ -1542,6 +1577,7 @@ mod tests {
             policy: None,
             plan_mode: false,
             compaction_gate: CompactionGate::default(),
+            evicted: Vec::new(),
             token_meter: TokenMeter::new(config.token_profile),
             events,
             interject: no_interjections(),

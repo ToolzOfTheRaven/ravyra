@@ -243,7 +243,7 @@ flattened, so two checkouts of the same project name do not collide and
 
 ---
 
-## #4 — Context visibility · L · 1.5–2 d
+## #4 — Context visibility · L · 1.5–2 d · **DONE (cheap version)**
 
 **Touches:** a new `context` tool, `api/src/agent/worker.rs` (owns
 `self.session`), `domain/src/tokens.rs`, `infrastructure/src/compaction.rs`.
@@ -274,6 +274,13 @@ building new state — which is why it's L and not XL.
 **Ship the cheap version first:** one action, `context` → current sections +
 budget + last eviction. Skip the diff until the basics are right. The diff is
 the nice part; the budget is the part that prevents bugs.
+
+**Shipped the cheap version, on purpose.** `evict`, `handoff` and `subagent`
+are not built until the read proves itself. `ContextSnapshot` sits behind an
+`Arc<RwLock<_>>` and the worker publishes it at each turn boundary from its own
+meter, so the numbers come from the session rather than a second estimate.
+An unknown window says "not known yet" instead of clamping to zero, which would
+read as a crisis on every session's first call.
 
 This is the one I ranked first in `CHANGE_IDEAS.md` and I still think it's
 right — it's the only item on the list that prevents *errors* rather than
