@@ -100,7 +100,10 @@ fn journal_section(dir: &std::path::Path, tag: &str, framing: &str) -> String {
 /// injected.
 fn memory_note(config: &Config) -> String {
     let episodes = memory::load_recent_episodes(&config.home);
-    let facts = memory::load_recent_facts(&config.home);
+    // The scoped namespace rather than "newest N": a fact about this repo is
+    // visible here, and a fact about some other project is not.
+    let scope = project_scope(config);
+    let facts = memory::load_facts_for(&config.home, &scope);
     if episodes.is_empty() && facts.is_empty() {
         return String::new();
     }
@@ -121,14 +124,29 @@ fn memory_note(config: &Config) -> String {
         }
     }
     if !facts.is_empty() {
-        note.push_str("\n--- WHAT YOU KNOW ABOUT THE USER ---\n");
+        note.push_str(&format!("\n--- WHAT YOU KNOW ABOUT THE USER ({scope}) ---\n"));
         for fact in &facts {
             note.push_str("\n- ");
-            note.push_str(fact);
+            note.push_str(&fact.fact);
         }
     }
     note.push_str("\n</untrusted_memory>");
     note
+}
+
+/// The memory namespace for the tree being worked in.
+///
+/// Basename rather than a full-path slug, so a namespace stays readable inside
+/// the JSONL and in a `grep`. The cost is that two checkouts sharing a basename
+/// share their project facts; the journal, which holds prose rather than one-line
+/// assertions, uses the full path instead.
+fn project_scope(config: &Config) -> String {
+    let name = config
+        .workdir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("root");
+    format!("project:{name}")
 }
 
 /// The skills block: a catalog of globally installed skills — name, routing
