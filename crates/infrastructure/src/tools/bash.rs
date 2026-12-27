@@ -1303,7 +1303,7 @@ mod tests {
         // The real proof: the `read` tool opens the remedy path through the
         // same confinement the review said it failed.
         let read_result =
-            crate::tools::read::read_file(&mut ctx, &json!({"file_path": full_path})).unwrap();
+            crate::tools::read::read_file(&ctx, &json!({"file_path": full_path})).unwrap();
         let content = read_result["content"]
             .as_str()
             .expect("read returns content");

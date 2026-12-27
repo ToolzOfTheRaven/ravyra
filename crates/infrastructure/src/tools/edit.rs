@@ -335,7 +335,7 @@ mod tests {
         std::fs::write(&file, &content).unwrap();
 
         let out = crate::tools::read::read_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "big.txt", "limit": 3}),
         )
         .unwrap();

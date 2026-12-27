@@ -43,7 +43,7 @@ const MAX_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DECODE_DIMENSION: u32 = 32768;
 
 /// Show one image file from the workdir as a vision input.
-pub fn run(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+pub fn run(ctx: &ToolContext, call: &Value) -> Result<Value> {
     if !ctx.image_support() {
         return Err(no_vision_error());
     }
@@ -502,9 +502,9 @@ mod tests {
     /// The tool must be inert while vision is off, and say why (P6).
     #[test]
     fn refuses_without_image_support() {
-        let (mut ctx, dir) = test_tool_context();
+        let (ctx, dir) = test_tool_context();
         assert!(!ctx.image_support());
-        let err = run(&mut ctx, &json!({"file_path": "x.png"}))
+        let err = run(&ctx, &json!({"file_path": "x.png"}))
             .unwrap_err()
             .to_string();
         assert!(err.contains("not image-capable"), "{err}");
@@ -517,7 +517,7 @@ mod tests {
         let (mut ctx, dir) = test_tool_context();
         ctx.config.model_supports_images = true;
         std::fs::write(dir.join("a.png"), sample_png()).unwrap();
-        let result = run(&mut ctx, &json!({"file_path": "a.png"})).unwrap();
+        let result = run(&ctx, &json!({"file_path": "a.png"})).unwrap();
         assert_eq!(result["ok"], json!(true));
         assert_eq!(result["details"]["format"], json!("png"));
         assert_eq!(result["details"]["width"], json!(2));
@@ -537,7 +537,7 @@ mod tests {
         let rgba = vec![10u8; (1600 * 1600 * 4) as usize];
         let png = crate::tools::draw_picture::raster::encode_png(1600, 1600, &rgba).unwrap();
         std::fs::write(dir.join("big.png"), &png).unwrap();
-        let result = run(&mut ctx, &json!({"file_path": "big.png"})).unwrap();
+        let result = run(&ctx, &json!({"file_path": "big.png"})).unwrap();
         assert_eq!(result["details"]["width"], json!(1568));
         assert_eq!(result["details"]["height"], json!(1568));
         assert!(
@@ -618,7 +618,7 @@ mod tests {
         // gigabytes, so the header alone is enough to reach the dimension check:
         // the decoder validates dimensions before it reads any scanline.
         std::fs::write(dir.join("bomb.png"), png_header(40000, 40)).unwrap();
-        let err = run(&mut ctx, &json!({"file_path": "bomb.png"}))
+        let err = run(&ctx, &json!({"file_path": "bomb.png"}))
             .unwrap_err()
             .to_string();
         assert!(
@@ -674,7 +674,7 @@ mod tests {
         let rgba = vec![10u8; (1600 * 1600 * 4) as usize];
         let png = crate::tools::draw_picture::raster::encode_png(1600, 1600, &rgba).unwrap();
         std::fs::write(dir.join("big.png"), &png).unwrap();
-        let result = run(&mut ctx, &json!({"file_path": "big.png"})).unwrap();
+        let result = run(&ctx, &json!({"file_path": "big.png"})).unwrap();
         assert_eq!(
             result["details"]["rescaled_from"],
             json!([1600, 1600]),
@@ -685,7 +685,7 @@ mod tests {
         let small = vec![5u8; (8 * 4 * 4) as usize];
         let png = crate::tools::draw_picture::raster::encode_png(8, 4, &small).unwrap();
         std::fs::write(dir.join("small.png"), &png).unwrap();
-        let result = run(&mut ctx, &json!({"file_path": "small.png"})).unwrap();
+        let result = run(&ctx, &json!({"file_path": "small.png"})).unwrap();
         assert!(
             result["details"]["rescaled_from"].is_null(),
             "no resample means no source: {}",
