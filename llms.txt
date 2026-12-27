@@ -34,7 +34,7 @@ behavior, find which half owns it before you edit.
 
 ## Core concepts
 
-- [Tool protocol](AGENTS.md): tools are not OpenAI native function-calling. The model emits ```tool {"tool": "..."}``` JSON blocks as text; results come back as `role: "user"` messages prefixed `TOOL_RESULT:`. Exactly one tool call per assistant message.
+- [Tool protocol](AGENTS.md): tools are not OpenAI native function-calling. The model emits ```tool {"tool": "..."}``` JSON blocks as text; results come back as `role: "user"` messages prefixed `TOOL_RESULT:`. A message may carry several tool calls: independent ones run concurrently (only `read` and `view_image` are whitelisted, `bash` is not), and results always come back in issue order.
 - [Tool ergonomics](AGENTS.md): the eight design principles every tool contract follows — optimize the loop not the call, keep evidence contiguous, errors are prompts, guardrails before mutation.
 - [Configuration](AGENTS.md): CLI flags and `RAVYRA_*` environment variables, plus the files under `~/.ravyra/` (persona, settings, models, mcp, memory, journal, sessions).
 - [Skills](AGENTS.md): drop a folder with a `SKILL.md` into `~/.ravyra/skills/` and it is advertised to the model by name and description only; full instructions stay out of context until read.
@@ -42,9 +42,9 @@ behavior, find which half owns it before you edit.
 
 ## Built-in tools
 
-`read`, `write`, `edit`, `bash`, `jobs`, `remember`, `journal`, `internet`,
-`draw_picture`, `sound`, `view_image`, plus one dynamic `mcp__` arm per installed
-MCP tool. `internet` is the only network-capable tool and offers `search`,
+`read`, `write`, `edit`, `bash`, `jobs`, `remember`, `journal`, `context`,
+`internet`, `draw_picture`, `sound`, `view_image`, plus one dynamic `mcp__` arm
+per installed MCP tool. `internet` is the only network-capable tool and offers `search`,
 `fetch`, `download` and `video` over hand-rolled HTTP/1.1 on Arti `DataStream`s.
 
 ## Building and verifying
@@ -52,7 +52,7 @@ MCP tool. `internet` is the only network-capable tool and offers `search`,
 ```sh
 cargo check --all --all-targets   # type-checks every target without linking
 cargo clippy --all --all-targets  # lints
-cargo test                        # inline unit tests
+cargo test --release              # inline unit tests; the debug link hits ulimit -f
 cargo run                        # interactive TUI
 cargo run -- "message"           # one-shot mode
 ```
