@@ -126,13 +126,66 @@ Nothing else crosses the boundary. If you find yourself adding a shared
 `Mutex` between the two halves, you are solving the wrong problem — send an
 event instead.
 
-### Module map
+### Crate layout
+
+Four crates; dependencies only ever point **inwards**. The graph enforces the
+architecture — `domain` cannot name `application`, `application` cannot name
+`infrastructure`. A dependency that points the wrong way is a compile error, not
+a review comment.
 
 ```
-src/
-  main.rs          clap CLI, theme/glyph configuration, wires Config → agent::run
+crates/
+  domain/          #![no_std] pure rules. No serde, no tokio, no JSON.
+    message.rs     Message / Role / Content / ContentPart / ImageRef / ToolCall /
+                   ToolResult, TOOL_RESULT_PREFIX
+    ports.rs       the eight port traits — SessionRepository, CompactionArchive,
+                   ModelGateway, ToolExecutor, Shutdown, MessageCodec, Clock,
+                   ProgressSink — plus DomainEvent and CancelToken. Object-safe
+                   on purpose: every one is used as `Arc<dyn Port>`
+    compaction.rs  CompactionPolicy (hysteresis trigger/release), budget math
+    tokens.rs      TokenProfile and the estimation rules
+    session.rs     SessionId, transcript invariants
+    turn.rs        turn rules: tool-call pairing, loop-guard vocabulary
+    model.rs       model capability rules, incl. the loopback URL policy
+    error.rs       DomainError — typed; `anyhow` never enters here
 
-  ── configuration ─────────────────────────────────────────────────────────
+  application/     Use cases. Depends on `domain` only; sees `Arc<dyn Port>`.
+    run_turn.rs    RunTurn: one buffered turn — model → tools → model → answer
+    compact_context.rs  CompactContext: compaction as a use case of its own
+    testutil.rs    the fakes the use-case tests are written against
+
+  infrastructure/  Adapters, plus everything that touches the world.
+    adapters/      one file per port: session_repository, compaction_archive,
+                   model_gateway, tool_executor, message_codec, clock, progress.
+                   `Shutdown` has no file of its own — it is the second impl on
+                   `DispatchToolExecutor`, so eight ports live in seven files
+    tools/         tool implementations and `dispatch`
+    mcp/           MCP servers: config, client, manager, registry
+    llm.rs net.rs tokens.rs compaction.rs models.rs config.rs persona.rs
+    settings.rs skills.rs prompt.rs plan.rs memory.rs notify.rs journal.rs
+    session.rs
+
+  api/             Presentation + the composition root. The only crate that
+                   knows every concrete adapter.
+    composition.rs `UseCases::compose` — wires the eight ports exactly once
+    main.rs        clap CLI, theme/glyph configuration
+    cli.rs mcp_cli.rs
+    agent/         the streaming worker (see below)
+    tui/           ratatui front end (see below)
+```
+
+**Why `api` is a lib *and* a bin:** `composition.rs` is `pub` in `src/lib.rs`.
+In a bin-only crate an uncalled `pub` module is dead code by construction, and
+`cargo check` says so in as many words. The library target makes the root a real
+surface that tests and future callers can reach.
+
+### Module map
+
+Grouped by responsibility; the owning crate is named in each header.
+
+```
+
+  ── configuration [infrastructure] ─────────────────────────────────────────────────────────
   config.rs        Config: CLI+env merge, tilde expansion, dir setup, models.yaml
                    application at startup and at runtime. ArgSources records which
                    endpoint values the user actually typed (vs clap defaults)
@@ -145,7 +198,7 @@ src/
                    (created if missing), SKILL.md frontmatter parsing and
                    validation, name-collision rules, advertised() catalog
 
-  ── model transport ──────────────────────────────────────────────────────
+  ── model transport [infrastructure] ──────────────────────────────────────────────────────
   llm.rs           LlmClient: registers the single local OpenAI-compatible
                    scoville provider, folds its stream events, ```tool block
                    extraction, visible_reply(), fetch_context_window(), cancel
@@ -160,7 +213,7 @@ src/
                    10-section anchored summary with sticky carry-forward, archive
                    first, journal, graceful fallback
 
-  ── prompt & persistence ─────────────────────────────────────────────────
+  ── prompt & persistence [infrastructure] ─────────────────────────────────────────────────
   prompt.rs        system_prompt(&Persona): identity reinforcement + tool rules
   plan.rs          Planning mode: PLAN.md parser, progress math, <plan_reminder>
   memory.rs        Durable facts + episodes from memory.jsonl for prompt injection
@@ -169,7 +222,7 @@ src/
   journal.rs       ~/.ravyra/journal.md — the one durable artifact that is Ravyra's
   session.rs       Append-only JSONL transcripts scoped by working directory
 
-  ── agent loop ───────────────────────────────────────────────────────────
+  ── agent loop [api] ───────────────────────────────────────────────────────────
   agent/
     mod.rs         WorkerCommand enum, run(): internet setup → one-shot | TUI
     worker.rs      The interactive worker: command handling, worker state
@@ -186,7 +239,7 @@ src/
     summarize.rs   Short human-readable tool result descriptions
     testutil.rs    Test helpers shared by the agent submodules
 
-  ── MCP servers ──────────────────────────────────────────────────────────
+  ── MCP servers [infrastructure, cli in api] ──────────────────────────────────────────────────────────
   mcp/
     mod.rs         mcp::McpConfig / McpManager / McpAction re-exports
     config.rs      mcp.yaml launch recipes: name, command, args, env, enabled
@@ -198,7 +251,7 @@ src/
                    and tools::tool_schemas
     cli.rs         `ravyra mcp list|install|remove|enable|disable`
 
-  ── tools ────────────────────────────────────────────────────────────────
+  ── tools [infrastructure] ────────────────────────────────────────────────────────────────
   tools/
     mod.rs         dispatch() match, ToolContext, tool_schemas(), gutter and
                    truncation helpers, the remember tool
@@ -212,7 +265,7 @@ src/
     draw_picture/  persistent RGBA raster studio + undo + palette + font
     sound/         additive synthesis → WAV, mix, sequence
 
-  ── TUI ──────────────────────────────────────────────────────────────────
+  ── TUI [api] ──────────────────────────────────────────────────────────────────
   tui/
     mod.rs         run_tui(): panic hook → setup → onboarding → loop → restore
     terminal.rs    alternate screen, raw mode, capture, panic hook
@@ -272,7 +325,7 @@ Run the recount command above before quoting a number.
 - Tool results are injected as `role: "user"` messages prefixed `TOOL_RESULT:`.
 - Tool failures become JSON `{"ok": false, "error": "..."}` — the loop must never
   abort on a failed tool.
-- Adding a tool = implementation in its own `src/tools/<name>.rs` + match arm in
+- Adding a tool = implementation in its own `crates/infrastructure/src/tools/<name>.rs` + match arm in
   `tools::dispatch` + entry in `tools::tool_schemas` (injected into the system
   prompt) + a rule in `prompt.rs` if the behavior needs explaining. Follow the
   Tool Ergonomics section below.
@@ -308,7 +361,7 @@ share the same circuit. Its submodules: `tor.rs` (the shared client),
 
 ## Configuration
 
-Everything resolves in `src/main.rs` (clap) → `src/config.rs` (`Config`).
+Everything resolves in `crates/api/src/main.rs` (clap) → `crates/infrastructure/src/config.rs` (`Config`).
 
 | Flag / env | Default | Meaning |
 |---|---|---|
@@ -496,13 +549,13 @@ the one command you reach for when something is already broken.
 
 ## Tool ergonomics (core-tool design rules)
 
-The tool layer implements these contracts; when touching `src/tools/`, keep the
-contracts and their rationales intact. **The model is the user**: a fast,
-literal-minded newcomer that reads every error verbatim and forgets nothing in
-its context. A tool is *effortless* when (i) the agent can infer correct usage
-from description+schema alone, (ii) successes return exactly the information
-needed to decide the next action and no more, and (iii) failures carry the
-remedy, so recovery takes one step.
+The tool layer implements these contracts; when touching
+`crates/infrastructure/src/tools/`, keep the contracts and their rationales
+intact. **The model is the user**: a fast, literal-minded newcomer that reads
+every error verbatim and forgets nothing in its context. A tool is *effortless*
+when (i) the agent can infer correct usage from description+schema alone,
+(ii) successes return exactly the information needed to decide the next action
+and no more, and (iii) failures carry the remedy, so recovery takes one step.
 
 ### The eight principles
 
