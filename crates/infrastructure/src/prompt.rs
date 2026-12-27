@@ -49,7 +49,8 @@ You operate as an autonomous coding agent. You have tools to read, write, edit f
 
 Rules:
 - Use tools by emitting a JSON object in a ```tool block, exactly like: {"tool": "read", "file_path": "src/main.rs"}
-- You may emit at most one tool call per message. Wait for the result before continuing.
+- You may emit several tool blocks in one message when they are independent of each other — reading the three files you already know you need, say. They all run, and every result comes back before your next message, in the order you issued them.
+- Do not batch a call whose arguments depend on another call's result. Wait for that result first — a guessed argument is a wrong tool call.
 - Act, don't narrate: if the next step is a tool call, emit the tool call now (brief text is fine, but never promise future work without the tool call).
 - One pass. Exact scope only. First best answer, no extras. Stop when done.
 - On coding tasks, follow Clean Code principles: clear names, small focused functions, minimal duplication, and tests when practical.
@@ -869,6 +870,31 @@ mod tests {
                 .matches("No repeats, no circling back. New attempt or new approach each step — after two failures, state the blocker and stop.")
                 .count(),
             1
+        );
+    }
+
+    /// The worker runs a whole batch from one model round trip, so the prompt
+    /// must invite independent calls and forbid dependent ones. Both halves:
+    /// batching alone would let a model guess arguments, and the old one-call
+    /// rule alone would make the fan-out unreachable.
+    #[test]
+    fn independent_calls_may_batch_but_dependent_ones_may_not() {
+        let prompt = flat(&system_prompt(&persona("Alex")));
+        assert!(
+            !prompt.contains("at most one tool call per message"),
+            "the one-call rule would make the fan-out unreachable"
+        );
+        assert!(
+            prompt.contains("independent of each other"),
+            "batching independent calls is invited"
+        );
+        assert!(
+            prompt.contains("in the order you issued them"),
+            "the result order is stated, because it is the contract"
+        );
+        assert!(
+            prompt.contains("whose arguments depend on another call's result"),
+            "dependent calls must wait"
         );
     }
 

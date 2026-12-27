@@ -8,8 +8,8 @@
 pub mod bash;
 pub mod context;
 pub mod draw_picture;
-pub mod fanout;
 pub mod edit;
+pub mod fanout;
 pub mod internet;
 pub mod jobs;
 pub mod read;
@@ -366,7 +366,9 @@ impl ToolContext {
 
     /// True when a `read` call succeeded on this path during this session.
     pub fn has_read(&self, path: &Path) -> bool {
-        self.reads.read().is_ok_and(|r| r.contains_key(&canonical_or_self(path)))
+        self.reads
+            .read()
+            .is_ok_and(|r| r.contains_key(&canonical_or_self(path)))
     }
 
     /// Compare the bytes about to be mutated against what was read.
@@ -375,7 +377,11 @@ impl ToolContext {
     /// exactly those bytes: checking before the read would leave a window in
     /// which the file changes between the check and the mutation.
     pub fn read_state(&self, path: &Path, current: &[u8]) -> ReadState {
-        let stamp = self.reads.read().ok().and_then(|r| r.get(&canonical_or_self(path)).copied());
+        let stamp = self
+            .reads
+            .read()
+            .ok()
+            .and_then(|r| r.get(&canonical_or_self(path)).copied());
         match stamp {
             None => ReadState::Unread,
             Some(stamp) if stamp == ReadStamp::of(current) => ReadState::Matches,

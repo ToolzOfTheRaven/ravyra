@@ -63,6 +63,12 @@ pub struct LlmClient {
 pub struct AssistantTurn {
     pub content: String,
     pub tool_call: Option<Value>,
+    /// Every tool call this turn carried, in issue order.
+    ///
+    /// `tool_call` is the first of these, kept for callers that only ever
+    /// handle one. The fan-out path reads this field instead, so a turn that
+    /// batched several read-only calls is not silently truncated to its first.
+    pub tool_calls: Vec<Value>,
     /// The server's own count of prompt tokens for the request that produced
     /// this turn, when it reported one (`None` for servers that omit `usage`).
     ///
@@ -390,8 +396,10 @@ impl LlmClient {
             crate::notify::note(warning);
         }
 
+        let tool_calls = extract_tool_calls(&full);
         Ok(AssistantTurn {
-            tool_call: extract_tool_call(&full),
+            tool_call: tool_calls.first().cloned(),
+            tool_calls,
             content: full,
             prompt_tokens,
             usage,
@@ -1193,11 +1201,24 @@ pub fn extract_tool_calls(content: &str) -> Vec<Value> {
             calls.push(value);
         }
     }
-    if calls.is_empty()
-        && let Some(v) =
-            extract_tag_tool_call(content).or_else(|| extract_wrapper_tool_call(content))
-    {
-        calls.push(v);
+    // Tag and wrapper styles are fallbacks for models that do not use fences.
+    // Both scan every block: a model that emits two of them in one message
+    // means two calls, and taking only the first silently drops work it asked
+    // for — which is exactly what a batch is made of.
+    if calls.is_empty() {
+        let mut fallback = extract_tag_tool_calls(content);
+        if fallback.is_empty() {
+            fallback = extract_wrapper_tool_calls(content);
+        }
+        // Same rule the fence scan uses: a batch of tag blocks may quote an
+        // example before the real call, and an example naming a tool that does
+        // not exist is prose. Drop those when a real one is present — but keep
+        // every block when nothing is known, so an unknown name still dispatches
+        // and reports itself rather than vanishing without a word.
+        if fallback.iter().any(is_tool_call) {
+            fallback.retain(is_tool_call);
+        }
+        calls.extend(fallback);
     }
     calls
 }
@@ -1353,32 +1374,43 @@ fn escape_replacement(c: char) -> String {
 /// is still recoverable. Two body shapes are understood: `<parameter=key>`
 /// pairs and a raw JSON object (some templates wrap the JSON in a generic
 /// `<function=tool>` tag, in which case the object's own `tool` name wins).
-fn extract_tag_tool_call(content: &str) -> Option<Value> {
-    let start = content.find(TAG_OPEN)?;
-    let after_marker = &content[start + TAG_OPEN.len()..];
-    let name_end = after_marker.find('>')?;
-    let name = after_marker[..name_end].trim();
-    if name.is_empty() {
-        return None;
-    }
-    let after_name = &after_marker[name_end + 1..];
-    let close = after_name.find(TAG_CLOSE)?;
-    let inner = &after_name[..close];
-    if inner.contains(PARAM_OPEN) {
-        return Some(call_from_tag_parameters(name, inner));
-    }
-    // Raw-JSON body: the object may carry the real tool name itself.
-    if let Some(object) = json_object_in(inner)
-        && let Some(mut value) = parse_lenient_json(object)
-    {
-        if value.get("tool").and_then(Value::as_str).is_none() {
-            value["tool"] = json!(name);
+fn extract_tag_tool_calls(content: &str) -> Vec<Value> {
+    let mut calls = Vec::new();
+    let mut from = 0usize;
+    while let Some(found) = content[from..].find(TAG_OPEN) {
+        let after_marker = from + found + TAG_OPEN.len();
+        let Some(name_end) = content[after_marker..].find('>') else {
+            break;
+        };
+        let name = content[after_marker..after_marker + name_end].trim();
+        let after_name = after_marker + name_end + 1;
+        let Some(close) = content[after_name..].find(TAG_CLOSE) else {
+            break;
+        };
+        let inner = &content[after_name..after_name + close];
+        from = after_name + close + TAG_CLOSE.len();
+        if name.is_empty() {
+            continue;
         }
-        return Some(value);
+        if inner.contains(PARAM_OPEN) {
+            calls.push(call_from_tag_parameters(name, inner));
+            continue;
+        }
+        // Raw-JSON body: the object may carry the real tool name itself.
+        if let Some(object) = json_object_in(inner)
+            && let Some(mut value) = parse_lenient_json(object)
+        {
+            if value.get("tool").and_then(Value::as_str).is_none() {
+                value["tool"] = json!(name);
+            }
+            calls.push(value);
+            continue;
+        }
+        // Neither body style parseable: the name alone still dispatches, so the
+        // tool itself reports the missing arguments (errors are prompts).
+        calls.push(json!({"tool": name}));
     }
-    // Neither body style parseable: the name alone still dispatches, so the
-    // tool itself reports the missing arguments (errors are prompts).
-    Some(json!({"tool": name}))
+    calls
 }
 
 /// Assemble the tool-call JSON from a `<parameter=key>value</parameter>`
@@ -1404,16 +1436,30 @@ fn call_from_tag_parameters(name: &str, inner: &str) -> Value {
 
 /// Parse a `<tool_call>{…}  wrapper whose body is a raw JSON object
 /// (no inner `<function=` tag — that shape is handled by
-/// [`extract_tag_tool_call`], which runs first). Fail-closed: a body without
-/// a parseable object carrying a `tool` name yields `None`.
-fn extract_wrapper_tool_call(content: &str) -> Option<Value> {
-    let start = content.find(WRAPPER_OPEN)?;
-    let after_open = &content[start + WRAPPER_OPEN.len()..];
-    let end = after_open.find(WRAPPER_CLOSE)?;
-    let object = json_object_in(after_open[..end].trim())?;
-    let value = parse_lenient_json(object)?;
-    value.get("tool").and_then(Value::as_str)?;
-    Some(value)
+/// [`extract_tag_tool_calls`], which runs first). Fail-closed: a body without
+/// a parseable object carrying a `tool` name is skipped.
+fn extract_wrapper_tool_calls(content: &str) -> Vec<Value> {
+    let mut calls = Vec::new();
+    let mut from = 0usize;
+    while let Some(found) = content[from..].find(WRAPPER_OPEN) {
+        let after_open = from + found + WRAPPER_OPEN.len();
+        let Some(end) = content[after_open..].find(WRAPPER_CLOSE) else {
+            break;
+        };
+        let body = &content[after_open..after_open + end];
+        from = after_open + end + WRAPPER_CLOSE.len();
+        let Some(object) = json_object_in(body.trim()) else {
+            continue;
+        };
+        let Some(value) = parse_lenient_json(object) else {
+            continue;
+        };
+        // Fail-closed on the name, exactly as the single-block reader was.
+        if value.get("tool").and_then(Value::as_str).is_some() {
+            calls.push(value);
+        }
+    }
+    calls
 }
 
 /// Byte offsets `(start, end_inclusive)` of the first balanced `{…}` JSON
@@ -1458,11 +1504,12 @@ fn json_object_in(text: &str) -> Option<&str> {
 mod tests {
     use super::MAX_REDIRECTS;
     use super::{
-        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN, close_reasoning, extract_tool_call, extract_tool_calls,
-        finish_reason_warning, has_tool_block, human_size, json_object_in, message_from_value,
-        open_reasoning, parse_model_supports_images, pick_catalog_model, rejected_tool_call_reason,
-        salvage_live_tool_call, sorted_catalog, split_tool_block, text_without_tool_call,
-        thinking_content, tool_args_summary_of, unparsable_tool_block_reason,
+        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN, close_reasoning, extract_tool_call,
+        extract_tool_calls, finish_reason_warning, has_tool_block, human_size, json_object_in,
+        message_from_value, open_reasoning, parse_model_supports_images, pick_catalog_model,
+        rejected_tool_call_reason, salvage_live_tool_call, sorted_catalog, split_tool_block,
+        text_without_tool_call, thinking_content, tool_args_summary_of,
+        unparsable_tool_block_reason,
     };
     use scoville::types::ModelInfo;
     use serde_json::json;
@@ -1719,6 +1766,51 @@ mod tests {
         let content = "<function=bash><parameter=command</parameter>x</function>";
         let call = extract_tool_call(content).expect("name + close tag are enough");
         assert_eq!(call["tool"], "bash");
+    }
+
+    /// A batch in tag style: two blocks in one message mean two calls. Taking
+    /// only the first silently drops work the model asked for.
+    #[test]
+    fn it_collects_every_tag_style_block_in_order() {
+        let content = "<function=bash><parameter=command>a</parameter></function>\
+                       <function=bash><parameter=command>b</parameter></function>";
+        let calls = extract_tool_calls(content);
+        assert_eq!(calls.len(), 2, "both tag blocks are calls: {calls:?}");
+        assert_eq!(calls[0]["command"].as_str(), Some("a"));
+        assert_eq!(calls[1]["command"].as_str(), Some("b"));
+    }
+
+    /// The same rule the fence scan uses: an example quoting a tool that does
+    /// not exist is prose, and must not run beside the real call.
+    #[test]
+    fn a_quoted_example_in_tag_style_does_not_join_the_batch() {
+        let content = "Example: <function=nope><parameter=x>1</parameter></function>\
+                       Real: <function=bash><parameter=command>ls</parameter></function>";
+        let calls = extract_tool_calls(content);
+        assert_eq!(calls.len(), 1, "only the real call: {calls:?}");
+        assert_eq!(calls[0]["tool"].as_str(), Some("bash"));
+    }
+
+    /// But when nothing is known, every block survives: an unknown name still
+    /// dispatches and reports itself, rather than vanishing without a word.
+    #[test]
+    fn an_all_unknown_tag_batch_is_kept_so_it_reports_itself() {
+        let content = "<function=nope><parameter=x>1</parameter></function>\
+                       <function=also_nope><parameter=y>2</parameter></function>";
+        assert_eq!(extract_tool_calls(content).len(), 2);
+    }
+
+    #[test]
+    fn it_collects_every_wrapper_style_block_in_order() {
+        let content = format!(
+            "{0}{{\"tool\":\"read\",\"file_path\":\"a.txt\"}}{1}\
+             {0}{{\"tool\":\"read\",\"file_path\":\"b.txt\"}}{1}",
+            WRAPPER_OPEN, WRAPPER_CLOSE
+        );
+        let calls = extract_tool_calls(&content);
+        assert_eq!(calls.len(), 2, "both wrappers are calls: {calls:?}");
+        assert_eq!(calls[0]["file_path"].as_str(), Some("a.txt"));
+        assert_eq!(calls[1]["file_path"].as_str(), Some("b.txt"));
     }
 
     #[test]

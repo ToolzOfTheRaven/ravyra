@@ -28,6 +28,7 @@ use super::turn::{CompactionCheck, CompactionGate, compact_if_needed};
 use super::vision::{
     build_user_message, effective_user_text, tool_image_payload, tool_result_message,
 };
+use ravyra_infrastructure::tools::fanout;
 
 /// Shared state for one interactive worker lifetime.
 pub(crate) struct Worker {
@@ -476,7 +477,7 @@ impl Worker {
         let mut empty_visible_replies = 0usize;
         let mut tool_rounds = 0usize;
         let mut loop_guard = LoopGuard::default();
-        loop {
+        'turn: loop {
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
                 return Ok(());
@@ -565,7 +566,19 @@ impl Worker {
                 return Ok(());
             }
 
-            let Some(call) = turn.tool_call else {
+            let mut calls = turn.tool_calls.clone();
+            // A model emitting fifty tool blocks is misbehaving, and running
+            // fifty reads is not how you find that out. The overflow is named
+            // and dropped, so a runaway batch costs one turn instead of fifty.
+            let ceiling = fanout::MAX_BATCH;
+            if calls.len() > ceiling {
+                let _ = self.events.send(UiEvent::Note(format!(
+                    "this turn carried {} tool calls; running the first {ceiling}",
+                    calls.len()
+                )));
+                calls.truncate(ceiling);
+            }
+            if calls.is_empty() {
                 // If a tool block was present but unparsable, ask the model to
                 // resend a valid tool call instead of silently dropping the turn.
                 if ravyra_infrastructure::llm::has_tool_block(&turn.content) && tool_rounds < 200 {
@@ -653,7 +666,7 @@ impl Worker {
                     content: ravyra_infrastructure::llm::text_without_tool_call(&turn.content),
                 });
                 return Ok(());
-            };
+            }
             unparsable_tool_calls = 0;
             empty_visible_replies = 0;
             tool_rounds += 1;
@@ -665,120 +678,158 @@ impl Worker {
                 .trim()
                 .to_string();
             self.session.push("assistant", &stored_turn)?;
-            let id = self.next_tool_id;
-            self.next_tool_id += 1;
-            let tool = call["tool"].as_str().unwrap_or("?").to_string();
-            let summary = describe_tool(&call);
-            let _ = self.events.send(UiEvent::ToolStart {
-                id,
-                tool: tool.clone(),
-                summary: summary.clone(),
-            });
 
-            let _ = self.events.send(UiEvent::ToolRunning { id });
-            // Esc that landed while the model was still streaming: stop at a
-            // clean boundary instead of executing one more mutation nobody
-            // asked for. The result is still recorded, so the transcript stays
-            // consistent and the session resumes cleanly with a new message.
-            //
-            // Pre-mutation content is captured inside the `else`, so a turn
-            // that is already cancelled costs no disk read: nothing will run,
-            // so no diff preview can be shown.
-            let (result, pre_content) = if self.cancel.load(Ordering::Relaxed) {
-                (
-                    Err(anyhow::anyhow!(
-                        "interrupted by Esc before `{tool}` ran — nothing was changed"
-                    )),
-                    None,
-                )
-            } else {
-                // Captured BEFORE the tool runs, so the diff shows real old/new
-                // instead of post-write garbage. Only `write` needs it: an `edit`
-                // diff is built from `old_string`/`new_string` in the call itself,
-                // so reading the file first was pure waste.
-                let pre_content = (tool == "write")
-                    .then(|| pre_edit_content(&self.tools, &call))
-                    .flatten();
-                (tools::dispatch(&mut self.tools, &call).await, pre_content)
-            };
+            // The whitelisted read-only calls run at once; everything else waits
+            // its turn. Split up front and walk the batch in issue order, so every
+            // result stays under the call that asked for it — an out-of-order set
+            // makes the model lose the thread, which costs more than the
+            // parallelism saves.
+            let fanned_out: Vec<Value> = calls
+                .iter()
+                .filter(|call| fanout::is_parallel_safe(call))
+                .cloned()
+                .collect();
+            let mut answered = fanout::run_safe(&self.tools, &fanned_out).await.into_iter();
 
-            let (ok, output) = match &result {
-                Ok(value) => (
-                    value["ok"].as_bool().unwrap_or(true),
-                    summarize_result(value),
-                ),
-                Err(error) => (false, error.to_string()),
-            };
-            // `diff.rs` hands back a neutral `EditPreview`; the UI type is
-            // chosen here, at the event boundary, so the agent layer never
-            // depends on `tui::app`.
-            let diff = result
-                .as_ref()
-                .ok()
-                .and_then(|_| build_preview(&call, pre_content))
-                .map(|preview| ToolDiff {
-                    path: preview.path,
-                    old: preview.old,
-                    new: preview.new,
+            // Every call this turn carried, in issue order.
+            for call in calls {
+                let id = self.next_tool_id;
+                self.next_tool_id += 1;
+                let tool = call["tool"].as_str().unwrap_or("?").to_string();
+                let summary = describe_tool(&call);
+                let _ = self.events.send(UiEvent::ToolStart {
+                    id,
+                    tool: tool.clone(),
+                    summary: summary.clone(),
                 });
-            // Extract the inline-display payload BEFORE the model message
-            // consumes the base64 `image` key below.
-            let image = result
-                .as_ref()
-                .ok()
-                .and_then(|value| tool_image_payload(&tool, value));
-            let _ = self.events.send(UiEvent::ToolOutput {
-                id,
-                output: if ok {
-                    format_tool_result_text(&tool, &call, &output)
+
+                let _ = self.events.send(UiEvent::ToolRunning { id });
+                // Esc that landed while the model was still streaming: stop at a
+                // clean boundary instead of executing one more mutation nobody
+                // asked for. The result is still recorded, so the transcript stays
+                // consistent and the session resumes cleanly with a new message.
+                //
+                // Pre-mutation content is captured inside the `else`, so a turn
+                // that is already cancelled costs no disk read: nothing will run,
+                // so no diff preview can be shown.
+                let (result, pre_content) = if self.cancel.load(Ordering::Relaxed) {
+                    (
+                        Err(anyhow::anyhow!(
+                            "interrupted by Esc before `{tool}` ran — nothing was changed"
+                        )),
+                        None,
+                    )
                 } else {
-                    output
-                },
-                ok,
-                diff,
-                image,
-            });
-            // A durable store just changed, so the Recall section can move now
-            // instead of waiting for the next turn boundary. Only on success: a
-            // failed `remember` stored nothing.
-            if ok && wrote_durable_store(&tool, &call) {
-                let _ = self.events.send(UiEvent::RecallChanged);
-            }
+                    // Captured BEFORE the tool runs, so the diff shows real old/new
+                    // instead of post-write garbage. Only `write` needs it: an `edit`
+                    // diff is built from `old_string`/`new_string` in the call itself,
+                    // so reading the file first was pure waste.
+                    let pre_content = (tool == "write")
+                        .then(|| pre_edit_content(&self.tools, &call))
+                        .flatten();
+                    // A whitelisted call was already answered by the fan-out above,
+                    // which is the only reason it could run beside its siblings: it
+                    // needs `&ToolContext`, not `&mut`. Everything else goes one at a
+                    // time, because `dispatch` takes `&mut` and two of them cannot
+                    // share one context.
+                    let result = if fanout::is_parallel_safe(&call) {
+                        // Both sides filter on the same predicate over the same
+                        // batch, so this cannot run dry. It answers rather than
+                        // panicking anyway: a drifted invariant should cost one
+                        // bad tool result, not the session Mike is talking in.
+                        answered.next().unwrap_or_else(|| {
+                            Err(anyhow::anyhow!(
+                                "internal: fan-out ran out of results for `{tool}` — the \
+                                 parallel-safe filter and the fan-out batch disagree"
+                            ))
+                        })
+                    } else {
+                        tools::dispatch(&mut self.tools, &call).await
+                    };
+                    (result, pre_content)
+                };
 
-            let result_json =
-                result.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
-            self.session.push_message(tool_result_message(
-                result_json.clone(),
-                self.tools.config.model_supports_images,
-            ))?;
-
-            // Loop protection runs on the completed call: identical arguments
-            // are fine when the result changes (polls, edits, re-reads). Only
-            // unchanged results count as no-progress repetition.
-            match loop_guard.check(&call, &result_json) {
-                LoopVerdict::Ok => {}
-                LoopVerdict::Warn(note) => {
-                    let _ = self.events.send(UiEvent::Note(note.clone()));
-                    self.session.push_message(json!({
-                        "role": "user",
-                        "content": note
-                    }))?;
-                    continue;
+                let (ok, output) = match &result {
+                    Ok(value) => (
+                        value["ok"].as_bool().unwrap_or(true),
+                        summarize_result(value),
+                    ),
+                    Err(error) => (false, error.to_string()),
+                };
+                // `diff.rs` hands back a neutral `EditPreview`; the UI type is
+                // chosen here, at the event boundary, so the agent layer never
+                // depends on `tui::app`.
+                let diff = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|_| build_preview(&call, pre_content))
+                    .map(|preview| ToolDiff {
+                        path: preview.path,
+                        old: preview.old,
+                        new: preview.new,
+                    });
+                // Extract the inline-display payload BEFORE the model message
+                // consumes the base64 `image` key below.
+                let image = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|value| tool_image_payload(&tool, value));
+                let _ = self.events.send(UiEvent::ToolOutput {
+                    id,
+                    output: if ok {
+                        format_tool_result_text(&tool, &call, &output)
+                    } else {
+                        output
+                    },
+                    ok,
+                    diff,
+                    image,
+                });
+                // A durable store just changed, so the Recall section can move now
+                // instead of waiting for the next turn boundary. Only on success: a
+                // failed `remember` stored nothing.
+                if ok && wrote_durable_store(&tool, &call) {
+                    let _ = self.events.send(UiEvent::RecallChanged);
                 }
-                LoopVerdict::Stop(msg) => {
-                    self.session.push_message(json!({
-                        "role": "user",
-                        "content": format!("SYSTEM_NOTE: {msg}")
-                    }))?;
-                    // The worker turns an Err into one UiEvent::Error and no
-                    // TurnDone, so the UI stays in its error state.
-                    return Err(anyhow::anyhow!(msg));
-                }
-            }
 
-            if self.cancel.load(Ordering::Relaxed) {
-                let _ = self.events.send(UiEvent::Cancelled);
-                return Ok(());
+                let result_json =
+                    result.unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
+                self.session.push_message(tool_result_message(
+                    result_json.clone(),
+                    self.tools.config.model_supports_images,
+                ))?;
+
+                // Loop protection runs on the completed call: identical arguments
+                // are fine when the result changes (polls, edits, re-reads). Only
+                // unchanged results count as no-progress repetition.
+                match loop_guard.check(&call, &result_json) {
+                    LoopVerdict::Ok => {}
+                    LoopVerdict::Warn(note) => {
+                        let _ = self.events.send(UiEvent::Note(note.clone()));
+                        self.session.push_message(json!({
+                            "role": "user",
+                            "content": note
+                        }))?;
+                        // Stop the rest of the batch: the note asks the model to
+                        // change course, so running its siblings would be doing work
+                        // it is already being told not to do.
+                        continue 'turn;
+                    }
+                    LoopVerdict::Stop(msg) => {
+                        self.session.push_message(json!({
+                            "role": "user",
+                            "content": format!("SYSTEM_NOTE: {msg}")
+                        }))?;
+                        // The worker turns an Err into one UiEvent::Error and no
+                        // TurnDone, so the UI stays in its error state.
+                        return Err(anyhow::anyhow!(msg));
+                    }
+                }
+
+                if self.cancel.load(Ordering::Relaxed) {
+                    let _ = self.events.send(UiEvent::Cancelled);
+                    return Ok(());
+                }
             }
 
             // A clean boundary: the tool result is recorded, the loop guard
@@ -1355,6 +1406,112 @@ mod tests {
             told |= matches!(event, UiEvent::Interjection { woven: true, .. });
         }
         assert!(told, "the TUI must hear that the message was woven in");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A server that answers with one tool block per path in a single message,
+    /// then prose.
+    ///
+    /// The claim under test is the round-trip count: a batch that costs two model
+    /// calls is not a batch. Bodies are recorded so the count is measured rather
+    /// than assumed.
+    async fn batch_then_answer_server(paths: &[&str]) -> (String, RecordedRequests) {
+        use tokio::io::AsyncWriteExt;
+
+        let blocks: String = paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "<tool_call>{{\"tool\": \"read\", \"file_path\": \"{path}\"}}</tool_call>\n"
+                )
+            })
+            .collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded: RecordedRequests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let serving = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            let mut round = 0;
+            loop {
+                let Ok((mut socket, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let body = drain_request(&mut socket).await;
+                serving.lock().unwrap().push(body);
+                let content = if round == 0 {
+                    blocks.clone()
+                } else {
+                    "done".to_string()
+                };
+                round += 1;
+                let payload = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    serde_json::json!({"choices": [{"delta": {"content": content}}]})
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                    payload.len()
+                );
+                if socket.write_all(head.as_bytes()).await.is_err()
+                    || socket.write_all(payload.as_bytes()).await.is_err()
+                {
+                    return;
+                }
+                let _ = socket.shutdown().await;
+                if round > 1 {
+                    return;
+                }
+            }
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    /// Two independent reads in one message cost one model round trip, and both
+    /// results come back in the order they were issued.
+    ///
+    /// The round-trip count is the whole claim: before the fan-out these two
+    /// reads cost two calls, because the prompt forbade emitting them together.
+    /// Three recorded bodies would mean the batch collapsed back to sequential.
+    #[tokio::test]
+    async fn a_batch_of_reads_costs_one_round_trip_and_returns_in_order() {
+        let (config, dir) = temp_config();
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&first, "alpha").unwrap();
+        std::fs::write(&second, "beta").unwrap();
+
+        let (base, recorded) =
+            batch_then_answer_server(&[first.to_str().unwrap(), second.to_str().unwrap()]).await;
+        let mut config = config;
+        config.base_url = base;
+        config.model = "stub-model".to_string();
+
+        let (events, _received) = mpsc::unbounded_channel();
+        let mut worker = stub_worker(config, events);
+        worker.run_turn("read both").await.unwrap();
+
+        let bodies = recorded.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            2,
+            "one batched round trip plus the answer — not one call per read"
+        );
+        drop(bodies);
+
+        // Order is the other half: an out-of-order result set makes the model
+        // lose the thread, which costs more than the parallelism saves.
+        let results: Vec<String> = worker
+            .session
+            .messages
+            .iter()
+            .filter_map(|m| m["content"].as_str().map(str::to_string))
+            .filter(|content| content.starts_with("TOOL_RESULT:"))
+            .collect();
+        assert_eq!(results.len(), 2, "both reads answered: {results:?}");
+        assert!(results[0].contains("alpha"), "{results:?}");
+        assert!(results[1].contains("beta"), "{results:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
