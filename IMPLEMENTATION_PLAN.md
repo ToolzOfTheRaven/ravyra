@@ -305,6 +305,13 @@ restructure. The worker parses N tool blocks, runs the whitelisted ones with
 out-of-order result set makes the model lose the thread), and falls back to
 sequential for anything else.
 
+**Correction, found while implementing.** The worker cannot parse N tool
+blocks, because `Turn.tool_call` is an `Option<Value>` — `extract_tool_call`
+returns exactly one call per turn. Stage 1 therefore also needs an
+`extract_tool_calls` (plural) in the LLM layer and a `tool_calls` field on
+`Turn`. That is a change to the layer that owns parsing, not just to the worker
+loop, which makes stage 1 closer to L than M.
+
 This captures most of the win: "read three files I know I need" is the actual
 common case, and it's now one round trip.
 
