@@ -8,7 +8,7 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-1.88%2B_edition_2024-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-1055_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Tests](https://img.shields.io/badge/tests-1118_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Platforms](https://img.shields.io/badge/releases-linux_x86__64_and_aarch64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
 [![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
 [![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
@@ -174,7 +174,7 @@ Point it at any OpenAI-compatible server on loopback:
 
 ## 🧰 the tools
 
-Eleven dispatch arms. The model emits them as **text**, not native
+Twelve dispatch arms. The model emits them as **text**, not native
 function-calling:
 
 ```tool {"tool": "edit", "file_path": "crates/domain/src/ports.rs", "old_string": "…"}
@@ -187,12 +187,18 @@ function-calling:
 | ✂️ | `edit` | exact string match, fail-closed on ambiguity, returns the edited region |
 | 💻 | `bash` | persistent cwd, combined bounded output, background jobs |
 | ⚙️ | `jobs` | list / poll / kill / prune background jobs |
-| 🧠 | `remember` | durable facts into `~/.ravyra/memory.jsonl` |
-| 📓 | `journal` | Ravyra's own journal — the one durable thing that is *hers* |
+| 🧠 | `remember` | durable facts into `~/.ravyra/memory.jsonl`, namespaced by project, with ranked `recall` |
+| 📓 | `journal` | Ravyra's own journal — hers, or the project's |
+| 📊 | `context` | her own budget: tokens used, window size, what compaction dropped |
 | 🧅 | `internet` | search / fetch / download / video, all through embedded Tor |
 | 🎨 | `draw_picture` | a persistent RGBA raster studio, 47 actions, undo, palettes |
 | 🔔 | `sound` | additive synthesis → WAV, plus `mix`, `sequence` and a cochleagram `analyze` |
 | 👁️ | `view_image` | show an image to the model — only advertised to vision models |
+
+Independent calls in one message run **concurrently** — `read` and `view_image`
+are whitelisted, everything else stays sequential, and results always come back
+in the order they were issued. `bash` is deliberately not whitelisted: it owns
+the working directory, so two of them racing would make `pwd` a lie.
 
 Every one of them is built to the same contract, and the contract is the point:
 
@@ -485,7 +491,7 @@ screen. Between them: **two `mpsc` channels, nothing else.**
 ┌──────────────────┐ ┌── tools ──────────────────────────────┐
 │ local LLM        │ │ files   bash   jobs                   │
 │ loopback only    │ │ internet (Tor)   picture              │
-└──────────────────┘ │ sound   remember   journal            │
+└──────────────────┘ │ sound   remember   journal   context  │
                      └───────────────────────────────────────┘
                                │
                      ┌─────────▼────────────────────────────┐
@@ -507,7 +513,7 @@ Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
 
 ```sh
 cargo build            # debug
-cargo test             # 1055 inline unit tests
+cargo test --release   # 1118 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
@@ -520,12 +526,17 @@ Tests live inline in the modules they cover; `#[tokio::test]` for async code.
 Eight are `#[ignore]`d because they need a live inference server, a real Tor
 bootstrap, or they write files into `target/` for manual listening.
 
+Use `cargo test --release`. Where the environment sets a hard `ulimit -f`, the
+*debug* test binary exceeds the cap and the linker is killed with `SIGXFSZ` —
+it reads like a compiler crash but is not one. Turning debug info off does not
+help; the release binary is small enough to link in place.
+
 ```sh
-find crates -name '*.rs' | xargs wc -l | tail -1   # ~63,950 lines
+find crates -name '*.rs' | xargs wc -l | tail -1   # ~66,320 lines
 ```
 
-The split is roughly `infrastructure` 36k · `api` 22.6k · `domain` 3.1k ·
-`application` 2.2k. The two inner crates stay small on purpose — 58k lines of
+The split is roughly `infrastructure` 37.7k · `api` 23.2k · `domain` 3.1k ·
+`application` 2.2k. The two inner crates stay small on purpose — 61k lines of
 adapters and presentation should not be the only place the rules can be read.
 
 There is no CI. `cargo fmt --check`, `cargo clippy --all --all-targets -- -D

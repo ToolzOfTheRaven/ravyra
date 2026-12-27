@@ -41,7 +41,7 @@ is still a requirement rather than a preference; nothing enforces it for you.
 `rust-toolchain.toml` pins the toolchain and pulls in `rustfmt` and `clippy`.
 There is still no lint *config* file — clippy runs on defaults with `-D warnings`.
 Tests live inline in the modules they cover
-(`mod tests`); `#[tokio::test]` for async code. 973
+(`mod tests`); `#[tokio::test]` for async code. 1118
 tests pass, and eight are `#[ignore]`d because they need things a plain
 `cargo test` must not assume: a running local inference server (`llm.rs`), a real
 Tor bootstrap (three in `tools/internet/`), three that render audio for manual
@@ -64,7 +64,7 @@ types.
 Numbers in this file drift. Recount instead of trusting them:
 
 ```sh
-find src -name '*.rs' | xargs wc -l | tail -1     # lines of Rust
+find crates -name '*.rs' | xargs wc -l | tail -1  # lines of Rust
 cargo test 2>&1 | grep '^test result'             # passed / ignored
 ```
 
@@ -318,10 +318,26 @@ Run the recount command above before quoting a number.
 ### Tool protocol (read before changing `agent/` or `llm.rs`)
 
 - Tools are **not** OpenAI native function-calling. The model emits tool calls
-  as text: ```tool {"tool": "...", ...}``` JSON blocks; `llm.rs` extracts the
-  first one and `agent/` strips it from visible text.
-- Exactly **one tool call per assistant message** is supported (enforced by the
-  system prompt; the parser takes the first block only).
+  as text: ```tool {"tool": "...", ...}``` JSON blocks; `llm.rs` extracts
+  **every** block in the message and `agent/` strips them from visible text.
+- A message may carry **several** tool calls. Independent ones run concurrently
+  through `tools::fanout`; results are always pushed back **in issue order**,
+  because an out-of-order result set makes the model lose the thread, which costs
+  more than the parallelism saves.
+- `fanout::PARALLEL_SAFE` is the whitelist (`read`, `view_image`) — tools that
+  take `&ToolContext` and touch no persistent session state. `bash` is excluded
+  on purpose: it owns the session's working directory, so two of them racing
+  would make `pwd` a lie. `fanout::is_parallel_safe` is the single definition;
+  anything not whitelisted runs sequentially, and a mixed batch is *split*, not
+  guessed at.
+- `fanout::MAX_BATCH = 8` caps one turn. Overflow is dropped with a note rather
+  than executed, so a model emitting fifty blocks costs one turn, not fifty.
+- **There is no dependency DAG, and that is a measurement, not an oversight.**
+  Stage 3 was built and declined: over 1272 assistant messages only 10 (0.8%)
+  carried more than one tool call, and those batches are flat — 2s and 3s, one 6.
+  Flat is already optimal as one consecutive run, so a topological executor would
+  have no edges to schedule. The rationale lives in the `fanout.rs` module doc.
+  Revisit only if the batching rate rises *and* the batches grow edges.
 - Tool results are injected as `role: "user"` messages prefixed `TOOL_RESULT:`.
 - Tool failures become JSON `{"ok": false, "error": "..."}` — the loop must never
   abort on a failed tool.
@@ -330,10 +346,16 @@ Run the recount command above before quoting a number.
   prompt) + a rule in `prompt.rs` if the behavior needs explaining. Follow the
   Tool Ergonomics section below.
 
-Current tools (12 dispatch arms): `read`, `write`, `edit`, `bash`, `jobs`,
-`remember`, `journal`, `internet`, `draw_picture`, `sound`, `view_image`, plus
-one dynamic `mcp__` arm — `view_image` is only advertised to image-capable
-models, so the arm count and the advertised count differ on purpose.
+Current tools (12 named dispatch arms): `read`, `write`, `edit`, `bash`, `jobs`,
+`remember`, `journal`, `context`, `internet`, `draw_picture`, `sound`,
+`view_image`, plus one dynamic `mcp__` arm — `view_image` is only advertised to
+image-capable models, so the arm count and the advertised count differ on
+purpose.
+
+`context` lets the agent read its own budget: `context::ContextHandle` publishes
+a snapshot the worker refreshes each turn, and the tool reports tokens used,
+window size and what compaction has dropped. It is the only tool that takes no
+arguments at all.
 
 `mcp__` is the one dynamic tool family: `McpManager` starts enabled servers
 from `~/.ravyra/mcp.yaml` at boot, publishes their tools as
@@ -398,8 +420,9 @@ home dir and trims trailing `/` from `base_url`. Don't bypass it.
 | `models.yaml` | `models.rs` | endpoint, model, thinking, vision, token profile |
 | `mcp.yaml` | `mcp/config.rs` | installed MCP server launch recipes (command, args, env, enabled) |
 | `skills/<name>/SKILL.md` | `skills.rs` | one folder per skill; the folder is created on startup if missing |
-| `memory.jsonl` | `memory.rs` | append-only facts *and* episodes |
-| `journal.md` | `journal.rs` | Ravyra's own journal, injected at session start |
+| `memory.jsonl` | `memory.rs` | append-only facts *and* episodes, each namespaced by `scope` |
+| `journal.md` | `journal.rs` | the personal journal (`scope: mine`), injected at session start |
+| `projects/<slug>/journal.md` | `journal.rs` | the project journal (`scope: ours`), dies with the tree |
 | `sessions/*.jsonl` | `session.rs` | transcripts + `compaction_checkpoint` records |
 | `compaction-<ts>.jsonl` | `compaction.rs` | pre-compaction archive, one per compaction |
 | `compactions.jsonl` | `compaction.rs` | compaction journal |
@@ -715,14 +738,22 @@ aspirational items.
   padding all read it, and a differing value would misalign images against the
   text beside them. A test sweeps every panel width and fails if any
   conversation row puts a character in the cells inside the borders.
+- `widgets::chat_text_rect(area)` is the single source for the text box's
+  *origin*, and it is not the pane origin: the box is inset by the border **and**
+  `CHAT_INSET`, so it sits at `area.x + 2` / `area.y + 1` and its width is
+  `chat_inner_width = area.width - 4`. Mouse hit-testing and drag-select read
+  this rect; recomputing it as `width - 2` or `x + 1` copies the wrong text. This
+  bit once already — `mouse.rs` and `scroll.rs` both did it.
 
 ### 3. Mouse control
 - MUST enable mouse capture (SGR 1006 for coordinates beyond column 223). Wheel
   scrolls the transcript; wheel over the input pane pages editor history; wheel
   scrolls an open overlay instead of the transcript.
 - Click toggles tool cards; click-drag inside the conversation selects text,
-  highlights it and copies to the clipboard on release. Shift-held drags pass
-  through so native terminal selection keeps working.
+  highlights it and copies to the clipboard on release. Selection ranges are
+  measured against `chat_text_rect`, never the pane rect, and are half-open — a
+  drag end must be `end.col + 1` to be inclusive. Shift-held drags pass through
+  so native terminal selection keeps working.
 - MAY: hover tooltips for truncated paths (not implemented), click-to-open OSC 8
   hyperlinks (not implemented).
 
@@ -960,8 +991,16 @@ ANSI), **aider** (input editing, diffs).
   paths. A file changed by another process between read and edit is not detected.
 - **Memory is append-only JSONL** at `~/.ravyra/memory.jsonl` and holds two kinds
   of record: `{"fact": …}` and `{"kind":"episode", …}`. `remember` rejects
-  empty/overlong facts (max 500 chars). The most recent 20 are injected at
-  session start; there is no recall/search tool over older entries yet.
+  empty/overlong facts (max 500 chars). The most recent are injected at session
+  start, and `remember action=recall` searches the rest — ranked by token
+  overlap, not recency, since a scope filter alone reorders nothing useful.
+- **Facts are namespaced by `scope`.** A project namespace sees its own facts
+  plus every global one; entries written before scoping existed carry no `scope`
+  field and land in the global namespace, so no old fact ever disappears.
+- **The journal has two scopes.** `mine` is `~/.ravyra/journal.md` and follows
+  the user everywhere; `ours` is `~/.ravyra/projects/<slug>/journal.md` and is only
+  true of that codebase. An empty scope must not invent a directory — there is a
+  test for exactly that.
 - **The journal is optional by design.** `journal.rs` injects a token-capped
   excerpt of `~/.ravyra/journal.md` and the prompt says Ravyra may ignore it.
   Continuity should not become a leash — keep it that way.
@@ -990,17 +1029,20 @@ ANSI), **aider** (input editing, diffs).
 
 In rough priority order:
 
-1. Recall/search tool over stored memory (session-start injection is done).
-2. Session resume via CLI flag (`--session <path>`); the TUI `/sessions` picker
+1. Session resume via CLI flag (`--session <path>`); the TUI `/sessions` picker
    already resumes sessions scoped to the current workdir.
-3. Native OpenAI function-calling as a fallback when the model supports it.
-4. Structured search tools (`glob`/`grep`) with bounded, shaped output so `bash`
+2. Native OpenAI function-calling as a fallback when the model supports it.
+3. Structured search tools (`glob`/`grep`) with bounded, shaped output so `bash`
    stops being the search path.
-5. Tool-ergonomics telemetry: recovery rate, error-class histogram, post-edit
+4. Tool-ergonomics telemetry: recovery rate, error-class histogram, post-edit
    re-read rate, observation token share.
-6. Hover tooltips for tool cards / links (Design Spec §3 MAY).
-7. OSC 8 clickable paths (Design Spec §3 MAY).
-8. Broader agent-loop and compaction coverage against a live server.
+5. Hover tooltips for tool cards / links (Design Spec §3 MAY).
+6. OSC 8 clickable paths (Design Spec §3 MAY).
+7. Broader agent-loop and compaction coverage against a live server.
+
+Deliberately **not** on this list: a tool-call dependency DAG. Measured at 0.8%
+of messages batching, with flat batches — see the `fanout.rs` module doc for the
+number and the conditions that would reopen it.
 
 Done since the first draft of this file: Esc cancel with partial output kept,
 the gothic theme family + side-panel chrome, five selectable themes persisted in
@@ -1012,4 +1054,6 @@ workdir-scoped sessions + the `/sessions` resume picker, Kitty inline images,
 the `journal` tool, the `sound` tool (synthesis, mix, sequence, cochleagram
 analysis), the `internet` video action over a SOCKS relay, the `/doctor`
 probes, the inline test suite, MCP server integration (`ravyra mcp` + `/mcp`),
-and the layered compaction pipeline with the 10-section anchored summary.
+the layered compaction pipeline with the 10-section anchored summary, the
+`context` tool, namespaced memory with ranked `recall`, the two journal scopes,
+and read-only parallel tool fan-out.
