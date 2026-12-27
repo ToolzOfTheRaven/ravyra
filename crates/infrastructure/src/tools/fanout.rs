@@ -53,6 +53,11 @@ pub const PARALLEL_SAFE: &[&str] = &["read", "view_image"];
 pub const MAX_BATCH: usize = 8;
 
 /// True when a call may run alongside its siblings.
+///
+/// **The single definition of "safe".** `alone_reason` delegates here instead
+/// of testing `PARALLEL_SAFE` itself, so the plan that splits a batch and the
+/// filter in `run_safe` cannot come apart. Keep it that way: a whitelist with
+/// two implementations is a whitelist that will disagree on a Tuesday.
 pub fn is_parallel_safe(call: &Value) -> bool {
     PARALLEL_SAFE.contains(&call["tool"].as_str().unwrap_or(""))
 }
@@ -134,7 +139,10 @@ fn alone_reason(call: &Value) -> Option<Alone> {
     match call["tool"].as_str().unwrap_or("") {
         "bash" => Some(Alone::WorkingDirectory),
         "draw_picture" | "sound" => Some(Alone::PersistentState),
-        name if PARALLEL_SAFE.contains(&name) => None,
+        // One predicate decides what may run beside its siblings, so `plan()`
+        // and `run_safe()` cannot drift apart. They used to answer this
+        // question twice, which is how a whitelist quietly splits in two.
+        _ if is_parallel_safe(call) => None,
         _ => Some(Alone::ExclusiveContext),
     }
 }
@@ -145,6 +153,12 @@ fn alone_reason(call: &Value) -> Option<Alone> {
 /// so the caller can push them back where it issued them. Unsafe calls are not
 /// in the list at all — the caller runs those sequentially and keeps the
 /// ordering.
+///
+/// Callers hand this a group `plan` has already classified as concurrent-safe,
+/// so the whitelist filter below is **defence in depth, not the authority** —
+/// `plan` decides what runs together. It stays because both gates now derive
+/// from `is_parallel_safe` and so cannot disagree, and a wrong caller should
+/// cost a dropped result rather than a concurrent write.
 pub async fn run_safe(ctx: &ToolContext, calls: &[Value]) -> Vec<anyhow::Result<Value>> {
     let safe: Vec<&Value> = calls.iter().filter(|call| is_parallel_safe(call)).collect();
     // Every future borrows `ctx` immutably, which is the whole reason this set is
@@ -271,6 +285,43 @@ mod tests {
     #[test]
     fn an_empty_batch_has_no_runs() {
         assert!(plan(&[]).is_empty());
+    }
+
+    /// The invariant fix #1 rests on: one question, one answer.
+    ///
+    /// `plan` and `run_safe` both gate on safety. Before they shared a predicate
+    /// they could have parted company, and the failure would have surfaced three
+    /// layers up in the worker as a dropped result. This pins them together over
+    /// every tool the agent actually has, including the malformed ones.
+    #[test]
+    fn the_safe_predicate_and_the_plan_agree_on_every_tool() {
+        let names = [
+            "read",
+            "view_image",
+            "bash",
+            "draw_picture",
+            "sound",
+            "write",
+            "edit",
+            "internet",
+            "jobs",
+            "remember",
+            "journal",
+            "",
+        ];
+        for name in names {
+            let call = json!({"tool": name});
+            let group = plan(std::slice::from_ref(&call))
+                .into_iter()
+                .next()
+                .expect("a single call always plans one group");
+            assert_eq!(
+                is_parallel_safe(&call),
+                group.alone.is_none(),
+                "`{}` must be classified the same way by both gates",
+                if name.is_empty() { "<unnamed>" } else { name }
+            );
+        }
     }
 
     /// A malformed call must not be treated as safe.
