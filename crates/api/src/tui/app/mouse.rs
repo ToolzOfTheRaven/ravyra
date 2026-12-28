@@ -162,12 +162,12 @@ impl App {
             total_visual,
             view_height,
         } = *drag;
-        let (bar, total_visual, view_height) = if bar == widgets::chat_scrollbar_rect(self.chat_area)
-        {
-            (bar, total_visual, view_height)
-        } else {
-            self.scrollbar_geometry()
-        };
+        let (bar, total_visual, view_height) =
+            if bar == widgets::chat_scrollbar_rect(self.chat_area) {
+                (bar, total_visual, view_height)
+            } else {
+                self.scrollbar_geometry()
+            };
         self.max_scroll = total_visual.saturating_sub(view_height);
         widgets::scrollbar_thumb(self.view_scroll, total_visual, view_height, bar.height)?;
         Some(widgets::scrollbar_scroll_for_thumb(
