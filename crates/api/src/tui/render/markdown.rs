@@ -91,8 +91,7 @@ impl RenderCache {
         {
             self.entries.retain(|_, (_, used)| *used != oldest);
         }
-        self.entries
-            .insert((text.to_string(), base), (lines, tick));
+        self.entries.insert((text.to_string(), base), (lines, tick));
     }
 }
 
