@@ -887,7 +887,7 @@ pub fn tool_schemas(config: &Config) -> Value {
                 "query": "string, required for recall — what you are looking for; ranked by token overlap"
             }
         },
-        journal::schema(),
+        journal::schema(config.persona.display_name()),
         draw_picture::schema(),
         sound::schema(),
         seek::schema()
