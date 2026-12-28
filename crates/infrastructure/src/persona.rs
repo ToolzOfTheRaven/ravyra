@@ -221,14 +221,14 @@ mod tests {
     fn save_load_roundtrip() {
         let dir = temp_home("rt");
         let persona = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ..Default::default()
         };
         persona.save(&dir).unwrap();
         assert!(persona_path(&dir).exists());
         let loaded = Persona::load(&dir).unwrap();
-        assert_eq!(loaded.user_name.as_deref(), Some("Alex"));
-        assert_eq!(loaded.display_name(), "Alex");
+        assert_eq!(loaded.user_name.as_deref(), Some("Friend"));
+        assert_eq!(loaded.display_name(), "Friend");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -245,7 +245,7 @@ mod tests {
     fn full_user_profile_roundtrips() {
         let dir = temp_home("user");
         let persona = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             user_age: Some(30),
             user_gender: Some("male".to_string()),
             user_location: Some("Testville".to_string()),
@@ -270,7 +270,7 @@ mod tests {
     fn ravyra_profile_roundtrips() {
         let dir = temp_home("ravyra");
         let persona = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ravyra: RavyraProfile {
                 age: Some(22),
                 gender: Some("female".to_string()),
@@ -293,9 +293,9 @@ mod tests {
     #[test]
     fn older_file_without_new_fields_still_loads() {
         let dir = temp_home("old");
-        std::fs::write(persona_path(&dir), "user_name: Alex\n").unwrap();
+        std::fs::write(persona_path(&dir), "user_name: Friend\n").unwrap();
         let loaded = Persona::load(&dir).unwrap();
-        assert_eq!(loaded.user_name.as_deref(), Some("Alex"));
+        assert_eq!(loaded.user_name.as_deref(), Some("Friend"));
         assert_eq!(loaded.user_age, None);
         assert_eq!(loaded.ravyra, RavyraProfile::default());
         assert!(!loaded.setup_done);

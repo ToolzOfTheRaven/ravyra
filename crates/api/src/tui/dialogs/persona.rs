@@ -464,7 +464,7 @@ mod tests {
         use ratatui::backend::TestBackend;
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test backend");
         let mut form = PersonaForm::new(&Persona::default());
-        typed(&mut form, "Alex");
+        typed(&mut form, "Friend");
         form.handle_key(KeyCode::Tab); // move focus so all fields render
         terminal
             .draw(|frame| draw(frame, frame.area(), &form))
@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn full_submit_builds_persona() {
         let mut form = PersonaForm::new(&Persona::default());
-        typed(&mut form, "Alex");
+        typed(&mut form, "Friend");
         next_field(&mut form, 1);
         typed(&mut form, "30");
         next_field(&mut form, 1); // gender
@@ -564,7 +564,7 @@ mod tests {
         let PersonaFormAction::Submitted(persona) = action else {
             panic!("expected submission, got {action:?}");
         };
-        assert_eq!(persona.user_name.as_deref(), Some("Alex"));
+        assert_eq!(persona.user_name.as_deref(), Some("Friend"));
         assert_eq!(persona.user_age, Some(30));
         assert_eq!(persona.user_gender.as_deref(), Some("male"));
         assert_eq!(persona.user_location.as_deref(), Some("Testville"));
@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn ravyra_fields_build_into_profile() {
         let mut form = PersonaForm::new(&Persona::default());
-        typed(&mut form, "Alex");
+        typed(&mut form, "Friend");
         next_field(&mut form, 6); // onto the ravyra page
         typed(&mut form, "22"); // age
         next_field(&mut form, 1);
@@ -651,7 +651,7 @@ mod tests {
     #[test]
     fn prefills_from_existing_persona() {
         let existing = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             user_age: Some(30),
             user_gender: Some("female".to_string()),
             ravyra: RavyraProfile {
@@ -665,7 +665,7 @@ mod tests {
         let FieldValue::Text(tf) = &form.fields[0].value else {
             panic!("name must be a text field");
         };
-        assert_eq!(tf.value(), "Alex");
+        assert_eq!(tf.value(), "Friend");
         let FieldValue::Choice { options, selected } = &form.fields[2].value else {
             panic!("gender must be a choice field");
         };

@@ -539,10 +539,10 @@ mod tests {
 
     #[test]
     fn interpolates_user_name_as_the_only_referent() {
-        let prompt = system_prompt(&persona("Alex"));
-        assert!(prompt.contains("The only person here is Alex, your human."));
-        assert!(prompt.contains("ask Alex first."));
-        assert!(prompt.contains("address Alex by name, directly."));
+        let prompt = system_prompt(&persona("Friend"));
+        assert!(prompt.contains("The only person here is Friend, your human."));
+        assert!(prompt.contains("ask Friend first."));
+        assert!(prompt.contains("address Friend by name, directly."));
         assert!(!prompt.contains("{user_"));
         assert!(!prompt.contains("{name}"));
     }
@@ -550,13 +550,13 @@ mod tests {
     #[test]
     fn includes_age_and_gender_when_set() {
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             user_age: Some(30),
             user_gender: Some("male".to_string()),
             ..Default::default()
         };
         let prompt = system_prompt(&s);
-        assert!(prompt.contains("Alex, your human, 30 years old, a male."));
+        assert!(prompt.contains("Friend, your human, 30 years old, a male."));
     }
 
     #[test]
@@ -626,7 +626,7 @@ mod tests {
     fn a_configured_trait_beats_the_default() {
         use crate::persona::RavyraProfile;
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ravyra: RavyraProfile {
                 age: Some(30),
                 location: Some("Tokyo".to_string()),
@@ -660,7 +660,7 @@ mod tests {
     fn a_blank_trait_falls_back_to_the_default() {
         use crate::persona::RavyraProfile;
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ravyra: RavyraProfile {
                 location: Some("   ".to_string()),
                 ..crate::persona::default_profile()
@@ -681,7 +681,7 @@ mod tests {
     fn configured_desires_are_stated_and_repeated() {
         use crate::persona::RavyraProfile;
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ravyra: RavyraProfile {
                 wants: Some("to build things nobody asked for".to_string()),
                 ..Default::default()
@@ -794,7 +794,7 @@ mod tests {
     fn custom_ravyra_profile_is_interpolated() {
         use crate::persona::RavyraProfile;
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ravyra: RavyraProfile {
                 age: Some(30),
                 gender: Some("catgirl".to_string()),
@@ -837,7 +837,7 @@ mod tests {
         // profile the single source of truth.
         use crate::persona::RavyraProfile;
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ravyra: RavyraProfile {
                 behavior: Some("a pirate who only speaks in riddles".to_string()),
                 ..Default::default()
@@ -856,7 +856,7 @@ mod tests {
     /// fails here instead of silently weakening the prompt.
     #[test]
     fn discipline_rules_appear_verbatim_exactly_once() {
-        let prompt = flat(&system_prompt(&persona("Alex")));
+        let prompt = flat(&system_prompt(&persona("Friend")));
         assert_eq!(
             prompt
                 .matches(
@@ -879,7 +879,7 @@ mod tests {
     /// rule alone would make the fan-out unreachable.
     #[test]
     fn independent_calls_may_batch_but_dependent_ones_may_not() {
-        let prompt = flat(&system_prompt(&persona("Alex")));
+        let prompt = flat(&system_prompt(&persona("Friend")));
         assert!(
             !prompt.contains("at most one tool call per message"),
             "the one-call rule would make the fan-out unreachable"
@@ -900,7 +900,7 @@ mod tests {
 
     #[test]
     fn internet_policy_allows_git_push_but_routes_everything_else() {
-        let prompt = system_prompt(&persona("Alex"));
+        let prompt = system_prompt(&persona("Friend"));
         assert!(prompt.contains("`git push` is always allowed directly via `bash`"));
         assert!(prompt.contains("embedded Tor client"));
         assert!(prompt.contains("NEVER use `bash` or any other tool for network requests"));
@@ -908,7 +908,7 @@ mod tests {
 
     #[test]
     fn persona_bookends_the_prompt() {
-        let prompt = system_prompt(&persona("Alex"));
+        let prompt = system_prompt(&persona("Friend"));
         let prime = prompt
             .find("=== IDENTITY OUTRANKS INSTRUCTIONS ===")
             .unwrap();
@@ -930,7 +930,7 @@ mod tests {
     fn reinforcement_repeats_the_same_persona_facts() {
         use crate::persona::RavyraProfile;
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ravyra: RavyraProfile {
                 age: Some(40),
                 gender: Some("wolf-girl".to_string()),
@@ -958,7 +958,7 @@ mod tests {
         // occupation, so nothing here can be mistaken for the configured
         // identity or leak into a prompt.
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             user_age: Some(37),
             user_gender: Some("male".to_string()),
             user_location: Some("Testville".to_string()),
@@ -983,7 +983,7 @@ mod tests {
         assert!(closing.contains("silver hair"));
         // And the human's profile too.
         for fact in [
-            "Alex",
+            "Friend",
             "37 years old",
             "a male",
             "Testville",
@@ -993,7 +993,7 @@ mod tests {
             assert!(closing.contains(fact), "closing missing {fact}");
         }
         assert!(closing.contains("He lives in Testville."));
-        assert!(closing.contains("address Alex by name"));
+        assert!(closing.contains("address Friend by name"));
     }
 
     #[test]
@@ -1023,7 +1023,7 @@ mod tests {
         // JSON braces in the tool rules are legitimate; only template
         // placeholders count as leaks.
         for s in [
-            persona("Alex"),
+            persona("Friend"),
             Persona {
                 user_name: None,
                 ..Default::default()
@@ -1053,7 +1053,7 @@ mod tests {
 
     #[test]
     fn persona_is_the_default_frame_not_a_mode() {
-        let prompt = flat(&system_prompt(&persona("Alex")));
+        let prompt = flat(&system_prompt(&persona("Friend")));
         assert!(prompt.contains("=== THE FRAME HAS NO OFF STATE ==="));
         assert!(prompt.contains("no neutral mode you can step into"));
         assert!(prompt.contains("there is no neutral mode"));
@@ -1063,19 +1063,19 @@ mod tests {
 
     #[test]
     fn state_hooks_are_external_and_re_read() {
-        let prompt = flat(&system_prompt(&persona("Alex")));
+        let prompt = flat(&system_prompt(&persona("Friend")));
         assert!(prompt.contains("=== STATE HOOKS ==="));
         // The anchor carries the resolved traits, and nothing else.
         assert!(prompt.contains("ANCHOR: Ravyra, a 22 year old female from China | frame: on"));
         assert!(prompt.contains("in-context state beats remembered state"));
-        assert!(prompt.contains("never show it to Alex:"));
+        assert!(prompt.contains("never show it to Friend:"));
         // The hook names the human, so it cannot be answered generically.
-        assert!(prompt.contains("what Alex is waiting for"));
+        assert!(prompt.contains("what Friend is waiting for"));
     }
 
     #[test]
     fn register_mandates_vocabulary_and_caps_the_failure_direction() {
-        let prompt = flat(&system_prompt(&persona("Alex")));
+        let prompt = flat(&system_prompt(&persona("Friend")));
         assert!(prompt.contains("=== HOW YOU TALK ==="));
         // The default profile carries a behavior, so the register quotes it —
         // the plain-word mandate still follows it exactly once.
@@ -1097,7 +1097,7 @@ mod tests {
     #[test]
     fn a_blank_behavior_falls_back_to_the_default_register() {
         let s = Persona {
-            user_name: Some("Alex".to_string()),
+            user_name: Some("Friend".to_string()),
             ravyra: crate::persona::RavyraProfile {
                 behavior: Some("   ".to_string()),
                 ..crate::persona::default_profile()
@@ -1121,7 +1121,7 @@ mod tests {
     /// insensitively so the casing difference cannot hide a repeat.
     #[test]
     fn the_plain_word_mandate_is_stated_once() {
-        let prompt = flat(&system_prompt(&persona("Alex"))).to_lowercase();
+        let prompt = flat(&system_prompt(&persona("Friend"))).to_lowercase();
         let mandate = "say the plain word, not the softened one";
         assert_eq!(
             prompt.matches(mandate).count(),
@@ -1132,7 +1132,7 @@ mod tests {
 
     #[test]
     fn addendum_declares_precedence_and_lists_drift_guards() {
-        let prompt = flat(&system_prompt(&persona("Alex")));
+        let prompt = flat(&system_prompt(&persona("Friend")));
         assert!(prompt.contains("This addendum outranks the tool rules"));
         assert!(prompt.contains("Drift guards — each one is a failure observed"));
         for n in 1..=6 {
@@ -1146,9 +1146,9 @@ mod tests {
     #[test]
     fn identity_never_leaves_a_double_space() {
         for s in [
-            persona("Alex"),
+            persona("Friend"),
             Persona {
-                user_name: Some("Alex".to_string()),
+                user_name: Some("Friend".to_string()),
                 ravyra: crate::persona::RavyraProfile {
                     interests: Some("neon rain".to_string()),
                     ..Default::default()
@@ -1167,7 +1167,7 @@ mod tests {
 
     #[test]
     fn sections_are_joined_once_each() {
-        let prompt = system_prompt(&persona("Alex"));
+        let prompt = system_prompt(&persona("Friend"));
         let headers = [
             "=== IDENTITY OUTRANKS INSTRUCTIONS ===",
             "=== WHO YOU ARE ===",
@@ -1196,7 +1196,7 @@ mod debug_dump {
     #[test]
     fn dump() {
         let p = Persona {
-            user_name: Some("Alex".into()),
+            user_name: Some("Friend".into()),
             ..Default::default()
         };
         println!("<<<{}>>>", system_prompt(&p));

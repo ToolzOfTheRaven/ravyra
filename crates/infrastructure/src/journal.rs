@@ -759,22 +759,26 @@ mod tests {
     /// silently writing project trivia into the diary that follows Friend.
     #[test]
     fn scope_parsing_accepts_aliases_and_refuses_the_rest() {
-        assert_eq!(Scope::parse("mine", "Alex").unwrap(), Scope::Mine);
-        assert_eq!(Scope::parse("PERSONAL", "Alex").unwrap(), Scope::Mine);
-        assert_eq!(Scope::parse("", "Alex").unwrap(), Scope::Mine);
-        assert_eq!(Scope::parse("ours", "Alex").unwrap(), Scope::Ours);
-        assert_eq!(Scope::parse(" project ", "Alex").unwrap(), Scope::Ours);
-        assert!(Scope::parse("work", "Alex").is_err());
+        assert_eq!(Scope::parse("mine", "Friend").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("PERSONAL", "Friend").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("", "Friend").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("ours", "Friend").unwrap(), Scope::Ours);
+        assert_eq!(Scope::parse(" project ", "Friend").unwrap(), Scope::Ours);
+        assert!(Scope::parse("work", "Friend").is_err());
     }
 
-    /// The refusal must name the configured user. A wrong-scope error that
-    /// says "friend" while the persona says someone else is exactly the bug
-    /// this replaces.
+    /// The refusal must name the configured user, and must be interpolating
+    /// rather than hardcoding: the same call with the fallback name has to
+    /// produce a different message, or the name is a constant in disguise.
     #[test]
     fn the_refusal_names_the_configured_user() {
-        let err = Scope::parse("work", "Mike").unwrap_err().to_string();
-        assert!(err.contains("follows Mike"), "{err}");
-        assert!(!err.contains("friend"), "placeholder leaked: {err}");
+        let err = Scope::parse("work", "Friend").unwrap_err().to_string();
+        assert!(err.contains("follows Friend"), "{err}");
+
+        let fallback = Scope::parse("work", crate::persona::DEFAULT_USER_NAME)
+            .unwrap_err()
+            .to_string();
+        assert_ne!(err, fallback, "the name must flow through, not be constant");
     }
 
     /// The `scope` parameter text exactly as the model reads it.
@@ -790,9 +794,9 @@ mod tests {
     /// description the model reads matches who it is actually talking to.
     #[test]
     fn the_schema_interpolates_the_user_name() {
-        let scope = advertised_scope("Mike");
-        assert!(scope.contains("follows Mike everywhere"), "{scope}");
-        assert!(scope.contains("about Mike"), "{scope}");
+        let scope = advertised_scope("Friend");
+        assert!(scope.contains("follows Friend everywhere"), "{scope}");
+        assert!(scope.contains("about Friend"), "{scope}");
 
         let fallback = advertised_scope(crate::persona::DEFAULT_USER_NAME);
         assert!(
