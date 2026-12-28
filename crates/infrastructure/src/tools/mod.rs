@@ -301,6 +301,22 @@ impl ToolContext {
         Ok(joined)
     }
 
+    /// A trailing clause naming the persistent cwd, for errors about a relative
+    /// path that did not resolve. Empty while the cwd is still the workdir.
+    ///
+    /// `cd` sticks across calls by design, so a path the model can see with `ls`
+    /// can still "not exist" simply because the cwd moved. Saying so is the
+    /// difference between checking `pwd` and hunting for a deleted file.
+    pub fn cwd_hint(&self) -> String {
+        if self.cwd == self.config.workdir {
+            return String::new();
+        }
+        format!(
+            "\nNote: the persistent working directory is {} (bash `cd` sticks across calls), so relative paths resolve against it — confirm with `pwd`.",
+            self.cwd.display()
+        )
+    }
+
     /// Record the content a `read` put in front of the model (guard bookkeeping).
     ///
     /// The stamp covers the **whole** file, never the window a paginated read

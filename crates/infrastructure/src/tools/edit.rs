@@ -44,8 +44,9 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let mut content = std::fs::read_to_string(&path).map_err(|err| {
         anyhow::anyhow!(
             "reading {}: {err} — the file vanished or is unreadable. \
-             Re-read it to confirm, or use `write` to (re)create it.",
-            path.display()
+             Re-read it to confirm, or use `write` to (re)create it.{cwd_hint}",
+            path.display(),
+            cwd_hint = ctx.cwd_hint()
         )
     })?;
 
@@ -119,6 +120,12 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
 
     atomic_write(&path, content.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
+
+    // The edit just produced these exact bytes, so the model's copy and disk
+    // agree again. Without this the stamp keeps the *pre-edit* content and the
+    // next edit reports "changed on disk since you read it" about a change the
+    // agent itself made — a false alarm on the most common sequence there is.
+    ctx.mark_read(&path, content.as_bytes());
 
     Ok(json!({
         "ok": true,
@@ -615,5 +622,49 @@ mod tests {
         let region = verify_region(updated, &op);
         assert!(region.contains("THREE"));
         assert!(region.starts_with("     1\tone\n") || region.contains("     2\ttwo\n"));
+    }
+
+    /// Regression: a successful edit left the read stamp on the *pre-edit*
+    /// bytes, so the very next edit was refused with "changed on disk since you
+    /// read it" — a false alarm about a change the agent itself had just made.
+    #[test]
+    fn consecutive_edits_do_not_report_a_false_staleness() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "seq.txt", "one\n");
+        edit_file(
+            &mut ctx,
+            &json!({"file_path": "seq.txt", "old_string": "one", "new_string": "two"}),
+        )
+        .unwrap();
+        // The second edit must pass the guard with no re-read in between.
+        edit_file(
+            &mut ctx,
+            &json!({"file_path": "seq.txt", "old_string": "two", "new_string": "three"}),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "three\n");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The stamp update above must not weaken the guard: a change made behind
+    /// the agent's back still has to be caught.
+    #[test]
+    fn an_external_change_still_reports_staleness() {
+        let (mut ctx, dir) = test_tool_context();
+        let file = prep(&mut ctx, &dir, "ext.txt", "mine\n");
+        edit_file(
+            &mut ctx,
+            &json!({"file_path": "ext.txt", "old_string": "mine", "new_string": "ours"}),
+        )
+        .unwrap();
+        std::fs::write(&file, "theirs\n").unwrap();
+        let err = edit_file(
+            &mut ctx,
+            &json!({"file_path": "ext.txt", "old_string": "ours", "new_string": "x"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("changed on disk"), "guard still fires: {err}");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

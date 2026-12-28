@@ -21,7 +21,7 @@ const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 /// Read a file window and return it with 1-based line numbers.
 pub fn read_file(ctx: &ToolContext, call: &Value) -> Result<Value> {
     let path = ctx.resolve_path(call)?;
-    let content = read_text_file(&path)?;
+    let content = read_text_file(&path, &ctx.cwd_hint())?;
     // `char_offset` pages by character instead of by line: a minified bundle or
     // a single-line JSON file is *one line*, so line pagination cannot express
     // "the rest of it" — which is exactly the case the line cap truncates.
@@ -45,7 +45,7 @@ pub fn read_file(ctx: &ToolContext, call: &Value) -> Result<Value> {
 /// Read a file as text, failing with remedies for missing files, directories
 /// and binaries (P3: every failure states the violated invariant and the
 /// one-step recovery).
-fn read_text_file(path: &std::path::Path) -> Result<String> {
+fn read_text_file(path: &std::path::Path, cwd_hint: &str) -> Result<String> {
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -54,7 +54,7 @@ fn read_text_file(path: &std::path::Path) -> Result<String> {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| ".".to_string());
             anyhow::bail!(
-                "{} does not exist. Check nearby paths with bash (`ls {dir}`), or create the file with `write`.",
+                "{} does not exist. Check nearby paths with bash (`ls {dir}`), or create the file with `write`.{cwd_hint}",
                 path.display()
             );
         }
@@ -312,6 +312,35 @@ mod tests {
         assert!(msg.contains("does not exist"), "names the problem: {msg}");
         assert!(msg.contains("`write`"), "names the create remedy: {msg}");
         assert!(msg.contains("ls "), "names the check remedy: {msg}");
+        // No drift, so no cwd note: the hint must stay silent when it adds nothing.
+        assert!(
+            !msg.contains("persistent working directory"),
+            "silent while the cwd is the workdir: {msg}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A drifted cwd is the usual reason a path the model can plainly see with
+    /// `ls` still "does not exist". Without the note the model hunts for a
+    /// deleted file instead of checking `pwd`.
+    #[test]
+    fn a_missing_file_error_names_a_drifted_cwd() {
+        let (mut ctx, dir) = test_tool_context();
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        ctx.cwd = nested.clone();
+        let err = read_file(&ctx, &json!({"file_path": "nope.txt"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("persistent working directory"),
+            "names the cause: {err}"
+        );
+        assert!(
+            err.contains(&nested.display().to_string()),
+            "names where relative paths landed: {err}"
+        );
+        assert!(err.contains("pwd"), "names the check: {err}");
         std::fs::remove_dir_all(dir).ok();
     }
 
