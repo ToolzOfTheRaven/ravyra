@@ -73,6 +73,7 @@ impl App {
             new_output: false,
             selection: None,
             pending_drag: None,
+            pending_scrollbar_drag: None,
             compacting: false,
             compaction_started: None,
             vision,

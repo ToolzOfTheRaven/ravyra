@@ -9,6 +9,7 @@ use ratatui::text::Span;
 use ravyra_infrastructure::llm::split_tool_block;
 
 use super::App;
+use super::cards::CardBox;
 use super::model::{DisplayRole, TranscriptItem};
 use super::text::{first_line_preview, ravyra_label_spans, split_thinking};
 
@@ -129,9 +130,7 @@ impl App {
         for item in &self.transcript {
             match item {
                 TranscriptItem::User(text) => {
-                    rows.push(TranscriptRow::plain(
-                        self.message_line(DisplayRole::User, text.clone()),
-                    ));
+                    rows.extend(self.labeled_markdown_rows(DisplayRole::User, text));
                 }
                 TranscriptItem::Skill {
                     name,
@@ -195,20 +194,16 @@ impl App {
                     }
                 }
                 TranscriptItem::Error(text) => {
-                    rows.push(TranscriptRow::plain(
-                        self.message_line(DisplayRole::Error, text.clone()),
-                    ));
+                    rows.extend(self.labeled_markdown_rows(DisplayRole::Error, text));
                 }
                 TranscriptItem::System(text) => {
-                    rows.push(TranscriptRow::plain(
-                        self.message_line(DisplayRole::System, text.clone()),
-                    ));
+                    rows.extend(self.labeled_markdown_rows(DisplayRole::System, text));
                 }
                 TranscriptItem::Note(text) => {
-                    rows.push(TranscriptRow::plain(Line::from(Span::styled(
-                        text.clone(),
-                        theme::tool_text(),
-                    ))));
+                    // Notes are markdown too, just dimmed: inline code, links
+                    // and emphasis stay legible without shouting over replies.
+                    let rendered = markdown::render_with_base(text, theme::tool_text());
+                    rows.extend(rendered.into_iter().map(TranscriptRow::from_rendered));
                 }
                 TranscriptItem::Markdown(text) => {
                     // The help page: headings, tables and inline code earn
@@ -266,17 +261,21 @@ impl App {
                 }
             }
         }
-        // Queued messages stay visible while the agent runs (§6 MUST).
+        // Queued messages stay visible while the agent runs (§6 MUST). Their
+        // one-line preview goes through markdown like every other info row.
         for text in &self.queue {
             let preview = first_line_preview(text, 48);
-            rows.push(TranscriptRow::plain(Line::from(Span::styled(
-                format!(
-                    " {} {} {preview}",
-                    glyphs::queued_msg(),
-                    glyphs::user_marker()
-                ),
-                theme::reasoning_text(),
-            ))));
+            let mut rendered = markdown::render_with_base(&preview, theme::reasoning_text());
+            if let Some(first) = rendered.first_mut() {
+                first.line.spans.splice(
+                    0..0,
+                    [Span::styled(
+                        format!(" {} {} ", glyphs::queued_msg(), glyphs::user_marker()),
+                        theme::reasoning_text(),
+                    )],
+                );
+            }
+            rows.extend(rendered.into_iter().map(TranscriptRow::from_rendered));
         }
         rows.push(TranscriptRow::plain(Line::from("")));
         Self::wrap_transcript(rows, width)
@@ -321,12 +320,7 @@ impl App {
         expanded: bool,
         width: u16,
     ) -> Vec<TranscriptRow> {
-        let width = (width as usize).max(16);
-        let mut rows = vec![TranscriptRow::plain(Self::boxed_top_border(
-            &format!("Skill: {} loaded", name),
-            "",
-            width,
-        ))];
+        let mut box_ = CardBox::new(&format!("Skill: {} loaded", name), "", width);
         // Blank separator lines between paragraphs are not content: they
         // neither count toward the preview lines nor the hidden hint.
         let content: Vec<markdown::RenderedLine> = markdown::render(instructions)
@@ -345,23 +339,28 @@ impl App {
         } else {
             &content[..content.len().min(SKILL_CARD_ROWS)]
         };
-        rows.extend(body.iter().cloned().map(TranscriptRow::from_rendered));
-        if expanded {
-            rows.push(TranscriptRow::plain(Line::from(Span::styled(
-                "Ctrl+O folds",
-                theme::tool_text(),
-            ))));
-        } else if hidden > 0 {
-            rows.push(TranscriptRow::plain(Line::from(Span::styled(
-                format!("… {} more lines — Ctrl+O expands", hidden),
-                theme::tool_text(),
-            ))));
+        for rendered in body.iter().cloned() {
+            box_.rendered(rendered);
         }
-        rows.push(TranscriptRow::plain(Self::card_bottom_border(width)));
-        rows
+        if expanded {
+            box_.text("Ctrl+O folds", theme::tool_text());
+        } else if hidden > 0 {
+            box_.text(
+                &format!("… {} more lines — Ctrl+O expands", hidden),
+                theme::tool_text(),
+            );
+        }
+        box_.finish()
+            .into_iter()
+            .map(TranscriptRow::plain)
+            .collect()
     }
 
-    fn message_line(&self, role: DisplayRole, content: String) -> Line<'static> {
+    /// Labelled info rows (user turn, errors, system notices) built through
+    /// the markdown renderer with a role-specific base style. The label keeps
+    /// its own style on the first line; headings, lists, inline code and links
+    /// inside the message get their theme styles like assistant replies.
+    fn labeled_markdown_rows(&self, role: DisplayRole, content: &str) -> Vec<TranscriptRow> {
         let (label, label_style, text_style) = match role {
             // The user's own name, not an anonymous `[USER]` slot: the
             // transcript is a conversation with a person.
@@ -381,10 +380,21 @@ impl App {
                 theme::error_text(),
             ),
         };
-        Line::from(vec![
-            Span::styled(label, label_style),
-            Span::styled(content, text_style),
-        ])
+        let mut rendered = markdown::render_with_base(content, text_style);
+        if rendered.is_empty() {
+            return vec![TranscriptRow::plain(Line::from(Span::styled(
+                label,
+                label_style,
+            )))];
+        }
+        rendered[0]
+            .line
+            .spans
+            .splice(0..0, [Span::styled(label, label_style)]);
+        rendered
+            .into_iter()
+            .map(TranscriptRow::from_rendered)
+            .collect()
     }
 }
 
@@ -631,5 +641,120 @@ mod tests {
             !opened.contains("more lines"),
             "nothing is hidden while expanded: {opened}"
         );
+    }
+
+    /// Every info row in the conversation — user turns, errors, system
+    /// notices, notes and queued messages — goes through the markdown renderer,
+    /// so inline code and headings are styled instead of arriving as flat text.
+    #[test]
+    fn all_info_rows_are_markdown_formatted() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::User(
+            "please check `src/main.rs`".to_string(),
+        ));
+        app.transcript
+            .push(TranscriptItem::Error("**failed**: `bash`".to_string()));
+        app.transcript
+            .push(TranscriptItem::System("### notice".to_string()));
+        app.transcript
+            .push(TranscriptItem::Note("see `docs` for help".to_string()));
+        app.queue.push("`queued` message".to_string());
+
+        let (lines, _) = app.chat_lines(80);
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = texts.join("\n");
+        // Labels stay on their own role's first line.
+        assert!(joined.contains(&format!("{}please check", app.user_label_prefix())));
+        assert!(joined.contains("[ERROR]"));
+        assert!(joined.contains("[SYSTEM]"));
+        assert!(joined.contains("notice"));
+        assert!(joined.contains("queued message"));
+        // Backticks are consumed by CommonMark and rendered as inline code,
+        // not left as literal markdown syntax in a plain span.
+        assert!(!joined.contains('`'), "raw markdown leaked: {joined}");
+        let inline_code = crate::tui::chrome::theme::inline_code();
+        let code_spans: Vec<&str> = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| span.style == inline_code)
+            .map(|span| span.content.as_ref())
+            .collect();
+        for expected in ["src/main.rs", "bash", "docs", "queued"] {
+            assert!(
+                code_spans.contains(&expected),
+                "info text `{expected}` was not styled as inline code: {code_spans:?}"
+            );
+        }
+        let heading_style =
+            crate::tui::chrome::theme::heading(pulldown_cmark::HeadingLevel::H3 as u8);
+        assert!(
+            lines
+                .iter()
+                .flatten()
+                .any(|span| span.style == heading_style),
+            "system notice heading was not styled as a heading"
+        );
+    }
+
+    /// Skill cards use the same box primitive as tool cards: every body row
+    /// (including wrapped markdown with wide glyphs) has the same display width
+    /// as its borders.
+    #[test]
+    fn skill_card_body_rows_align_with_its_borders() {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Skill {
+            name: "godot".to_string(),
+            instructions: "# 漢字 heading\n\n- item **one**\n- item `two`\n\nlast line".to_string(),
+            expanded: true,
+        });
+        let (lines, _) = app.chat_lines(40);
+        let width = |line: &ratatui::text::Line<'static>| -> usize {
+            line.spans
+                .iter()
+                .map(|span| unicode_width::UnicodeWidthStr::width(&*span.content))
+                .sum()
+        };
+        let box_ = glyphs::tool_box();
+        // Drop the trailing blank spacer appended by chat_lines.
+        let card = &lines[..lines.len().saturating_sub(1)];
+        assert!(card.len() > 4, "skill card has no body: {card:?}");
+        assert!(
+            width(&card[0]) == 40,
+            "top border width {}",
+            width(&card[0])
+        );
+        assert!(
+            width(card.last().unwrap()) == 40,
+            "bottom border width {}",
+            width(card.last().unwrap())
+        );
+        for (i, line) in card.iter().enumerate() {
+            assert_eq!(
+                width(line),
+                40,
+                "row {i} drifted from its borders: {line:?}"
+            );
+        }
+        let text = card
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(box_.top_left) && text.contains(box_.bottom_right));
     }
 }

@@ -228,6 +228,7 @@ impl App {
                 self.transcript.clear();
                 self.selection = None;
                 self.pending_drag = None;
+                self.pending_scrollbar_drag = None;
                 self.scroll = 0;
                 self.scroll_target = 0;
                 self.view_scroll = 0;

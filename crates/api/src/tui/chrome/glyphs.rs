@@ -184,6 +184,16 @@ pub fn star() -> &'static str {
     pick("★", "*")
 }
 
+/// Conversation scrollbar thumb (one display cell wide).
+pub fn scrollbar_thumb() -> &'static str {
+    pick("█", "#")
+}
+
+/// Conversation scrollbar track (one display cell wide).
+pub fn scrollbar_track() -> &'static str {
+    pick("│", "|")
+}
+
 /// Box-drawing set for tool-call cards (design example: ┌─ [TOOL: …] ─┐).
 pub struct ToolBox {
     /// Top-left corner.

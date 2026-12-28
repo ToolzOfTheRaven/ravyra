@@ -663,19 +663,36 @@ mod side_panel_geometry {
 /// text flush against a rounded border reads as spilling out of the box.
 #[cfg(test)]
 mod chat_inset {
+    use crate::tui::app::TranscriptItem;
     use crate::tui::app::testkit::*;
-    use crate::tui::chrome::widgets::{CHAT_INSET, chat_inner_width};
+    use crate::tui::chrome::widgets::{
+        CHAT_INSET, SCROLLBAR_WIDTH, chat_inner_width, chat_scrollbar_rect, chat_text_rect,
+    };
     use ratatui::layout::Rect;
 
-    /// The inset is one cell each side, so the text width is the pane minus
-    /// both borders and both insets.
+    /// The inset is one cell each side, plus one column for the scrollbar, so
+    /// the text width is the pane minus borders, both insets and the bar.
     #[test]
     fn inner_width_leaves_the_inset_on_both_sides() {
         let area = Rect::new(4, 2, 100, 20);
-        assert_eq!(chat_inner_width(area), 100 - 2 - CHAT_INSET * 2);
+        assert_eq!(
+            chat_inner_width(area),
+            100 - 2 - CHAT_INSET * 2 - SCROLLBAR_WIDTH
+        );
+        let text = chat_text_rect(area);
+        let bar = chat_scrollbar_rect(area);
+        assert_eq!(text.right() + CHAT_INSET, bar.x);
+        assert_eq!(
+            bar.right() + 1,
+            area.right(),
+            "bar sits inside the right border"
+        );
+        assert_eq!(bar.y, text.y);
+        assert_eq!(bar.height, text.height);
         // Degenerate panes clamp instead of underflowing.
         assert_eq!(chat_inner_width(Rect::new(0, 0, 2, 5)), 0);
         assert_eq!(chat_inner_width(Rect::new(0, 0, 0, 0)), 0);
+        assert_eq!(chat_scrollbar_rect(Rect::new(0, 0, 0, 0)).width, 0);
     }
 
     /// Swept over every width that shows a panel: no content row may put a
@@ -686,16 +703,28 @@ mod chat_inset {
         for w in 84..=140u16 {
             let area = Rect::new(0, 0, w, 30);
             let mut app = seeded_app();
+            // A long transcript keeps the scrollbar visible so its column is
+            // exercised alongside the text in the sweep.
+            app.transcript.push(TranscriptItem::Assistant {
+                content: (0..80)
+                    .map(|i| format!("paragraph {i} of a long scrollback"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                cancelled: false,
+                thinking_open: false,
+            });
             let rows = render_cells_at(&mut app, w, 30);
             let chat = crate::tui::app::layout::pane_layout(
                 area,
                 app.input_pane_height(crate::tui::app::layout::input_width(area)),
             )
             .chat;
-            // The cells immediately inside each border, not the borders
-            // themselves: with the inset those two columns stay empty.
+            // The left inset and the inset between text and scrollbar stay
+            // empty; the column immediately inside the right border belongs to
+            // the scrollbar and may only hold its track/thumb glyphs.
             let inner_left = chat.x + 1;
-            let inner_right = chat.right().saturating_sub(2);
+            let bar_col = chat.right().saturating_sub(2);
+            let inset_right = bar_col.saturating_sub(1);
             // Only the conversation's own rows: the header and the status bar
             // span the whole terminal and legitimately paint those columns.
             let first = chat.y + 1;
@@ -709,9 +738,16 @@ mod chat_inset {
                 // Matched on the cell's own x, never on its index in a row
                 // string: the conversation's identity mark is an emoji and
                 // occupies two columns, so string index and column diverge.
-                let touching = [inner_left, inner_right].iter().any(|col| {
+                let touching = [inner_left, inset_right].iter().any(|col| {
                     row.iter()
-                        .any(|(x, symbol)| x == col && !symbol.trim().is_empty())
+                        .any(|(x, symbol)| *x == *col && !symbol.trim().is_empty())
+                }) || row.iter().any(|(x, symbol)| {
+                    *x == bar_col
+                        && ![
+                            crate::tui::chrome::glyphs::scrollbar_thumb(),
+                            crate::tui::chrome::glyphs::scrollbar_track(),
+                        ]
+                        .contains(&symbol.as_str())
                 });
                 if touching {
                     let text: String = row.iter().map(|(_, s)| s.as_str()).collect();

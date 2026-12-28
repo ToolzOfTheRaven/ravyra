@@ -33,6 +33,7 @@ impl App {
         self.queue.clear();
         self.selection = None;
         self.pending_drag = None;
+        self.pending_scrollbar_drag = None;
         self.streaming = None;
         self.scroll = 0;
         self.auto_scroll = true;
