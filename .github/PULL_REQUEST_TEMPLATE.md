@@ -14,4 +14,4 @@
 - [ ] `cargo clippy --all-targets -- -D warnings`
 - [ ] `cargo test --all` passes
 - [ ] Tests added or updated for the behaviour changed
-- [ ] `README.md` / `AGENTS.md` / `CHANGELOG.md` updated if behaviour is user-visible
+- [ ] `README.md` / `CHANGELOG.md` updated if behaviour is user-visible

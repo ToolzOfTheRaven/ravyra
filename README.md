@@ -410,10 +410,12 @@ There is no CI. `cargo fmt --check`, `cargo clippy --all --all-targets -- -D
 warnings` and `cargo test --all` are a manual step before pushing. Releases are
 tag-driven: pushing a `v*` tag runs `.github/workflows/release.yml`.
 
-The architecture — four crates, eight ports, two processes — is documented in
-**[AGENTS.md](AGENTS.md)**, along with the module map, the tool protocol and the
-gotchas. Short version: dependencies only point inwards, enforced by the compiler,
-and the TUI and the agent worker share no state, only two `mpsc` channels.
+The architecture is four crates, eight ports, two processes: the agent worker
+owns the model connection and every side effect, the main task owns the screen,
+and dependencies only point inwards, enforced by the compiler. The TUI and the
+agent worker share no state, only two `mpsc` channels — the full diagram, module
+map and tool protocol are in
+**[docs/architecture.md](docs/architecture.md)**.
 
 ---
 
@@ -423,9 +425,8 @@ and the TUI and the agent worker share no state, only two `mpsc` channels.
 
 Pull requests, bug reports and ideas are all welcome — see
 **[CONTRIBUTING.md](CONTRIBUTING.md)** for the build loop, the rules for adding a
-tool, and what a good pull request looks like. The engineering spec is
-[AGENTS.md](AGENTS.md); read its Architecture and Gotchas sections before a
-non-trivial change.
+tool, and what a good pull request looks like. Read
+**[docs/architecture.md](docs/architecture.md)** before a non-trivial change.
 
 Questions and "how do I…" belong in
 [Discussions](https://github.com/ToolzOfTheRaven/ravyra/discussions), where they

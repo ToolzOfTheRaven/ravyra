@@ -45,4 +45,4 @@ without independent human review and appropriate safeguards.
 
 ---
 
-[README](README.md) · [LICENSE](LICENSE) · [AGENTS.md](AGENTS.md)
+[README](README.md) · [LICENSE](LICENSE) · [CONTRIBUTING](CONTRIBUTING.md)

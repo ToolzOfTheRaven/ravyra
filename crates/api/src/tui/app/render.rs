@@ -182,8 +182,8 @@ mod tests {
         );
         let mut app = seeded_app();
         // Synthetic name, never a real one: fixtures must not carry the name of
-        // whoever ran the session (AGENTS.md — the user's name never appears in
-        // the repository).
+        // whoever ran the session — the user's name never appears in the
+        // repository.
         app.user_name = "Friend".to_string();
         let joined = render_rows_at(&mut app, 80, 24).join("\n");
 

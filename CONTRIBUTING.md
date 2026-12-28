@@ -6,11 +6,11 @@ this add a feature".
 
 ## before you open a PR
 
-read [AGENTS.md](AGENTS.md) — at minimum **Architecture**, **Tool ergonomics**
-and **Gotchas**. the two halves of this program (agent worker, main/TUI task)
-never share state; they talk over two `mpsc` channels and nothing else. if your
-change wants a `Mutex` between them, you are solving the wrong problem — send an
-event instead, and say so in the PR.
+the two halves of this program (agent worker, main/TUI task) never share state;
+they talk over two `mpsc` channels and nothing else. if your change wants a
+`Mutex` between them, you are solving the wrong problem — send an event instead,
+and say so in the PR. find which half owns the behavior before you edit:
+[docs/architecture.md](docs/architecture.md) has the diagram and the module map.
 
 ## the loop, locally
 
@@ -51,7 +51,10 @@ dispatch arm plus a contract, and the contract is the point:
 5. **bound your output.** every tool that can emit unbounded text truncates and
    names the offset to continue from.
 
-see **Tool ergonomics** in AGENTS.md for the full eight principles.
+those five are the load-bearing ones. every tool contract in the tree follows
+the same shape; copy the nearest one rather than inventing a new error style.
+the fan-out rules and the conditional tool families are in
+[docs/architecture.md](docs/architecture.md#tool-protocol).
 
 ## pull requests
 
@@ -61,8 +64,9 @@ see **Tool ergonomics** in AGENTS.md for the full eight principles.
 - keep the voice. user-facing strings, tool descriptions and docs are written in
   ravyra's register; a PR that flattens them into corporate prose will get
   reverted, and that is not personal.
-- docs count as work. if you change behavior, update AGENTS.md and the README in
-  the same PR.
+- docs count as work. if you change behavior, update the README, the CHANGELOG
+  and — if the shape of the program moved — [docs/architecture.md](docs/architecture.md)
+  in the same PR.
 
 ## reporting bugs
 
