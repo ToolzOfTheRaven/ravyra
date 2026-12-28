@@ -38,25 +38,35 @@ impl RenderedLine {
 /// Finished renders are memoized so unchanged transcript blocks cost nothing.
 const CACHE_LIMIT: usize = 256;
 
-static RENDER_CACHE: std::sync::LazyLock<Mutex<HashMap<String, Vec<RenderedLine>>>> =
+type CacheKey = (String, Style);
+type RenderCache = HashMap<CacheKey, Vec<RenderedLine>>;
+
+static RENDER_CACHE: std::sync::LazyLock<Mutex<RenderCache>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Render a finished markdown block (cached).
 pub fn render(text: &str) -> Vec<RenderedLine> {
-    if let Some(hit) = cache_get(text) {
+    render_with_base(text, theme::body_text())
+}
+
+/// Render a finished markdown block with a different base style for plain
+/// text, used by labelled info rows (notes stay dim, errors stay red). Headings,
+/// inline code, links and code fences keep their own theme styles.
+pub fn render_with_base(text: &str, base: Style) -> Vec<RenderedLine> {
+    if let Some(hit) = cache_get(text, base) {
         return hit;
     }
-    let lines = render_inner(text);
-    cache_put(text.to_string(), lines.clone());
+    let lines = render_inner(text, base);
+    cache_put(text, base, lines.clone());
     lines
 }
 
 /// Render during streaming — never cached, the tail re-lays out every frame.
 pub fn render_live(text: &str) -> Vec<RenderedLine> {
-    render_inner(text)
+    render_inner(text, theme::body_text())
 }
 
-fn render_inner(text: &str) -> Vec<RenderedLine> {
+fn render_inner(text: &str, base: Style) -> Vec<RenderedLine> {
     let mut options = Options::empty();
     options.insert(
         Options::ENABLE_TABLES
@@ -64,26 +74,26 @@ fn render_inner(text: &str) -> Vec<RenderedLine> {
             | Options::ENABLE_FOOTNOTES
             | Options::ENABLE_TASKLISTS,
     );
-    let mut renderer = Renderer::new();
+    let mut renderer = Renderer::new(base);
     for event in Parser::new_ext(text, options) {
         renderer.push(event);
     }
     renderer.finish()
 }
 
-fn cache_get(text: &str) -> Option<Vec<RenderedLine>> {
-    lock().get(text).cloned()
+fn cache_get(text: &str, base: Style) -> Option<Vec<RenderedLine>> {
+    lock().get(&(text.to_string(), base)).cloned()
 }
 
-fn cache_put(key: String, value: Vec<RenderedLine>) {
+fn cache_put(text: &str, base: Style, value: Vec<RenderedLine>) {
     let mut cache = lock();
     if cache.len() >= CACHE_LIMIT {
         cache.clear();
     }
-    cache.insert(key, value);
+    cache.insert((text.to_string(), base), value);
 }
 
-fn lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<RenderedLine>>> {
+fn lock() -> std::sync::MutexGuard<'static, HashMap<(String, Style), Vec<RenderedLine>>> {
     RENDER_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -128,10 +138,12 @@ struct Renderer {
     /// The current line's list marker, kept so wrapped continuation lines
     /// (soft breaks inside the item) repeat it as a hanging indent.
     line_marker: Option<Span<'static>>,
+    /// Base style for plain text; specialized markdown styles patch over it.
+    base: Style,
 }
 
 impl Renderer {
-    fn new() -> Self {
+    fn new(base: Style) -> Self {
         Self {
             lines: Vec::new(),
             current: Vec::new(),
@@ -143,6 +155,7 @@ impl Renderer {
             table: None,
             pending_marker: false,
             line_marker: None,
+            base,
         }
     }
 
@@ -350,7 +363,7 @@ impl Renderer {
     fn text_style(&self) -> Style {
         let base = match self.heading {
             Some(level) => theme::heading(level as u8),
-            None => theme::body_text(),
+            None => self.base,
         };
         self.inline
             .iter()

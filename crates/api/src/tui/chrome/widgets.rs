@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Alignment, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -17,14 +17,19 @@ use ravyra_infrastructure::tools::internet::tor::LiveTorInfo;
 /// pane; the inset is what makes the box look like a box.
 pub const CHAT_INSET: u16 = 1;
 
-/// Width available to the conversation's text: the pane minus its two borders
-/// and the inset on both sides.
+/// Columns reserved inside the chat pane for the mouse-usable scrollbar. It
+/// lives in the right inset's outer column, just inside the rounded border.
+pub const SCROLLBAR_WIDTH: u16 = 1;
+
+/// Width available to the conversation's text: the pane minus its two borders,
+/// the inset on both sides, and the scrollbar column.
 ///
 /// Every consumer of the chat's text width MUST go through this — the wrap
 /// width, the image anchors and the test harness all have to agree, or the
 /// image ends up misaligned with the text beside it.
 pub fn chat_inner_width(area: Rect) -> u16 {
-    area.width.saturating_sub(2 + CHAT_INSET * 2)
+    area.width
+        .saturating_sub(2 + CHAT_INSET * 2 + SCROLLBAR_WIDTH)
 }
 
 /// The rect the conversation's text actually occupies: inside both borders and
@@ -40,6 +45,94 @@ pub fn chat_text_rect(area: Rect) -> Rect {
         width: chat_inner_width(area),
         height: area.height.saturating_sub(2),
     }
+}
+
+/// The single scrollbar column, vertically spanning the chat's interior.
+///
+/// Rendering and pointer hit-testing both use this rect, so the column the
+/// user grabs is exactly the column drawn.
+pub fn chat_scrollbar_rect(area: Rect) -> Rect {
+    Rect {
+        x: area.right().saturating_sub(1 + SCROLLBAR_WIDTH).max(area.x),
+        y: area.y + 1,
+        width: SCROLLBAR_WIDTH.min(area.width.saturating_sub(2)),
+        height: area.height.saturating_sub(2),
+    }
+}
+
+/// `(thumb_top, thumb_len)` in rows relative to the scrollbar rect, or `None`
+/// when the whole transcript fits and there is nothing to scroll.
+///
+/// One geometry function serves both rendering and drag hit-testing: the thumb
+/// moves under the pointer instead of jumping on grab, and clicking the track
+/// places the thumb where the user clicked.
+pub fn scrollbar_thumb(
+    scroll: u16,
+    total_visual: u16,
+    view_height: u16,
+    track_height: u16,
+) -> Option<(u16, u16)> {
+    if track_height == 0 || view_height == 0 || total_visual <= view_height {
+        return None;
+    }
+    let max_scroll = total_visual - view_height;
+    let track = usize::from(track_height);
+    let total = usize::from(total_visual);
+    let thumb_len = ((track * usize::from(view_height) + total / 2) / total).clamp(1, track) as u16;
+    let travel = track_height - thumb_len;
+    let scroll = scroll.min(max_scroll);
+    let top = ((usize::from(scroll) * usize::from(travel) + usize::from(max_scroll) / 2)
+        / usize::from(max_scroll)) as u16;
+    Some((top.min(travel), thumb_len))
+}
+
+/// Scroll offset that puts the thumb's top at `thumb_top`. The inverse of
+/// [`scrollbar_thumb`], rounded the same way so a drag round-trips cleanly.
+pub fn scrollbar_scroll_for_thumb(
+    thumb_top: u16,
+    total_visual: u16,
+    view_height: u16,
+    track_height: u16,
+) -> u16 {
+    let Some((_, thumb_len)) = scrollbar_thumb(0, total_visual, view_height, track_height) else {
+        return 0;
+    };
+    let travel = track_height.saturating_sub(thumb_len);
+    if travel == 0 {
+        return 0;
+    }
+    let max_scroll = total_visual.saturating_sub(view_height);
+    // `travel` is inclusive: a thumb dragged to the last track row must reach
+    // the very bottom of the transcript, not stop one screenful short.
+    let top = usize::from(thumb_top.min(travel));
+    ((top * usize::from(max_scroll) + usize::from(travel) / 2) / usize::from(travel)) as u16
+}
+
+/// Draw the scrollbar's track and thumb in its reserved column.
+pub fn draw_chat_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    scroll: u16,
+    total_visual: u16,
+    view_height: u16,
+) {
+    let rect = chat_scrollbar_rect(area);
+    let Some((thumb_top, thumb_len)) =
+        scrollbar_thumb(scroll, total_visual, view_height, rect.height)
+    else {
+        return;
+    };
+    let rows: Vec<Line<'static>> = (0..rect.height)
+        .map(|row| {
+            let (symbol, style) = if row >= thumb_top && row < thumb_top + thumb_len {
+                (glyphs::scrollbar_thumb(), theme::scrollbar_thumb())
+            } else {
+                (glyphs::scrollbar_track(), theme::scrollbar_track())
+            };
+            Line::from(Span::styled(symbol, style))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), rect);
 }
 
 /// What the header bar needs to draw itself (built by the app each frame).
@@ -422,9 +515,9 @@ pub fn draw_chat(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(theme::chat_border())
-        .padding(Padding::horizontal(CHAT_INSET))
         .title(title)
         .title_style(theme::ravyra_label());
+    frame.render_widget(&block, area);
     // `Paragraph` composes every line it is handed before it writes the first
     // visible row, so passing the whole transcript makes a frame cost
     // O(scrollback): 20 ms per frame on a long session, against 1 ms for the
@@ -437,12 +530,14 @@ pub fn draw_chat(
     };
     // Lines arrive pre-wrapped to the pane width from the app, so this wrap
     // is a safety net only — it keeps pathological lines visible instead of
-    // silently truncating them.
+    // silently truncating them. The paragraph occupies the text rect directly,
+    // so its wrap width matches `chat_inner_width` in every path and can never
+    // write into the inset or the scrollbar column.
     let paragraph = Paragraph::new(text)
-        .block(block)
         .scroll((offset, 0))
         .wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph, chat_text_rect(area));
+    draw_chat_scrollbar(frame, area, scroll, total_visual, view_height);
 }
 
 /// Logical row range covering the visible window, or `None` when rows are not
@@ -848,10 +943,12 @@ pub fn draw_status(frame: &mut Frame, area: Rect, status: Line) {
 /// Pure function of the area so render and click routing agree.
 pub fn follow_pill_rect(area: Rect) -> Rect {
     const WIDTH: u16 = 15;
+    // Stop before the scrollbar column so an active follow pill never paints
+    // over the track the user is about to grab.
     Rect {
-        x: area.right().saturating_sub(WIDTH + 1),
+        x: area.right().saturating_sub(WIDTH + 1 + SCROLLBAR_WIDTH),
         y: area.bottom().saturating_sub(2),
-        width: WIDTH.min(area.width.saturating_sub(2)),
+        width: WIDTH.min(area.width.saturating_sub(2 + SCROLLBAR_WIDTH)),
         height: 1,
     }
 }
@@ -905,20 +1002,20 @@ mod tests {
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
                     .expect("backend");
             slow.draw(|f| {
-                // The reference must carry the same geometry as `draw_chat`,
-                // padding included: this test compares the *slice* against the
-                // *full render*, so a differing inset would only ever show up
-                // as a one-cell shift on every row.
+                // The reference must carry the same geometry as `draw_chat`:
+                // full-pane border plus the text rect that reserves the inset
+                // and the scrollbar column. A differing inset would only ever
+                // show up as a one-cell shift on every row.
                 let block = Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .padding(Padding::horizontal(CHAT_INSET))
                     .title(" x ");
+                block.render(area, f.buffer_mut());
                 Paragraph::new(lines.clone())
-                    .block(block)
                     .scroll((scroll, 0))
                     .wrap(Wrap { trim: false })
-                    .render(area, f.buffer_mut());
+                    .render(chat_text_rect(area), f.buffer_mut());
+                draw_chat_scrollbar(f, area, scroll, lines.len() as u16, view_height);
             })
             .expect("draw");
 
@@ -961,6 +1058,84 @@ mod tests {
         let lines = vec![Line::from("a"), Line::from("b")];
         assert_eq!(prewrapped_window(&lines, 0, 2, 8), Some((0, 2)));
         assert_eq!(prewrapped_window(&lines, 1, 2, 8), Some((1, 2)));
+    }
+
+    /// The thumb geometry and its inverse must agree across pane sizes and
+    /// positions: dragging the thumb to either end reaches the start or the
+    /// exact tail of the scrollback, and a round trip lands within one row.
+    #[test]
+    fn scrollbar_thumb_and_inverse_round_trip() {
+        assert_eq!(
+            scrollbar_thumb(0, 10, 10, 10),
+            None,
+            "fitting content has no bar"
+        );
+        for (total, view, track) in [(100u16, 10, 10), (400, 8, 12), (21, 20, 20), (1000, 5, 4)] {
+            let max = total - view;
+            for scroll in [0, max / 4, max / 2, max] {
+                let (top, len) = scrollbar_thumb(scroll, total, view, track)
+                    .expect("scrollable transcript has a thumb");
+                assert!(len >= 1 && len <= track);
+                assert!(top + len <= track);
+                let back = scrollbar_scroll_for_thumb(top, total, view, track);
+                let (back_top, _) = scrollbar_thumb(back, total, view, track)
+                    .expect("inverse scroll stays scrollable");
+                assert_eq!(
+                    back_top, top,
+                    "total {total} view {view} track {track}: thumb top {top} did not round-trip"
+                );
+                // On a short bar each track row covers several transcript rows,
+                // so the offset can only be recovered to that resolution.
+                let step = max.div_ceil(track.saturating_sub(len).max(1)) + 1;
+                assert!(
+                    back.abs_diff(scroll) <= step,
+                    "total {total} view {view} track {track}: scroll {scroll} -> top {top} -> {back}"
+                );
+            }
+            assert_eq!(scrollbar_scroll_for_thumb(0, total, view, track), 0);
+            assert_eq!(
+                scrollbar_scroll_for_thumb(track, total, view, track),
+                max,
+                "dragging past the last track row must reach the tail"
+            );
+        }
+    }
+
+    /// The bar occupies one column just inside the right border, separated
+    /// from the text by the right inset, and disappears when nothing scrolls.
+    #[test]
+    fn scrollbar_lives_in_its_reserved_column() {
+        let area = Rect::new(0, 0, 40, 10);
+        let bar = chat_scrollbar_rect(area);
+        assert_eq!(bar.width, 1);
+        assert_eq!(bar.x, area.right() - 2);
+        assert_eq!(bar.height, area.height - 2);
+        assert_eq!(chat_text_rect(area).right() + CHAT_INSET, bar.x);
+
+        for (total, expect_bar) in [(5u16, false), (50, true)] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                    .expect("backend");
+            terminal
+                .draw(|f| draw_chat_scrollbar(f, area, 0, total, bar.height))
+                .expect("draw");
+            let buf = terminal.backend().buffer();
+            let glyphs = (bar.y..bar.bottom())
+                .map(|y| buf[(bar.x, y)].symbol())
+                .collect::<Vec<_>>();
+            if expect_bar {
+                assert!(
+                    glyphs.contains(&glyphs::scrollbar_thumb())
+                        && glyphs.contains(&glyphs::scrollbar_track()),
+                    "a scrollable chat must draw both track and thumb"
+                );
+            } else {
+                assert!(
+                    glyphs.iter().all(|g| *g == " "),
+                    "fitting content must leave the bar column empty"
+                );
+            }
+        }
     }
 
     /// The pane height the app measures must cover every row `draw_input`

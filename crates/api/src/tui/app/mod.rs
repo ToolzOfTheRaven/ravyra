@@ -74,7 +74,7 @@ use model::StreamingBuf;
 pub use model::{AgentState, InputAction, ToolDiff, ToolImage, TranscriptItem, UiEvent};
 use ravyra_infrastructure::models::ModelConfig;
 use recall::RecallCounts;
-use selection::{PendingDrag, TextSelection};
+use selection::{PendingDrag, PendingScrollbarDrag, TextSelection};
 use throughput::Throughput;
 
 pub struct App {
@@ -181,6 +181,8 @@ pub struct App {
     selection: Option<TextSelection>,
     /// Left-button press awaiting either a click or a drag release.
     pending_drag: Option<PendingDrag>,
+    /// Left-button press on the conversation scrollbar's track or thumb.
+    pending_scrollbar_drag: Option<PendingScrollbarDrag>,
     /// True while a compaction pass is running. Orthogonal to `state`: the
     /// turn is busy either way, but the status bar must distinguish a
     /// summarizer call from a model stream.

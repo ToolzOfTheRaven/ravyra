@@ -30,6 +30,14 @@ pub(super) struct PendingDrag {
     pub(super) moved: bool,
 }
 
+/// State of an in-progress left-button drag on the conversation scrollbar.
+/// `grab_offset` is the row inside the thumb where the pointer went down, so
+/// the thumb moves with the pointer instead of snapping its top to the cursor.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingScrollbarDrag {
+    pub(super) grab_offset: u16,
+}
+
 /// One wrapped visual row, mapped back to its logical transcript line and
 /// the inclusive cell range it covers there.
 #[derive(Clone, Copy, Debug)]

@@ -505,6 +505,17 @@ pub fn chat_border() -> Style {
     Style::default().fg(tint(palette().border))
 }
 
+/// Conversation scrollbar thumb: visible against the track without competing
+/// with the transcript, and still distinct when colors are stripped.
+pub fn scrollbar_thumb() -> Style {
+    Style::default().fg(tint(palette().border_accent))
+}
+
+/// Conversation scrollbar track.
+pub fn scrollbar_track() -> Style {
+    Style::default().fg(tint(palette().border))
+}
+
 pub fn user_text() -> Style {
     Style::default().fg(tint(palette().text))
 }

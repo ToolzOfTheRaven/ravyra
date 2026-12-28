@@ -2,21 +2,35 @@
 
 use crate::tui::chrome::glyphs;
 use crate::tui::chrome::widgets::{self, chat_inner_width};
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 
 use super::App;
 use super::clipboard::{copy_to_clipboard, looks_like_path};
 use super::model::TranscriptItem;
-use super::selection::{CellPos, PendingDrag, TextSelection, selection_text, visual_rows_map};
+use super::selection::{
+    CellPos, PendingDrag, PendingScrollbarDrag, TextSelection, selection_text, visual_line_count,
+    visual_rows_map,
+};
 impl App {
-    /// Begin a mouse interaction. A press starts a potential selection; a
-    /// press that is released without moving is dispatched as a click.
+    /// Begin a mouse interaction. A press on the conversation scrollbar grabs
+    /// its thumb or pages the track; anywhere else starts a potential text
+    /// selection that becomes a click if the button is released without moving.
     pub fn handle_mouse_down(&mut self, x: u16, y: u16) {
         let pill = widgets::follow_pill_rect(self.chat_area);
         if x >= pill.x && x < pill.right() && y >= pill.y && y < pill.bottom() {
             self.auto_scroll = true;
             self.new_output = false;
             self.pending_drag = None;
+            return;
+        }
+        let bar = widgets::chat_scrollbar_rect(self.chat_area);
+        if x >= bar.x && x < bar.right() && y >= bar.y && y < bar.bottom() {
+            self.pending_drag = None;
+            self.selection = None;
+            if let Some(grab_offset) = self.scrollbar_grab_offset(y) {
+                self.pending_scrollbar_drag = Some(PendingScrollbarDrag { grab_offset });
+            }
             return;
         }
         if let Some(cell) = self.mouse_cell(x, y, false) {
@@ -29,9 +43,16 @@ impl App {
         }
     }
 
-    /// Extend the selection while the left button is held. Coordinates
-    /// outside the viewport are clamped so dragging past an edge still works.
+    /// Extend the selection while the left button is held, or drag the
+    /// scrollbar thumb. Coordinates outside the viewport clamp so dragging
+    /// past an edge still works.
     pub fn handle_mouse_drag(&mut self, x: u16, y: u16) {
+        if let Some(drag) = self.pending_scrollbar_drag {
+            if let Some(target) = self.scrollbar_target(y, drag.grab_offset) {
+                self.scroll_to(target);
+            }
+            return;
+        }
         let Some(drag) = self.pending_drag else {
             return;
         };
@@ -50,9 +71,16 @@ impl App {
         });
     }
 
-    /// Finish a drag: copy the highlighted text. A no-movement press keeps
-    /// the old click behavior (tool cards, click-to-copy paths).
+    /// Finish a drag: copy the highlighted text, or settle the scrollbar at
+    /// the release row. A no-movement press keeps the old click behavior (tool
+    /// cards, click-to-copy paths).
     pub fn handle_mouse_up(&mut self, x: u16, y: u16) {
+        if let Some(drag) = self.pending_scrollbar_drag.take() {
+            if let Some(target) = self.scrollbar_target(y, drag.grab_offset) {
+                self.scroll_to(target);
+            }
+            return;
+        }
         let Some(drag) = self.pending_drag.take() else {
             return;
         };
@@ -73,6 +101,56 @@ impl App {
         if !text.is_empty() {
             let _ = copy_to_clipboard(&text);
         }
+    }
+
+    /// Scrollbar geometry and the transcript height it represents. Rendering
+    /// and pointer handling measure these the same way, so the thumb lines up
+    /// with the text even after a resize or a card collapse.
+    fn scrollbar_geometry(&self) -> (Rect, u16, u16) {
+        let rect = widgets::chat_scrollbar_rect(self.chat_area);
+        let width = chat_inner_width(self.chat_area);
+        let (lines, _) = self.chat_lines(width);
+        let total_visual = visual_line_count(&lines, width);
+        let view_height = self.chat_area.height.saturating_sub(2);
+        (rect, total_visual, view_height)
+    }
+
+    /// Where a press on the scrollbar column landed inside the thumb.
+    ///
+    /// Pressing the thumb returns its grab offset so dragging does not snap
+    /// the thumb; pressing the track centers the thumb on the click and pages
+    /// straight there, returning the offset for any subsequent drag.
+    fn scrollbar_grab_offset(&mut self, y: u16) -> Option<u16> {
+        let (rect, total_visual, view_height) = self.scrollbar_geometry();
+        self.max_scroll = total_visual.saturating_sub(view_height);
+        let (thumb_top, thumb_len) =
+            widgets::scrollbar_thumb(self.view_scroll, total_visual, view_height, rect.height)?;
+        let row = y.saturating_sub(rect.y);
+        if row >= thumb_top && row < thumb_top + thumb_len {
+            return Some(row - thumb_top);
+        }
+        let grab_offset = thumb_len / 2;
+        let target = widgets::scrollbar_scroll_for_thumb(
+            row.saturating_sub(grab_offset),
+            total_visual,
+            view_height,
+            rect.height,
+        );
+        self.scroll_to(target);
+        Some(grab_offset)
+    }
+
+    /// Scroll offset that places the grabbed thumb row under `y`.
+    fn scrollbar_target(&mut self, y: u16, grab_offset: u16) -> Option<u16> {
+        let (rect, total_visual, view_height) = self.scrollbar_geometry();
+        self.max_scroll = total_visual.saturating_sub(view_height);
+        widgets::scrollbar_thumb(self.view_scroll, total_visual, view_height, rect.height)?;
+        Some(widgets::scrollbar_scroll_for_thumb(
+            y.saturating_sub(rect.y).saturating_sub(grab_offset),
+            total_visual,
+            view_height,
+            rect.height,
+        ))
     }
 
     /// Map a screen point to a virtual transcript cell. With `clamp`, points
@@ -392,5 +470,128 @@ mod tests {
         assert_eq!(app.scroll, scroll_before, "transcript must not scroll");
         // Two lines of content: scroll clamps, but the overlay stays open.
         assert!(app.preview.is_some());
+    }
+
+    /// App with enough transcript to scroll, settled at the tail. The returned
+    /// terminal holds the frame the user would be looking at before grabbing
+    /// the bar, so thumb coordinates come from drawn cells.
+    fn scrollable_app(w: u16, h: u16) -> (App, ratatui::Terminal<ratatui::backend::TestBackend>) {
+        let mut app = seeded_app();
+        app.transcript.clear();
+        for i in 0..40 {
+            app.transcript.push(TranscriptItem::Assistant {
+                content: format!("paragraph {i} with enough words to scroll over the pane"),
+                cancelled: false,
+                thinking_open: false,
+            });
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        for _ in 0..50 {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                break;
+            }
+        }
+        (app, terminal)
+    }
+
+    /// Rows of the drawn thumb glyph in the scrollbar column.
+    fn thumb_rows(
+        app: &App,
+        terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    ) -> Vec<u16> {
+        let bar = widgets::chat_scrollbar_rect(app.chat_area);
+        let buf = terminal.current_buffer_mut();
+        (bar.y..bar.bottom())
+            .filter(|&y| buf[(bar.x, y)].symbol() == crate::tui::chrome::glyphs::scrollbar_thumb())
+            .collect()
+    }
+
+    /// Grabbing the middle of the thumb must not jump the view, and dragging
+    /// it towards the top must scroll the transcript without selecting text.
+    #[test]
+    fn scrollbar_thumb_drag_scrolls_without_jumping_or_selecting() {
+        let (mut app, mut terminal) = scrollable_app(80, 30);
+        let bar = widgets::chat_scrollbar_rect(app.chat_area);
+        let rows = thumb_rows(&app, &mut terminal);
+        assert!(
+            rows.len() >= 2 && rows.len() < usize::from(bar.height),
+            "test needs a visible thumb shorter than the track, got {rows:?}"
+        );
+        let grabbed = rows[rows.len() / 2];
+        let before = app.view_scroll;
+        assert!(before > 0, "test must start scrolled down");
+
+        app.handle_mouse_down(bar.x, grabbed);
+        assert_eq!(
+            app.view_scroll, before,
+            "grabbing the thumb jumped the view"
+        );
+        assert!(app.pending_scrollbar_drag.is_some());
+        app.handle_mouse_drag(bar.x, bar.y);
+        app.handle_mouse_up(bar.x, bar.y);
+        assert!(
+            app.scroll < before / 2,
+            "dragging the thumb to the top only moved {} -> {}",
+            before,
+            app.scroll
+        );
+        assert!(!app.auto_scroll, "scrolling up must release auto-follow");
+        assert!(app.selection.is_none(), "scrollbar drag selected text");
+
+        for _ in 0..50 {
+            let mut frame = terminal.get_frame();
+            app.render(&mut frame);
+            if !app.is_animating() {
+                break;
+            }
+        }
+        let after = thumb_rows(&app, &mut terminal);
+        assert!(
+            after.first().copied().unwrap_or(u16::MAX) < grabbed,
+            "thumb did not move up on screen: {after:?}"
+        );
+    }
+
+    /// Clicking the track pages there immediately, and dragging from the top
+    /// to the bottom of the track reaches the exact tail of the transcript.
+    #[test]
+    fn scrollbar_track_click_and_drag_reach_both_ends() {
+        let (mut app, _terminal) = scrollable_app(80, 30);
+        let bar = widgets::chat_scrollbar_rect(app.chat_area);
+        assert_eq!(app.scroll, app.max_scroll, "start at the tail");
+
+        app.handle_mouse_down(bar.x, bar.y);
+        app.handle_mouse_up(bar.x, bar.y);
+        assert_eq!(
+            app.scroll, 0,
+            "clicking the top of the track goes to the top"
+        );
+        assert!(!app.auto_scroll);
+
+        app.handle_mouse_down(bar.x, bar.y);
+        app.handle_mouse_drag(bar.x, bar.bottom() - 1);
+        app.handle_mouse_up(bar.x, bar.bottom() - 1);
+        assert_eq!(
+            app.scroll, app.max_scroll,
+            "dragging to the bottom of the track must reach the tail"
+        );
+        assert!(app.auto_scroll, "reaching the tail resumes auto-follow");
+    }
+
+    /// Pressing the scrollbar column is never the start of a text selection,
+    /// even when the content fits and no bar is drawn.
+    #[test]
+    fn scrollbar_press_never_starts_a_text_selection() {
+        let mut app = mouse_app("scrollbar-empty");
+        let bar = widgets::chat_scrollbar_rect(app.chat_area);
+        app.handle_mouse_down(bar.x, bar.y);
+        app.handle_mouse_drag(bar.x, bar.y + 2);
+        app.handle_mouse_up(bar.x, bar.y + 2);
+        assert!(app.pending_drag.is_none());
+        assert!(app.pending_scrollbar_drag.is_none());
+        assert!(app.selection.is_none());
     }
 }
