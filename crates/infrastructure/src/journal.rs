@@ -91,6 +91,12 @@ pub struct Entry {
     pub heading: String,
     /// Body lines beneath the heading, joined with newlines.
     pub body: String,
+    /// Whether [`MAX_ENTRY_CHARS`] cut this entry's body at write time.
+    ///
+    /// Only ever true for an entry this process appended: a parsed entry has no
+    /// way to know whether its text was capped years ago, so it reports `false`
+    /// rather than guessing from a trailing ellipsis.
+    pub truncated: bool,
 }
 
 /// Append an entry to the journal, creating the file if needed.
@@ -106,19 +112,27 @@ pub fn append(home: &Path, text: &str) -> anyhow::Result<Entry> {
         "journal entry is empty — write something worth reading back later"
     );
 
-    let entry = Entry {
-        heading: heading_of(first_line(trimmed)).to_string(),
-        body: rest_of(trimmed).to_string(),
-    };
+    let heading = heading_of(first_line(trimmed)).to_string();
+    let body = rest_of(trimmed);
 
     // The heading is always rewritten as `## …`, whatever level was written.
     // Normalizing rather than passing it through is what keeps the file
     // parseable: `parse_entries` only recognises `## `, so a `#` or `###`
     // heading would be written verbatim and then read back as nothing — the
     // entry's first line would vanish.
-    let mut block = format!("## {}\n", entry.heading);
-    if !entry.body.is_empty() {
-        block.push_str(&truncate_chars(&entry.body, MAX_ENTRY_CHARS));
+    let mut block = format!("## {heading}\n");
+    // The cap is reported, not applied in silence. A writer whose words were
+    // cut needs to be told, because the only other signal is a trailing `…`
+    // that reads like their own punctuation.
+    //
+    // Counted against the cap, never by comparing against `capped`: the cap is
+    // in chars and `len` is in bytes, so an overflow whose extra chars happen to
+    // total the ellipsis's three bytes would compare equal and report a cut
+    // entry as intact.
+    let truncated = body.chars().count() > MAX_ENTRY_CHARS;
+    let capped = truncate_chars(&body, MAX_ENTRY_CHARS);
+    if !body.is_empty() {
+        block.push_str(&capped);
         block.push('\n');
     }
 
@@ -139,7 +153,14 @@ pub fn append(home: &Path, text: &str) -> anyhow::Result<Entry> {
     }
     prefix.push_str(&block);
     crate::tools::atomic_write(&path, prefix.as_bytes())?;
-    Ok(entry)
+    // Return what was *stored*, not what was passed in: the receipt counts these
+    // chars back to the writer, and a capped body reported at full length would
+    // be the same overstatement this fix exists to remove.
+    Ok(Entry {
+        heading,
+        body: capped,
+        truncated,
+    })
 }
 
 /// The most recent entries, **newest first**.
@@ -202,6 +223,7 @@ fn parse_entries(raw: &str) -> Vec<Entry> {
             current = Some(Entry {
                 heading: heading.trim().to_string(),
                 body: String::new(),
+                truncated: false,
             });
             continue;
         }
@@ -297,12 +319,25 @@ fn append_action(
         .as_str()
         .context("journal append missing 'entry'")?;
     let entry = append(dir, text)?;
-    Ok(serde_json::json!({
+    let chars = entry.heading.chars().count() + entry.body.chars().count();
+    let mut result = serde_json::json!({
         "ok": true,
         "scope": scope.label(),
+        // The heading alone reads like a summary of the entry, which is exactly
+        // how a whole multi-paragraph write looks dropped. `chars` is what
+        // proves the body landed.
         "appended": entry.heading,
+        "chars": chars,
+        "truncated": entry.truncated,
         "path": journal_path(dir).display().to_string(),
-    }))
+    });
+    if entry.truncated {
+        result["note"] = serde_json::Value::from(format!(
+            "the body was capped at {MAX_ENTRY_CHARS} chars and the rest was not written — \
+             split it across two entries if the ending matters"
+        ));
+    }
+    Ok(result)
 }
 
 /// JSON schema for the tool, injected into the system prompt.
@@ -496,14 +531,55 @@ mod tests {
         std::fs::remove_dir_all(home).ok();
     }
 
+    /// The truncation flag must survive an overflow whose extra bytes are few.
+    ///
+    /// `truncate_chars` cuts at `MAX_ENTRY_CHARS - 1` chars and appends a `…`
+    /// that is one char but three bytes. An overflow of two chars totalling three
+    /// bytes therefore leaves the byte length unchanged — comparing `len` would
+    /// call that entry intact. Counting chars is what cannot be fooled.
+    #[test]
+    fn a_three_byte_overflow_is_still_reported_as_truncated() {
+        let home = temp_home("three-byte-overflow");
+        // 599 ASCII + 'é' (2 bytes) + 'z' (1 byte) = 601 chars, 602 bytes.
+        // The capped form is 599 ASCII + '…' = 600 chars, also 602 bytes.
+        let mut body = "a".repeat(MAX_ENTRY_CHARS - 1);
+        body.push('é');
+        body.push('z');
+        assert_eq!(body.chars().count(), MAX_ENTRY_CHARS + 1);
+
+        let entry = append(&home, &format!("## Edge\n{body}")).unwrap();
+        assert!(entry.truncated, "byte lengths match; chars must not");
+        assert!(
+            entry.body.chars().count() <= MAX_ENTRY_CHARS,
+            "the stored body respects the cap"
+        );
+        std::fs::remove_dir_all(home).ok();
+    }
+
     /// Long bodies are capped at write time so the file itself stays readable.
     #[test]
     fn a_long_body_is_capped_on_write() {
         let home = temp_home("cap");
-        append(&home, &format!("## Long\n{}", "啊".repeat(1_000))).unwrap();
+        let entry = append(&home, &format!("## Long\n{}", "啊".repeat(1_000))).unwrap();
+        assert!(entry.truncated, "the writer must be told the cap bit");
         let entries = read_entries(&home);
         assert!(entries[0].body.chars().count() <= MAX_ENTRY_CHARS);
         assert!(entries[0].body.ends_with('…'));
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// A multi-paragraph entry keeps its blank lines, and a short one reports no
+    /// truncation. The character count in the receipt exists because a heading
+    /// alone reads like a summary — a complete write looks dropped without it.
+    #[test]
+    fn a_multi_paragraph_entry_keeps_its_paragraphs() {
+        let home = temp_home("multi");
+        let entry = append(&home, "## Harness\nFirst.\n\nSecond.\n\nThird.").unwrap();
+        assert!(!entry.truncated);
+        assert_eq!(entry.body.lines().count(), 5, "blank lines survive");
+
+        let read = read_entries(&home);
+        assert_eq!(read[0].body, entry.body, "the body round-trips intact");
         std::fs::remove_dir_all(home).ok();
     }
 
@@ -563,6 +639,11 @@ mod tests {
         });
         let result = crate::tools::dispatch(&mut ctx, &call).await.unwrap();
         assert_eq!(result["appended"], "Today");
+        assert_eq!(result["truncated"], false);
+        assert!(
+            result["chars"].as_u64().unwrap() > "Today".chars().count() as u64,
+            "the receipt must account for the body, not just the heading"
+        );
 
         let read = crate::tools::dispatch(
             &mut ctx,
