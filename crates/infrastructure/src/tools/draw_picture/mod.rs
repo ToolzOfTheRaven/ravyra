@@ -91,7 +91,7 @@ pub fn schema() -> Value {
 
     add(
         "action",
-        "string, required — one of: new, pixel, pixels, rect, erase, round_rect, line, polyline, curve, arc, circle, ellipse, polygon, fill, gradient, dither, noise, spray, sprite, text, outline, shadow, blur, adjust, copy, flip, rotate, replace, symmetry, resize, crop, import, pick, vignette, settings, palette, palette_preset, palette_show, palette_clear, inspect, status, view, save, clear, undo, redo, batch. Start with new; view to inspect; save to write a PNG. Shapes have no ids and cannot be deleted — use `erase` to paint a region back to the background instead of repainting over a mistake.",
+        "string, required — one of: new, pixel, pixels, rect, erase, round_rect, line, polyline, curve, arc, circle, ellipse, polygon, fill, gradient, dither, noise, spray, sprite, text, outline, shadow, blur, adjust, copy, flip, rotate, replace, symmetry, resize, crop, import, pick, vignette, settings, palette, palette_preset, palette_show, palette_clear, inspect, status, view, save, clear, undo, redo, batch. Start with new; view to inspect; save to write a PNG. Shapes have no ids and cannot be deleted — use `erase` to restore a region to the backdrop instead of repainting over a mistake. The backdrop is the canvas as it stood before the current layer of paint (a fresh fill, or any full-canvas opaque paint such as a sky gradient), so `erase` puts back what was actually there rather than one flat color.",
     );
     add(
         "ops",
