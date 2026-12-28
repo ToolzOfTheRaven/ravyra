@@ -24,8 +24,8 @@ cargo run -- "read src/main.rs and summarize it"  # one-shot
 
 `rust-toolchain.toml` pins the toolchain, so `rustup` picks the right one by
 itself. tests live inline in the module they cover; `#[tokio::test]` for async.
-eight tests are `#[ignore]`d because they need a live inference server, a real
-Tor bootstrap, or they render audio for a human to listen to — do not unignore
+five tests are `#[ignore]`d — one writes the readme screenshot by hand, the
+rest need a live inference server or a real Tor bootstrap. do not unignore
 them to make a run look greener.
 
 > **local sandbox note:** if `cargo test` dies with `SIGXFSZ` while linking, your
