@@ -161,7 +161,11 @@ pub fn schema() -> Value {
     );
     add(
         "density",
-        "number 0-1, for dither (default 0.5) / noise (default 0.3)",
+        "number 0-1, for dither (default 0.5) / noise (default 0.3) / spray (default 0.25)",
+    );
+    add(
+        "falloff",
+        "number 0-1, for spray (default 0.5) - rim softness: 0 = flat speckle to a hard edge, 1 = airbrush thinning toward the rim. Use 0.8-1.0 for glows and haze, 0 for grain.",
     );
     add("seed", "integer, for noise — repeatable random seed");
     add(
@@ -174,7 +178,7 @@ pub fn schema() -> Value {
     );
     add(
         "text",
-        "string, for text — label in the built-in 3x5 font; '\\n' starts a new line",
+        "string, for text — label in the built-in 3x5 font; '\\n' starts a new line. The font is TINY: pass scale 2-4 on any canvas larger than ~96px or the glyphs render as unreadable specks.",
     );
     add(
         "name",
@@ -195,7 +199,7 @@ pub fn schema() -> Value {
     add("thickness", "number 0.5-64 — stroke width (default 1)");
     add(
         "softness",
-        "number, for shadow (default 4) / blur (default 2) — softness radius in pixels; for vignette it is the falloff radius in pixels (default a third of the region's half-edge)",
+        "number, for shadow (default 4) / blur (default 2) — softness radius in pixels; for vignette it is the falloff radius in pixels (default a third of the region's half-edge). Larger = a gentler, wider darkening.",
     );
     add(
         "feather",
