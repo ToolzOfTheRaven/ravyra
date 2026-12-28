@@ -217,7 +217,6 @@ function-calling:
 | 📊 | `context` | her own budget: tokens used, window size, what compaction dropped |
 | 🧅 | `internet` | search / fetch / download, all through embedded Tor |
 | 🎨 | `draw_picture` | a persistent RGBA raster studio, 47 actions, undo, palettes |
-| 🔔 | `sound` | additive synthesis → WAV, plus `mix`, `sequence` and a cochleagram `analyze` |
 | 👁️ | `view_image` | show an image to the model — only advertised to vision models |
 
 Independent calls in one message run **concurrently** — `read`, `seek` and
