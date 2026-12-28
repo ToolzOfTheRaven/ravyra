@@ -1552,7 +1552,10 @@ mod tests {
         rank_definitions(&mut found, "run");
 
         let names: Vec<&str> = found.iter().map(|f| f.1.name.as_str()).collect();
-        assert_eq!(names[0], "run", "the exact name must take the first line: {names:?}");
+        assert_eq!(
+            names[0], "run",
+            "the exact name must take the first line: {names:?}"
+        );
         assert_eq!(names[1], "runtime", "a prefix beats a substring: {names:?}");
     }
 
@@ -1572,7 +1575,10 @@ mod tests {
         )
         .unwrap();
         let body = out["result"].as_str().unwrap();
-        assert!(body.contains("max_hits"), "must name the binding constraint: {body}");
+        assert!(
+            body.contains("max_hits"),
+            "must name the binding constraint: {body}"
+        );
         assert!(
             !body.contains("byte budget"),
             "must not blame a budget that never bound: {body}"
@@ -1582,7 +1588,9 @@ mod tests {
     #[test]
     fn the_budget_does_not_offer_a_lever_already_pulled() {
         let (ctx, dir) = super::super::test_tool_context();
-        let many: String = (0..200).map(|i| format!("fn widget_{i}() {{}}\n")).collect();
+        let many: String = (0..200)
+            .map(|i| format!("fn widget_{i}() {{}}\n"))
+            .collect();
         std::fs::write(dir.join("many.rs"), many).unwrap();
 
         let out = super::run(

@@ -288,8 +288,10 @@ pub fn run(
     call: &serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
     let action = call["action"].as_str().unwrap_or("read_recent");
-    let scope =
-        Scope::parse(call["scope"].as_str().unwrap_or("mine"), ctx.config.persona.display_name())?;
+    let scope = Scope::parse(
+        call["scope"].as_str().unwrap_or("mine"),
+        ctx.config.persona.display_name(),
+    )?;
     let dir = scope.dir(&ctx.config.home, &ctx.cwd);
     match action {
         "append" => append_action(call, scope, &dir),
