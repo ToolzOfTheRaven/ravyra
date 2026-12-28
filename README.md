@@ -8,28 +8,40 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-1.88%2B_edition_2024-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-1118_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Tests](https://img.shields.io/badge/tests-1129_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Platforms](https://img.shields.io/badge/releases-linux_x86__64_and_aarch64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
-[![Deps](https://img.shields.io/badge/runtime_deps-crates.io_only-c98aa4?style=for-the-badge)](#why-ravyra)
-[![Scope](https://img.shields.io/badge/single--user-local_only-7a3f5c?style=for-the-badge)](#safety-note)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
 
-`cargo build --release` · no runtime dependencies outside crates.io · no cloud, no required API key, no telemetry
+single binary · single user · loopback only · no cloud, no required API key, no telemetry
 
 </div>
 
 ---
 
+<a id="what-you-need"></a>
+
+## what you need
+
+One thing: **a local OpenAI-compatible server.** No account, no API key, no cloud.
+
+```sh
+ravyra --base-url http://127.0.0.1:1234/v1 --model <your-model-id>
+```
+
+The `--model` default is a placeholder from the maintainer's own machine, so pass
+yours. `/models` lists what your server actually serves; `/doctor` tells you what
+is misconfigured.
+
+---
+
 ## 📑 contents
 
-- [why ravyra](#why-ravyra) — and where it differs from the usual harness
-- [install](#install) · [quick start](#quick-start)
-- [the tools](#the-tools) — eleven dispatch arms and the contract behind them
-- [the TUI](#the-tui) — keys, slash commands, diff previews
-- [how it stays coherent](#how-it-stays-coherent) — layered context compaction
-- [network policy](#network-policy) — embedded Tor, and what it is not
-- [configuration](#configuration) · [architecture](#architecture) — four crates, eight ports · [development](#development)
-- [contributing](#contributing) · [safety note](#safety-note) · [disclaimer](#disclaimer)
+- [what you need](#what-you-need) · [why ravyra](#why-ravyra) · [install](#install)
+- [quick start](#quick-start) · [what a turn looks like](#a-turn-looks-like)
+- [the tools](#the-tools) · [the TUI](#the-tui)
+- [configuration](#configuration) · [network policy](#network-policy)
+- [development](#development) · [contributing](#contributing)
+- [safety note](#safety-note) · [disclaimer](#disclaimer)
 
 ---
 
@@ -86,43 +98,16 @@ One line, no sudo, no package manager — it drops the latest release into
 curl -fsSL https://raw.githubusercontent.com/ToolzOfTheRaven/ravyra/main/install.sh | sh
 ```
 
-Open a new shell, then:
-
-```sh
-ravyra                      # interactive TUI
-ravyra "read crates/domain/src/ports.rs and summarize it"   # one-shot
-```
-
 The script verifies the download against the release's `.sha256` and refuses to
 install on a mismatch. Options: `--prefix DIR` (default `~/.local/bin`) and
 `--version TAG` to pin a release.
 
-Releases are **Linux only**, and both architectures build natively — no cross
-compilation, no emulation:
-
-| Platform | Asset |
-|---|---|
-| Linux x86_64 | `ravyra-<tag>-x86_64-linux` |
-| Linux aarch64 | `ravyra-<tag>-aarch64-linux` |
-
-`.github/workflows/release.yml` runs each on its own runner (`ubuntu-latest` and
-`ubuntu-24.04-arm`) and publishes a sibling `.sha256` for it.
-
-**macOS is not published.** The script detects it and tells you plainly, because
-resolving an asset that will never exist is a worse message than a no:
-
-```text
-error: no release asset named ravyra-v0.3.0-aarch64-macos — this platform may
-       not have a build yet. Build from source instead: cargo build --release
-```
-
-macOS users: `cargo build --release` and put `target/release/ravyra` on your
-`PATH`. The harness itself is portable — the Tor client, the tools and the TUI
-all build on macOS — it is the *prebuilt binary* that does not exist.
+Releases are **Linux only** — x86_64 and aarch64, each built natively on its own
+runner with a sibling `.sha256`. **macOS is not published:** the installer says so
+plainly and points you at `cargo build --release`, which works — the harness
+itself is portable, only the prebuilt binary does not exist.
 
 ### updating
-
-Once installed, ravyra replaces itself:
 
 ```sh
 ravyra update
@@ -130,17 +115,11 @@ ravyra update
 
 It downloads the newest release, verifies it against the published `.sha256`,
 renames it over the binary you are running, and starts over as the new version.
-Arguments after `update` are passed through, so `ravyra update --base-url …`
-keeps working across the swap. If you are already current it says so and exits.
-
-Two things worth knowing:
-
-- It swaps the binary by **renaming**, never by writing over it. Linux refuses to
-  open a running executable for writing, so a rename is the only way to replace
-  the binary of a process that is still alive — and it keeps the swap atomic.
-- This is the one command that talks to `github.com` directly instead of through
-  Tor. Bootstrapping a circuit to ask for a version number would be slow, and
-  GitHub rate-limits Tor exits; the payload is checksum-verified either way.
+Arguments after `update` are passed through. It swaps by **renaming**, never by
+writing over a running executable, so the swap is atomic. This is the one command
+that talks to `github.com` directly instead of through Tor — bootstrapping a
+circuit to ask for a version number would be slow, and the payload is
+checksum-verified either way.
 
 ---
 
@@ -155,18 +134,58 @@ cargo build --release
 ./target/release/ravyra "read crates/domain/src/ports.rs and summarize it"
 
 # interactive TUI
-./target/release/ravyra
+./target/release/ravyra --base-url http://127.0.0.1:1234/v1 --model <your-model-id>
 ```
 
-Point it at any OpenAI-compatible server on loopback:
+On the first TUI launch you get a short **two-page persona form** — your name, and
+Ravyra's profile. It is saved to `~/.ravyra/persona.yaml` and never asked again.
+`Esc` skips it, and the form returns next start.
 
-```sh
-./target/release/ravyra --base-url http://127.0.0.1:1234/v1 --model qwen4-35b
+Any OpenAI-compatible server works; the endpoint has to stay on loopback:
+
+| Server | Typical `/v1` base url |
+|---|---|
+| llama.cpp (`llama-server`) | `http://127.0.0.1:8080/v1` |
+| Ollama | `http://127.0.0.1:11434/v1` |
+| LM Studio | `http://127.0.0.1:1234/v1` |
+| vLLM | `http://127.0.0.1:8000/v1` |
+
+> **Loopback by enforcement.** The default endpoint is `127.0.0.1`, and it has to
+> stay there: this is a single-user tool that runs shell commands, and a
+> non-loopback `--base-url` is rejected outright.
+
+---
+
+<a id="a-turn-looks-like"></a>
+
+## 💬 what a turn looks like
+
+One request, and what comes back. The tool names, the read-before-write order and
+the evidence each result carries are the actual contract:
+
+```text
+you: add a --verbose flag to the CLI and tell me what you changed
+
+ravyra: I'll read the CLI first so I match its existing shape.
+
+  📖 read  crates/api/src/cli.rs
+  ← 163 lines
+
+  ✂️ edit  crates/api/src/cli.rs
+  ← matched uniquely, +3 −0
+
+  💻 bash  cargo check --all
+  ← Finished `dev` profile in 4.12s
+
+Done. `--verbose` is a `#[arg(long)]` bool on `Cli`, placed next to the other
+boolean flags so it inherits their help-text ordering. `cargo check` is clean.
 ```
 
-> **Loopback by enforcement.** The default endpoint is `127.0.0.1`, and it has
-> to stay there: this is a single-user tool that runs shell commands, and a
-> non-loopback `--base-url` is rejected outright — the harness is local-only.
+Three things worth noticing. The model **reads before it writes** — the harness
+refuses an `edit` on a file it has not read, so that is not politeness, it is
+enforced. The `edit` result **carries its own evidence**, so no verification
+re-read is needed. And the whole turn is **one model-call chain**, not a scripted
+flow.
 
 ---
 
@@ -210,8 +229,7 @@ Every one of them is built to the same contract, and the contract is the point:
 - **Errors are prompts.** Each one states the violated invariant, the observed
   state, and the corrective action. Recovery takes one step, not a guess.
 - **Successes carry their own evidence.** `edit` returns the edited region, so a
-  verification re-read is never needed. `sound inspect` reads a WAV back so a
-  render can be verified instead of trusted.
+  verification re-read is never needed.
 
 ---
 
@@ -228,6 +246,11 @@ Kitty graphics, a side panel and full mouse support.
 *Not a mockup: the app's own test kit renders a real frame through `App::render`
 and rasterises it, so this cannot drift from the UI it documents. Regenerate it
 with the ignored `the_readme_screenshot` test.*
+
+File edits render as an old/new preview. The "before" side is captured *before*
+the tool runs and resolved against the same working directory the tool writes to,
+so what you review is the file that actually changed — including after a `cd`.
+Paths outside the working directory get no preview rather than an unconfined read.
 
 <details>
 <summary><b>⌨️ keys</b></summary>
@@ -253,11 +276,6 @@ Mouse: wheel scrolls the transcript (or an open overlay), click toggles a card,
 drag selects and copies to the clipboard. Shift-held drags pass through so native
 terminal selection keeps working.
 
-File edits render as an old/new preview. The "before" side is captured *before*
-the tool runs and resolved against the same working directory the tool writes to,
-so what you review is the file that actually changed — including after a `cd`.
-Paths outside the working directory get no preview rather than an unconfined read.
-
 </details>
 
 <details>
@@ -274,83 +292,14 @@ Everything else typed with a leading `/` goes to the model.
 
 ---
 
-<a id="how-it-stays-coherent"></a>
-
-## 🧠 how it stays coherent
-
-Long conversations eat their own context, so the harness does not just drop old
-messages. It compacts them, in layers:
-
-```
-   context grows past the trigger
-              │
-              ▼
-   ┌──────────────────────┐
-   │ 1. archive first     │  ~/.ravyra/compaction-<ts>.jsonl
-   └──────────┬───────────┘
-              ▼
-   ┌──────────────────────┐
-   │ 2. tombstone stale   │  TOOL_RESULT bodies masked, messages kept
-   │    tool results      │  (so tool-call pairing survives)
-   └──────────┬───────────┘
-              ▼
-   ┌──────────────────────┐
-   │ 3. anchored summary  │  10 sections, 5 of them sticky-carried
-   │    + contract check  │  forward *verbatim*
-   └──────────┬───────────┘
-              ▼
-   ┌──────────────────────┐
-   │ 4. checkpoint record │  a restore resumes from the compacted
-   │    appended to JSONL │  context, never re-summarizing history
-   └──────────────────────┘
-```
-
-The summary contract has ten sections — OBJECTIVE, ENVIRONMENT, STATE,
-DECISIONS, ERRORS & LESSONS, USER FACTS, **VOICE**, **SELF NOTES**, NEXT STEP,
-OPEN QUESTIONS. Five are *sticky*: carried forward word-for-word, because
-paraphrase is exactly what flattens a voice and what loses the lessons.
-
-Token counts are a **calibrated heuristic**, not a real tokenizer. The
-character-class weights were fitted against one server; once that server reports
-`usage.prompt_tokens`, the calibration learns the ratio and corrects later
-counts. `token_profile: conservative` is the knob for an endpoint whose
-tokenizer nobody knows.
-
----
-
-<a id="network-policy"></a>
-
-## 🧅 network policy
-
-`internet` is the **only** network-facing tool, and it routes every byte through
-an **embedded Arti Tor client** — no external tor service, no curl, no SOCKS
-daemon you have to install first.
-
-- `search` — a cascade of engines over Tor, HTML extraction, dedupe, optional crawl
-- `fetch` — a page turned into readable markdown plus asset buckets
-- `download` — a file to disk, bounded by size and time
-- `video` — yt-dlp, driven through a loopback SOCKS5 relay in front of the same
-  circuit (lazily started, so a run that never downloads video binds no port)
-
-Startup is a *pure decision*: `--no-internet` skips the probe, no reachability
-means Offline Mode, and a Tor bootstrap failure degrades to Offline Mode carrying
-the real cause instead of aborting. Only `internet` goes dark — file editing and
-local-model chat keep working.
-
-> **Policy, not sandbox.** Other tools — `bash` included — are *expected* not to
-> make network calls, and the prompt says so. Nothing blocks `bash` from doing it
-> anyway. The one standing exception is `git push`.
-
----
-
 <a id="configuration"></a>
 
 ## ⚙️ configuration
 
 | Flag / env | Default | Meaning |
 |---|---|---|
-| `--base-url` / `RAVYRA_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint |
-| `--model` / `RAVYRA_MODEL` | `qwen4-35b-a3b-ud-iq4_xs` | Model id |
+| `--base-url` / `RAVYRA_BASE_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint, loopback only |
+| `--model` / `RAVYRA_MODEL` | placeholder | Your model id — **set this to your own** |
 | `--api-key` / `RAVYRA_API_KEY` | unset | Optional bearer token for the local endpoint |
 | `--workdir` | `.` | Directory the agent works in |
 | `--home` / `RAVYRA_HOME` | `~/.ravyra` | Sessions, memory, config |
@@ -360,9 +309,9 @@ Everything persists under `~/.ravyra/`:
 
 | File | What lives there |
 |---|---|
-| `persona.yaml` | your profile **and** Ravyra's — identity has no defaults; your name labels the chat |
+| `persona.yaml` | your profile **and** Ravyra's — written by the first-run form |
 | `settings.yaml` | appearance only (theme) |
-| `models.yaml` | endpoint, model, api key, thinking mode + request shape, vision, tokenizer profile |
+| `models.yaml` | endpoint, model, api key, thinking mode, vision, tokenizer profile |
 | `memory.jsonl` | append-only facts and episodes |
 | `journal.md` | her journal, injected at session start |
 | `sessions/*.jsonl` | transcripts, scoped by working directory |
@@ -376,18 +325,13 @@ Everything persists under `~/.ravyra/`:
 |---|---|
 | `RAVYRA_THEME` | light variants of the palette |
 | `NO_COLOR` | strips color — bold and underline still carry meaning |
-| `RAVYRA_GLYPHS` | `unicode` / `ascii` glyph sets (`nerd` is an alias for `unicode`; auto-detects C/POSIX locales) |
+| `RAVYRA_GLYPHS` | `unicode` / `ascii` glyph sets (auto-detects C/POSIX locales) |
 | `RAVYRA_INLINE_IMAGES` | `off` forces Kitty graphics off (tmux excluded by default) |
 | `RAVYRA_CONTEXT_WINDOW` | explicit override for auto-discovery |
 
 Five themes, persisted in `settings.yaml`: **Ravyra** *(default)*, **Cherry**,
-**Forest**, **Ocean**, **Orange**. Every color flows through one `tint()` so
-light variants and the ANSI-16 fallback stay in sync.
-
-Each theme also owns its own **identity mark** — 🐦‍⬛ 🍒 🌲 🐟 🍊 — drawn in the
-header, the status bar and every one of my transcript labels, so switching theme
-changes the mark everywhere at once. `/themes` previews each row with its own
-symbol, and terminals without emoji get plain-ASCII stand-ins.
+**Forest**, **Ocean**, **Orange**. Each theme owns an identity mark drawn in the
+header and status bar, so switching theme changes the mark everywhere at once.
 
 </details>
 
@@ -411,100 +355,27 @@ per request:
 
 ---
 
-<a id="architecture"></a>
+<a id="network-policy"></a>
 
-## 🏗️ architecture
+## 🧅 network policy
 
-Two questions, answered separately: **how the code is layered** at compile time,
-and **how the process is split** at runtime.
+`internet` is the **only** network-facing tool, and it routes every byte through
+an **embedded Arti Tor client** — no external tor service, no curl, no SOCKS
+daemon you have to install first.
 
-### the layers
+- `search` — a cascade of engines over Tor, HTML extraction, dedupe, optional crawl
+- `fetch` — a page turned into readable markdown plus asset buckets
+- `download` — a file to disk, bounded by size and time
+- `video` — yt-dlp through a loopback SOCKS5 relay in front of the same circuit
 
-Four crates, and dependencies only ever point **inwards**. The graph enforces it:
-`domain` cannot name `application`, `application` cannot name `infrastructure`.
-A dependency pointing the wrong way is a compile error, not a review comment.
+Startup is a *pure decision*: `--no-internet` skips the probe, no reachability
+means Offline Mode, and a Tor bootstrap failure degrades to Offline Mode carrying
+the real cause instead of aborting. Only `internet` goes dark — file editing and
+local-model chat keep working.
 
-```
-   ┌──────────────────────────────────────────────────────┐
-   │  api           TUI · CLI · composition root · worker │
-   └───────┬──────────────────┬───────────────────┬───────┘
-           │                  │                   │
-           ▼                  ▼                   │
-   ┌───────────────┐  ┌───────────────────┐       │
-   │ application   │  │ infrastructure    │       │
-   │ RunTurn       │  │ adapters · tools  │       │
-   │ CompactContext│  │ mcp · llm · net   │       │
-   └───────┬───────┘  └─────────┬─────────┘       │
-           │                    │                 │
-           ▼                    ▼                 ▼
-   ┌──────────────────────────────────────────────────────┐
-   │  domain        #![no_std] + alloc                    │
-   │  messages · sessions · tokens · compaction · ports   │
-   └──────────────────────────────────────────────────────┘
-```
-
-`domain` is `#![no_std]` by construction — no serde, no tokio, no JSON, no I/O.
-That is not discipline, it is the compiler: making `std` unavailable at the crate
-root is what keeps `std::fs` and `std::process` out of business rules
-mechanically rather than by convention.
-
-`application` depends on `domain` and nothing else, so it sees the world only
-through **eight port traits** — `SessionRepository`, `CompactionArchive`,
-`MessageCodec`, `ModelGateway`, `ToolExecutor`, `Shutdown`, `Clock`,
-`ProgressSink` — each object-safe and used as `Arc<dyn Port>`. `infrastructure`
-implements them; `api/src/composition.rs` is the only file in the workspace that
-names a concrete adapter. That is what makes the use cases testable against
-fakes, and swapping the JSONL repository for another backend a one-file change.
-
-The worker still runs its own streaming loop: deltas, mid-turn interjections,
-vision probes and tool diffs have no representation in the buffered `RunTurn`
-use case. What the root guarantees is that the composed path exists, is wired
-once, and is reachable by anything that does not need to stream.
-
-### the process
-
-Two halves that never share state. The agent worker is a tokio task owning the
-model connection and every side effect; the TUI is the main task owning the
-screen. Between them: **two `mpsc` channels, nothing else.**
-
-```
-  keyboard / mouse
-        │
-        ▼
-┌── main task ───────────────────────────────────────────────┐
-│ tui/app  tui/render  tui/dialogs                           │
-│ tui/chrome  tui/event_loop                                 │
-└────────────────────────────────────────────────────────────┘
-              │                  │
-    WorkerCommand                      UiEvent
-    (Message, SetModel, SetPlanMode,   (delta, tool card,
-    ListModels, Doctor, Cancel,         diff, done, error)
-    RestoreSession, Shutdown)
-              ▼                  │
-┌── agent worker ────────────────────────────────────────────┐
-│ worker  →  turn  →  loop_guard  →  prompt                  │
-│ compaction gate  ·  archive, tombstones, summary           │
-└────────────────────────────────────────────────────────────┘
-          │                        │
-   chat/completions             tools::dispatch
-   (SSE, llm.rs)                (ToolContext)
-          ▼                        ▼
-┌──────────────────┐ ┌── tools ──────────────────────────────┐
-│ local LLM        │ │ files   bash   jobs                   │
-│ loopback only    │ │ internet (Tor)   picture              │
-└──────────────────┘ │ sound   remember   journal   context  │
-                     └───────────────────────────────────────┘
-                               │
-                     ┌─────────▼────────────────────────────┐
-                     │ ~/.ravyra/   sessions  memory  persona │
-                     │ models  settings  journal            │
-                     └──────────────────────────────────────┘
-```
-
-If you find yourself adding a shared `Mutex` between the two halves, you are
-solving the wrong problem — send an event instead.
-
-Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
+> **Policy, not sandbox.** Other tools — `bash` included — are *expected* not to
+> make network calls, and the prompt says so. Nothing blocks `bash` from doing it
+> anyway. The one standing exception is `git push`.
 
 ---
 
@@ -514,37 +385,29 @@ Full module map, contracts and gotchas live in **[AGENTS.md](AGENTS.md)**.
 
 ```sh
 cargo build            # debug
-cargo test --release   # 1118 inline unit tests
+cargo test --release   # 1129 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
 
 Rust **1.88 or newer**, edition 2024. `rust-toolchain.toml` pins stable and
-pulls in `rustfmt` and `clippy`, so `rustup` selects the right one without
-anyone remembering to.
+pulls in `rustfmt` and `clippy`, so `rustup` selects the right one without anyone
+remembering to.
 
 Tests live inline in the modules they cover; `#[tokio::test]` for async code.
 Eight are `#[ignore]`d because they need a live inference server, a real Tor
-bootstrap, or they write files into `target/` for manual listening.
-
-Use `cargo test --release`. Where the environment sets a hard `ulimit -f`, the
-*debug* test binary exceeds the cap and the linker is killed with `SIGXFSZ` —
-it reads like a compiler crash but is not one. Turning debug info off does not
-help; the release binary is small enough to link in place.
-
-```sh
-find crates -name '*.rs' | xargs wc -l | tail -1   # ~66,320 lines
-```
-
-The split is roughly `infrastructure` 37.7k · `api` 23.2k · `domain` 3.1k ·
-`application` 2.2k. The two inner crates stay small on purpose — 61k lines of
-adapters and presentation should not be the only place the rules can be read.
+bootstrap, or they write files for manual inspection. Use `cargo test --release`
+— if the linker dies with `SIGXFSZ` under a hard `ulimit -f`, see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 There is no CI. `cargo fmt --check`, `cargo clippy --all --all-targets -- -D
-warnings` and `cargo test --all` are a manual step you run before pushing, so a
-lint-clean tree is a discipline rather than an enforced gate. Releases are
-tag-driven: pushing a `v*` tag runs `.github/workflows/release.yml`, which builds
-each platform on a native runner and publishes it with its `.sha256`.
+warnings` and `cargo test --all` are a manual step before pushing. Releases are
+tag-driven: pushing a `v*` tag runs `.github/workflows/release.yml`.
+
+The architecture — four crates, eight ports, two processes — is documented in
+**[AGENTS.md](AGENTS.md)**, along with the module map, the tool protocol and the
+gotchas. Short version: dependencies only point inwards, enforced by the compiler,
+and the TUI and the agent worker share no state, only two `mpsc` channels.
 
 ---
 
