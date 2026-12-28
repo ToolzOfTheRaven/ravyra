@@ -14,7 +14,7 @@ use tor_rtcompat::PreferredRuntime;
 
 use super::html::{
     anchors, attr, class_tokens, collapse_ws, extract_readable_text, is_usable_target_url,
-    normalize_result_url, strip_markup,
+    normalize_display_url, normalize_result_url, strip_markup,
 };
 use super::http::{self, FetchOptions};
 
@@ -380,6 +380,11 @@ fn parse_class_anchored(
 
 /// Bing-specific: each result lives in a `class="b_algo"` block whose
 /// `<cite>` holds the URL and whose `<h2><a>` holds the title.
+///
+/// The cite is a *display* string, not a URL: Bing separates path segments with
+/// `›` and wraps lines, so it is repaired with [`normalize_display_url`] before
+/// use. Left as-is, `de.wikipedia.org›wiki›Tokio` parsed as one hostname and got
+/// punycoded into a domain that cannot exist.
 fn parse_bing(html: &str) -> Vec<SearchResult> {
     let mut results = Vec::new();
     for block in html.split("class=\"b_algo\"").skip(1) {
@@ -389,6 +394,7 @@ fn parse_bing(html: &str) -> Vec<SearchResult> {
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
+        let url = normalize_display_url(&url);
         let title = bing_title_re()
             .captures(block)
             .map_or_else(String::new, |caps| strip_markup(&caps[1]));
@@ -526,6 +532,42 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].url, "https://example.com/a");
         assert_eq!(results[0].title, "Example A");
+    }
+
+    /// The bug this change exists for: Bing's cite separates path segments with
+    /// `›`. It used to survive into the result URL, where `url::Url` read the lot
+    /// as one hostname and punycoded it into `de.wikipedia.xn--orgwikitokio-3g0ge`
+    /// — a domain that cannot exist, which the crawler then fetched and reported
+    /// as a network failure.
+    #[test]
+    fn a_bing_cite_with_display_separators_becomes_a_real_url() {
+        let html = r##"
+            <li class="b_algo">
+              <h2><a href="#">Tokio – Wikipedia</a></h2>
+              <cite>https://de.wikipedia.org›wiki›Tokio</cite>
+            </li>"##;
+        let results = parse_bing(html);
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].url, "https://de.wikipedia.org/wiki/Tokio",
+            "the cite must be repaired into a fetchable URL"
+        );
+        // And it must parse to a real host and path, not one bogus authority.
+        let parsed = results[0].url.parse::<url::Url>().expect("parses");
+        assert_eq!(parsed.host_str(), Some("de.wikipedia.org"));
+        assert_eq!(parsed.path(), "/wiki/Tokio");
+    }
+
+    /// A cite whose authority cannot be a hostname is dropped at parse time,
+    /// rather than handed to the crawler as a plausible-looking address.
+    #[test]
+    fn a_bing_cite_with_no_plausible_host_is_dropped() {
+        let html = r##"
+            <li class="b_algo">
+              <h2><a href="#">Broken</a></h2>
+              <cite>https://exämple.com/x</cite>
+            </li>"##;
+        assert!(parse_bing(html).is_empty());
     }
 
     /// A challenge page is a refusal, not an empty result: DDG answers Tor
