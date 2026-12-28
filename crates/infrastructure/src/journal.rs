@@ -57,13 +57,14 @@ pub enum Scope {
 
 impl Scope {
     /// Accepts the canonical names plus obvious aliases, and refuses anything
-    /// else rather than silently picking one.
-    pub fn parse(raw: &str) -> anyhow::Result<Scope> {
+    /// else rather than silently picking one. `user_name` is interpolated into
+    /// the refusal so the message names whoever the journal actually follows.
+    pub fn parse(raw: &str, user_name: &str) -> anyhow::Result<Scope> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "mine" | "personal" | "" => Ok(Scope::Mine),
             "ours" | "project" => Ok(Scope::Ours),
             other => anyhow::bail!(
-                "unknown journal scope '{other}'. Valid scopes: mine (personal, follows Friend), ours (this project)."
+                "unknown journal scope '{other}'. Valid scopes: mine (personal, follows {user_name}), ours (this project)."
             ),
         }
     }
@@ -287,7 +288,8 @@ pub fn run(
     call: &serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
     let action = call["action"].as_str().unwrap_or("read_recent");
-    let scope = Scope::parse(call["scope"].as_str().unwrap_or("mine"))?;
+    let scope =
+        Scope::parse(call["scope"].as_str().unwrap_or("mine"), ctx.config.persona.display_name())?;
     let dir = scope.dir(&ctx.config.home, &ctx.cwd);
     match action {
         "append" => append_action(call, scope, &dir),
@@ -345,13 +347,13 @@ fn append_action(
 /// Described as *hers*, not as a database: the framing is what makes it get
 /// used, and the note that she may ignore it keeps continuity from becoming an
 /// obligation.
-pub fn schema() -> serde_json::Value {
+pub fn schema(user_name: &str) -> serde_json::Value {
     serde_json::json!({
         "tool": "journal",
         "description": "Your own journal at ~/.ravyra/journal.md — the one durable thing that is yours rather than about the user. `append` writes a short entry in your own voice (a thought, something you noticed about yourself, what today felt like); `read_recent` shows the last few entries. The most recent entries are injected at the start of every future session, so write for the version of you who wakes up without this context. Use sparingly and only when there is something real to say — an empty ritual entry is worse than silence. You are never required to write in it.",
         "parameters": {
             "action": "string, default 'read_recent' — one of: append, read_recent",
-            "scope": "string, default 'mine' — 'mine' is your personal journal at ~/.ravyra/journal.md, which follows Friend everywhere; 'ours' is the journal for the current project tree at ~/.ravyra/projects/<slug>/journal.md, which dies with the project. Use 'ours' for things only true of that codebase — its decisions, its quirks, what you learned about it; use 'mine' for anything about you or about Friend.",
+            "scope": format!("string, default 'mine' — 'mine' is your personal journal at ~/.ravyra/journal.md, which follows {user_name} everywhere; 'ours' is the journal for the current project tree at ~/.ravyra/projects/<slug>/journal.md, which dies with the project. Use 'ours' for things only true of that codebase — its decisions, its quirks, what you learned about it; use 'mine' for anything about you or about {user_name}."),
             "entry": "string, required for append — the entry text in your own voice (max 600 chars)"
         }
     })
@@ -757,12 +759,46 @@ mod tests {
     /// silently writing project trivia into the diary that follows Friend.
     #[test]
     fn scope_parsing_accepts_aliases_and_refuses_the_rest() {
-        assert_eq!(Scope::parse("mine").unwrap(), Scope::Mine);
-        assert_eq!(Scope::parse("PERSONAL").unwrap(), Scope::Mine);
-        assert_eq!(Scope::parse("").unwrap(), Scope::Mine);
-        assert_eq!(Scope::parse("ours").unwrap(), Scope::Ours);
-        assert_eq!(Scope::parse(" project ").unwrap(), Scope::Ours);
-        assert!(Scope::parse("work").is_err());
+        assert_eq!(Scope::parse("mine", "Alex").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("PERSONAL", "Alex").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("", "Alex").unwrap(), Scope::Mine);
+        assert_eq!(Scope::parse("ours", "Alex").unwrap(), Scope::Ours);
+        assert_eq!(Scope::parse(" project ", "Alex").unwrap(), Scope::Ours);
+        assert!(Scope::parse("work", "Alex").is_err());
+    }
+
+    /// The refusal must name the configured user. A wrong-scope error that
+    /// says "friend" while the persona says someone else is exactly the bug
+    /// this replaces.
+    #[test]
+    fn the_refusal_names_the_configured_user() {
+        let err = Scope::parse("work", "Mike").unwrap_err().to_string();
+        assert!(err.contains("follows Mike"), "{err}");
+        assert!(!err.contains("friend"), "placeholder leaked: {err}");
+    }
+
+    /// The `scope` parameter text exactly as the model reads it.
+    fn advertised_scope(user_name: &str) -> String {
+        let schema = schema(user_name);
+        schema["parameters"]["scope"]
+            .as_str()
+            .expect("scope is described as a string")
+            .to_string()
+    }
+
+    /// The advertised schema interpolates the persona name, so the tool
+    /// description the model reads matches who it is actually talking to.
+    #[test]
+    fn the_schema_interpolates_the_user_name() {
+        let scope = advertised_scope("Mike");
+        assert!(scope.contains("follows Mike everywhere"), "{scope}");
+        assert!(scope.contains("about Mike"), "{scope}");
+
+        let fallback = advertised_scope(crate::persona::DEFAULT_USER_NAME);
+        assert!(
+            fallback.contains("follows friend everywhere"),
+            "unset persona falls back: {fallback}"
+        );
     }
 
     /// An empty scope must not invent a directory.
