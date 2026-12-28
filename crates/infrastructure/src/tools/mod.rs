@@ -14,7 +14,6 @@ pub mod internet;
 pub mod jobs;
 pub mod read;
 pub mod seek;
-pub mod sound;
 pub mod view_image;
 pub mod write;
 
@@ -671,7 +670,6 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "context",
     "internet",
     "draw_picture",
-    "sound",
     "view_image",
 ];
 
@@ -704,7 +702,6 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "context" => context::run(ctx),
         "internet" => internet::run_internet(ctx, call).await,
         "draw_picture" => draw_picture::run(ctx, call),
-        "sound" => sound::run(ctx, call),
         "view_image" => view_image::run(ctx, call),
         name if name.starts_with("mcp__") => {
             let arguments = mcp_arguments(name, call)?;
@@ -885,7 +882,6 @@ pub fn tool_schemas(config: &Config) -> Value {
         },
         journal::schema(config.persona.display_name()),
         draw_picture::schema(),
-        sound::schema(),
         seek::schema()
     ]);
     // Only advertised to image-capable models (P6: the tool surface should show

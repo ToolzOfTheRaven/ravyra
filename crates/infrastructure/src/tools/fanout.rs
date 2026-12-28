@@ -140,7 +140,7 @@ pub fn plan(calls: &[Value]) -> Vec<Group> {
 fn alone_reason(call: &Value) -> Option<Alone> {
     match call["tool"].as_str().unwrap_or("") {
         "bash" => Some(Alone::WorkingDirectory),
-        "draw_picture" | "sound" => Some(Alone::PersistentState),
+        "draw_picture" => Some(Alone::PersistentState),
         // One predicate decides what may run beside its siblings, so `plan()`
         // and `run_safe()` cannot drift apart. They used to answer this
         // question twice, which is how a whitelist quietly splits in two.
@@ -258,7 +258,6 @@ mod tests {
         let cases = [
             (json!({"tool": "bash"}), Alone::WorkingDirectory),
             (json!({"tool": "draw_picture"}), Alone::PersistentState),
-            (json!({"tool": "sound"}), Alone::PersistentState),
             (json!({"tool": "edit"}), Alone::ExclusiveContext),
             (json!({"tool": "write"}), Alone::ExclusiveContext),
             (json!({"tool": "internet"}), Alone::ExclusiveContext),
@@ -302,7 +301,6 @@ mod tests {
             "view_image",
             "bash",
             "draw_picture",
-            "sound",
             "write",
             "edit",
             "internet",
