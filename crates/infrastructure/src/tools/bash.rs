@@ -55,11 +55,13 @@ const FULL_OUTPUT_TTL_SECS: u64 = 3600;
 /// concurrent invocation is never deleted out from under the model.
 const FULL_OUTPUT_GRACE_SECS: u64 = 60;
 
-/// Hard ceiling for a background job's on-disk output (bytes). Enforced via
-/// `ulimit -f` (blocks of 1024) in the job script as a best-effort guard so a
-/// runaway job cannot fill the filesystem (Review B2). When hit, the shell
-/// writes "File size limit exceeded" and the job's process gets SIGXFSZ.
-const BACKGROUND_OUTPUT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+// Review B2 once capped every job with `ulimit -f` (64 MiB) so a runaway job
+// could not fill the filesystem. That guard is gone on purpose: RLIMIT_FSIZE
+// bounds *every* file the process writes, not the output artifact, so a
+// legitimate `cargo test` linking a ~350 MB debug binary was killed with
+// SIGXFSZ — the guard broke the build it was meant to protect. Output stays
+// bounded where it is read (`read_bounded_output`, `MAX_RAW_OUTPUT_BYTES`),
+// and abandoned artifacts are swept by `prune_temp_artifacts`.
 
 /// Run a bash command in the foreground, or start it as a background job.
 pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
@@ -99,10 +101,9 @@ pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     // adopt the shell's final cwd, while background jobs never read it. This
     // flag used to be inverted (`background.then_some`), which handed exactly
     // the jobs whose stdout runs unbounded to a /tmp artifact the pwd-capture
-    // script shape, and starved foreground of its capture. `job_script` now
-    // caps EVERY script, so the inversion could no longer orphan an uncapped
-    // `yes`; keeping the flag correct also stops background jobs from racing
-    // the pwd-file deletion below.
+    // script shape, and starved foreground of its capture. Keeping the flag
+    // correct also stops background jobs from racing the pwd-file deletion
+    // below.
     let script = job_script(
         cwd,
         workdir,
@@ -153,8 +154,7 @@ fn start_background(
         "ok": true,
         "job_id": job_id,
         "started": true,
-        "output_capped_at_bytes": BACKGROUND_OUTPUT_MAX_BYTES,
-        "note": "Background job output is capped on disk (best-effort via ulimit -f); very chatty jobs will be truncated at the cap.",
+        "note": "Job output is not capped on disk; `jobs poll` returns a bounded observation, but the artifact grows until the job ends or is killed.",
         "hint": format!("Poll with {{\"tool\": \"jobs\", \"action\": \"poll\", \"job_id\": \"{job_id}\"}}"),
     }))
 }
@@ -487,12 +487,11 @@ fn job_script(
         shell_quote(cwd),
         shell_quote(workdir),
     );
-    // B2: every job's stdout/stderr lands in a /tmp artifact, so EVERY job
-    // gets the on-disk cap (best effort): a runaway `yes` hits SIGXFSZ at the
-    // ceiling instead of filling the filesystem. ulimit -f takes 1024-byte
-    // blocks on common shells.
-    let blocks = BACKGROUND_OUTPUT_MAX_BYTES / 1024;
-    let mut script = format!("ulimit -f {blocks} 2>/dev/null\n{preamble}\n{command}");
+    // No `ulimit -f` here on purpose. It would cap every file the command
+    // writes rather than just this artifact, so a legitimate large write — a
+    // debug link, a big fixture — dies with SIGXFSZ. See the note above
+    // `run_bash` for what bounds output instead.
+    let mut script = format!("{preamble}\n{command}");
     if let Some(path) = pwd_file {
         let path = path
             .to_str()
@@ -1030,99 +1029,30 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// Kill a runaway background job and clean up after it, so a failing cap
-    /// test can never leave `yes` writing to /tmp after the binary exits.
-    fn abandon_job(ctx: &mut crate::tools::ToolContext, job_id: &str, dir: &std::path::Path) {
-        let _ = crate::tools::jobs::run_jobs(ctx, &json!({"action": "kill", "job_id": job_id}));
-        let _ = crate::tools::jobs::run_jobs(ctx, &json!({"action": "prune"}));
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    /// B2: the background script caps on-disk output via `ulimit -f`, so a
-    /// runaway `yes` hits SIGXFSZ instead of filling the filesystem.
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn background_job_output_is_capped_on_disk() {
-        let script = job_script("/tmp", "/tmp", "yes", None).unwrap();
-        assert!(
-            script.contains(&format!("ulimit -f {}", BACKGROUND_OUTPUT_MAX_BYTES / 1024)),
-            "background script must set the file-size cap: {script}"
-        );
-
-        let (mut ctx, dir) = crate::tools::test_tool_context();
-        let started = run_bash(
-            &mut ctx,
-            &json!({"command": "yes", "run_in_background": true}),
-        )
-        .await
-        .expect("background job starts");
-        assert_eq!(
-            started["output_capped_at_bytes"],
-            json!(BACKGROUND_OUTPUT_MAX_BYTES)
-        );
-        let id = started["job_id"].as_str().unwrap().to_string();
-        // This test runs a genuinely unbounded producer, so it must be able to
-        // put the producer down: every exit path kills the job's whole process
-        // group before returning. A bare `expect` here once orphaned a `yes`
-        // that kept filling /tmp long after the test binary exited.
-        let out_path = ctx
-            .jobs
-            .get(&id)
-            .expect("job still recorded")
-            .out_path
-            .clone();
-        // Poll until the cap kills the job (bounded: 64 MiB of `yes` is fast).
-        // Each poll also stats the artifact: past the cap means the cap has
-        // regressed — kill immediately, so a future bug costs ~2× the cap in
-        // /tmp instead of the disk.
-        let mut final_state = None;
-        for _ in 0..200 {
-            let poll =
-                crate::tools::jobs::run_jobs(&mut ctx, &json!({"action": "poll", "job_id": id}))
-                    .unwrap();
-            if poll["running"] == json!(false) {
-                final_state = Some(poll);
-                break;
-            }
-            let len = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-            if len > BACKGROUND_OUTPUT_MAX_BYTES {
-                abandon_job(&mut ctx, &id, &dir);
-                panic!(
-                    "disk cap regressed: artifact reached {len} bytes with the job still running, past the {} byte cap",
-                    BACKGROUND_OUTPUT_MAX_BYTES
-                );
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        let Some(poll) = final_state else {
-            abandon_job(&mut ctx, &id, &dir);
-            panic!(
-                "the capped background job must terminate within the poll window; killed it rather than orphaning `yes`"
+    /// The `ulimit -f` cap that used to guard every job is gone, and this pins
+    /// it out. RLIMIT_FSIZE bounds *every* file a process writes, not the output
+    /// artifact, so it killed a legitimate `cargo test` linking a ~350 MB debug
+    /// binary — the guard broke the build it was meant to protect.
+    ///
+    /// Asserted on the generated script, not by writing 70 MiB for real: a
+    /// behavioural check is at the mercy of whatever cap the *test runner*
+    /// itself inherited, so it dies with SIGXFSZ inside any capped sandbox and
+    /// proves nothing about this code.
+    #[test]
+    fn job_scripts_do_not_cap_file_size() {
+        for command in ["true", "cargo test", "yes > /dev/null"] {
+            let script = job_script("/tmp", "/tmp", command, None).unwrap();
+            assert!(
+                !script.contains("ulimit"),
+                "job script must not cap file size: {script}"
             );
-        };
-        assert_eq!(
-            poll["exit_code"],
-            json!(128 + libc::SIGXFSZ),
-            "SIGXFSZ proves the disk cap fired: {poll}"
-        );
-        let out_path = ctx
-            .jobs
-            .get(&id)
-            .expect("job still recorded")
-            .out_path
-            .clone();
-        assert!(
-            std::fs::metadata(&out_path).unwrap().len() <= BACKGROUND_OUTPUT_MAX_BYTES,
-            "on-disk output must not exceed the cap"
-        );
-        crate::tools::jobs::run_jobs(&mut ctx, &json!({"action": "prune"})).unwrap();
-        std::fs::remove_dir_all(dir).ok();
+        }
     }
 
     /// A signal-killed job must report the shell-convention code (128 + signal),
     /// never `null`: `null` reads as "the job vanished", which sends the user
-    /// down the wrong repair path. The disk-cap test hits this via SIGXFSZ;
-    /// this pins the convention with an explicit SIGTERM.
+    /// down the wrong repair path. This pins the convention with an explicit
+    /// SIGTERM.
     #[tokio::test]
     #[cfg(unix)]
     async fn a_signal_killed_background_job_reports_128_plus_signal() {
