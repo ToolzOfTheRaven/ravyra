@@ -838,8 +838,9 @@ impl Worker {
                     // `{:#}` keeps the whole anyhow chain: the outermost context
                     // alone ("fetching <url> through Tor") hides the cause, which
                     // is the only part worth acting on.
-                    let result_json = result
-                        .unwrap_or_else(|error| json!({"ok": false, "error": format!("{error:#}")}));
+                    let result_json = result.unwrap_or_else(
+                        |error| json!({"ok": false, "error": format!("{error:#}")}),
+                    );
                     self.session.push_message(tool_result_message(
                         result_json.clone(),
                         self.tools.config.model_supports_images,

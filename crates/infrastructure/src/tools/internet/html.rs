@@ -263,7 +263,9 @@ fn has_plausible_host(url: &str) -> bool {
             && port_ok;
     }
 
-    let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host);
     !host.is_empty()
         && host
             .chars()
@@ -275,9 +277,7 @@ fn has_plausible_host(url: &str) -> bool {
 pub fn is_usable_target_url(url: &str, noise_hosts: &[&str]) -> bool {
     let lowered = url.to_ascii_lowercase();
     let absolute = lowered.starts_with("http://") || lowered.starts_with("https://");
-    absolute
-        && has_plausible_host(url)
-        && !noise_hosts.iter().any(|host| lowered.contains(host))
+    absolute && has_plausible_host(url) && !noise_hosts.iter().any(|host| lowered.contains(host))
 }
 
 /// The readable-text view of a whole page: drops script/style/svg blocks and
@@ -424,6 +424,9 @@ mod tests {
             "https://de.wikipedia.org›wiki›Tokio",
             &[]
         ));
-        assert!(is_usable_target_url("https://de.wikipedia.org/wiki/Tokio", &[]));
+        assert!(is_usable_target_url(
+            "https://de.wikipedia.org/wiki/Tokio",
+            &[]
+        ));
     }
 }
