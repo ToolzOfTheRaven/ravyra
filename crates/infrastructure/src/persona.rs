@@ -311,11 +311,11 @@ mod tests {
         let dir = temp_home("removed-fields");
         std::fs::write(
             persona_path(&dir),
-            "user_name: Mike\nravyra:\n  age: 22\n  behavior: flirty\n  voice_examples:\n    - \"old sample\"\nsetup_done: true\n",
+            "user_name: Friend\nravyra:\n  age: 22\n  behavior: flirty\n  voice_examples:\n    - \"old sample\"\nsetup_done: true\n",
         )
         .unwrap();
         let loaded = Persona::load(&dir).unwrap();
-        assert_eq!(loaded.user_name.as_deref(), Some("Mike"));
+        assert_eq!(loaded.user_name.as_deref(), Some("Friend"));
         assert_eq!(loaded.ravyra.age, Some(22));
         assert!(loaded.setup_done, "the rest of the file survives");
         std::fs::remove_dir_all(&dir).unwrap();

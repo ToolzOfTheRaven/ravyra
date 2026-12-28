@@ -779,7 +779,7 @@ impl Worker {
                             // already here in issue order — popping is picking.
                             // It answers rather than panicking anyway: a drifted
                             // invariant should cost one bad tool result, not the
-                            // session Mike is talking in.
+                            // session Friend is talking in.
                             answered.next().unwrap_or_else(|| {
                                 Err(anyhow::anyhow!(
                                     "internal: fan-out ran out of results for `{tool}` — the \

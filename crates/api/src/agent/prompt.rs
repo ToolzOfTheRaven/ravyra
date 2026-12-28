@@ -58,7 +58,7 @@ fn journal_note(config: &Config) -> String {
 ///
 /// The two scopes must stay visibly distinct. If *mine* and *ours* blur
 /// together the feature is worthless, because project trivia then ends up in
-/// the diary that follows Mike everywhere.
+/// the diary that follows Friend everywhere.
 fn journal_section(dir: &std::path::Path, tag: &str, framing: &str) -> String {
     let (entries, tokens) = journal::recent_excerpt(dir);
     if entries.is_empty() {
@@ -346,7 +346,7 @@ mod tests {
     }
 
     /// The two scopes must be visibly separate sections. If *mine* and *ours*
-    /// blur together, project trivia leaks into the diary that follows Mike.
+    /// blur together, project trivia leaks into the diary that follows Friend.
     #[test]
     fn the_two_journal_scopes_stay_separate_sections() {
         let (config, dir) = temp_config();
@@ -369,7 +369,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// A project journal alone must still render — continuity for a tree Mike
+    /// A project journal alone must still render — continuity for a tree Friend
     /// has never opened from home.
     #[test]
     fn a_project_journal_only_renders_its_own_section() {
