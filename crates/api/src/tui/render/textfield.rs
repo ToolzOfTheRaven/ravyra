@@ -205,7 +205,7 @@ mod tests {
     fn trimmed_works_on_whitespace() {
         let f = TextField::with_digits("   ", 10, false);
         assert_eq!(f.trimmed(), "");
-        let g = TextField::with_digits(" Alex ", 10, false);
-        assert_eq!(g.trimmed(), "Alex");
+        let g = TextField::with_digits(" Friend ", 10, false);
+        assert_eq!(g.trimmed(), "Friend");
     }
 }

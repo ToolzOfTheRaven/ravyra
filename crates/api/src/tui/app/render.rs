@@ -184,15 +184,15 @@ mod tests {
         // Synthetic name, never a real one: fixtures must not carry the name of
         // whoever ran the session (AGENTS.md — the user's name never appears in
         // the repository).
-        app.user_name = "Alex".to_string();
+        app.user_name = "Friend".to_string();
         let joined = render_rows_at(&mut app, 80, 24).join("\n");
 
         assert!(
-            joined.contains(&format!("[Alex] {} > ", glyphs::star())),
+            joined.contains(&format!("[Friend] {} > ", glyphs::star())),
             "transcript row must carry the user's name"
         );
         assert!(
-            joined.contains(&format!("{} Alex ", glyphs::star())),
+            joined.contains(&format!("{} Friend ", glyphs::star())),
             "input pane title must carry the user's name"
         );
         assert!(

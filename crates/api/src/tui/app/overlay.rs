@@ -203,7 +203,7 @@ mod tests {
 
         // Name the user, then Tab across the remaining 12 fields; Enter on
         // the last one submits the whole form.
-        for c in "Alex".chars() {
+        for c in "Friend".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
         for _ in 0..12 {
@@ -216,12 +216,12 @@ mod tests {
         assert!(app.dialog.is_none());
 
         let persona = ravyra_infrastructure::persona::Persona::load(&home).expect("saved personas");
-        assert_eq!(persona.user_name.as_deref(), Some("Alex"));
+        assert_eq!(persona.user_name.as_deref(), Some("Friend"));
         assert!(persona.setup_done);
 
         // The name labels the transcript and the input pane, so saving the form
         // takes effect in this session instead of waiting for the next one.
-        assert_eq!(app.user_name, "Alex");
+        assert_eq!(app.user_name, "Friend");
     }
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
             app.dialog,
             Some(settings::SettingsDialog::Persona(_))
         ));
-        for c in "Alex".chars() {
+        for c in "Friend".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
         assert!(matches!(
