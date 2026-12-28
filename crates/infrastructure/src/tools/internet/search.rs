@@ -57,6 +57,10 @@ pub struct SearchResult {
     pub title: String,
     pub url: String,
     pub snippet: String,
+    /// True when `snippet` is page text this tool fetched itself rather than the
+    /// engine's own blurb. [`format`] gives those the larger [`CRAWL_SNIPPET_LIMIT`]
+    /// budget instead of clipping them back to [`SNIPPET_LIMIT`].
+    pub crawled: bool,
 }
 
 /// What happened during one engine attempt — rendered into the output's
@@ -308,11 +312,13 @@ async fn crawl_top(client: &TorClient<PreferredRuntime>, results: &mut [SearchRe
                 let html = String::from_utf8_lossy(&response.body);
                 let readable = extract_readable_text(&html);
                 let snippet: String = readable.chars().take(CRAWL_SNIPPET_LIMIT).collect();
-                result.snippet = if snippet.trim().is_empty() {
-                    "[crawl returned no readable text]".into()
+                if snippet.trim().is_empty() {
+                    result.snippet = "[crawl returned no readable text]".into();
                 } else {
-                    snippet
-                };
+                    result.snippet = snippet;
+                    // Page text we paid a round trip for earns the larger budget.
+                    result.crawled = true;
+                }
             }
             Err(error) => {
                 result.snippet = format!(
@@ -364,6 +370,7 @@ fn parse_class_anchored(
                     title,
                     url,
                     snippet: String::new(),
+                    crawled: false,
                 });
             }
             continue;
@@ -403,6 +410,7 @@ fn parse_bing(html: &str) -> Vec<SearchResult> {
                 title,
                 url,
                 snippet: String::new(),
+                crawled: false,
             });
         }
     }
@@ -485,7 +493,14 @@ pub fn format(output: &SearchOutput) -> String {
         lines.push(format!("\n[{}] {}", index + 1, result.title));
         lines.push(format!("    URL: {}", result.url));
         if !result.snippet.is_empty() {
-            let snippet: String = result.snippet.chars().take(SNIPPET_LIMIT).collect();
+            // Clipping a crawled snippet to the blurb limit would discard most of
+            // the text the crawl just fetched, so each keeps its own budget.
+            let limit = if result.crawled {
+                CRAWL_SNIPPET_LIMIT
+            } else {
+                SNIPPET_LIMIT
+            };
+            let snippet: String = result.snippet.chars().take(limit).collect();
             lines.push(format!("    {}", collapse_ws(&snippet)));
         }
     }
@@ -641,6 +656,7 @@ mod tests {
                     title: "T".into(),
                     url: "https://example.com".into(),
                     snippet: String::new(),
+                    crawled: false,
                 }],
             ),
         );
@@ -665,6 +681,7 @@ mod tests {
                 title: format!("t{i}"),
                 url: format!("https://example.com/{i}"),
                 snippet: String::new(),
+                crawled: false,
             })
             .collect();
         let deduped = dedupe_results(many);
@@ -688,6 +705,7 @@ mod tests {
                 title: "T".into(),
                 url: "https://example.com".into(),
                 snippet: "S".into(),
+                crawled: false,
             }],
             attempts: vec![AttemptLog {
                 engine: "ddg-html".into(),
@@ -719,5 +737,50 @@ mod tests {
         let text = format(&empty);
         assert!(text.contains("No results returned"));
         assert!(text.contains("bing #1: blocked (HTTP 403, 0 results)"));
+    }
+
+    /// The bug this exists for: `crawl_top` fetches up to `CRAWL_SNIPPET_LIMIT`
+    /// chars of page text, and `format` then clipped every snippet back to
+    /// `SNIPPET_LIMIT` — silently discarding most of what the crawl paid for.
+    #[test]
+    fn a_crawled_snippet_keeps_its_larger_budget() {
+        let long = "x".repeat(CRAWL_SNIPPET_LIMIT);
+        let output = SearchOutput {
+            results: vec![
+                SearchResult {
+                    title: "blurb".into(),
+                    url: "https://a.example".into(),
+                    snippet: long.clone(),
+                    crawled: false,
+                },
+                SearchResult {
+                    title: "crawled".into(),
+                    url: "https://b.example".into(),
+                    snippet: long,
+                    crawled: true,
+                },
+            ],
+            attempts: vec![],
+            source_engine: "ddg-html".into(),
+            elapsed: Duration::from_secs(1),
+        };
+        let text = format(&output);
+        // `format` indents each snippet body by four spaces, so trim before
+        // measuring the rendered length.
+        let bodies: Vec<usize> = text
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| !line.is_empty() && line.chars().all(|c| c == 'x'))
+            .map(|line| line.chars().count())
+            .collect();
+        assert_eq!(bodies.len(), 2, "both snippets must be rendered");
+        assert_eq!(
+            bodies[0], SNIPPET_LIMIT,
+            "an engine blurb stays at the short limit"
+        );
+        assert_eq!(
+            bodies[1], CRAWL_SNIPPET_LIMIT,
+            "crawled page text must survive at the larger limit"
+        );
     }
 }
