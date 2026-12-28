@@ -634,6 +634,11 @@ fn compile_filter(call: &Value) -> Result<Option<Regex>> {
 }
 
 /// Turn a shell-ish glob into a regex: `*` within a segment, `**` across them.
+///
+/// `**/` has to swallow its own separator. Emitting `.*` and letting the loop
+/// append the `/` as a literal turns "zero or more segments" into "one or more",
+/// so `**/*.md` silently refuses every file at the root of the tree — a wrong
+/// answer with no error attached, which is the failure mode worth the most care.
 fn glob_to_regex(glob: &str) -> String {
     let mut out = String::from("(?i)");
     let mut chars = glob.chars().peekable();
@@ -642,7 +647,12 @@ fn glob_to_regex(glob: &str) -> String {
             '*' => {
                 if chars.peek() == Some(&'*') {
                     chars.next();
-                    out.push_str(".*");
+                    if chars.peek() == Some(&'/') {
+                        chars.next();
+                        out.push_str("(?:.*/)?");
+                    } else {
+                        out.push_str(".*");
+                    }
                 } else {
                     out.push_str("[^/]*");
                 }
@@ -1309,6 +1319,30 @@ mod tests {
         let re = Regex::new(&glob_to_regex("crates/**/tools/*")).unwrap();
         assert!(re.is_match("crates/infrastructure/src/tools/seek.rs"));
         assert!(!re.is_match("crates/infrastructure/src/lib.rs"));
+    }
+
+    /// `**/` means zero or more segments, so a leading `**/` must still match a
+    /// file sitting at the root. Compiling it as `.*/` made `**/*.md` skip every
+    /// root-level file while still reporting success on the nested ones — the
+    /// partial answer is what made this worth a test of its own.
+    #[test]
+    fn a_leading_double_star_matches_files_at_the_root() {
+        let re = Regex::new(&glob_to_regex("**/*.md")).unwrap();
+        assert!(re.is_match("README.md"), "root file must match **/*.md");
+        assert!(re.is_match("AGENTS.md"));
+        assert!(re.is_match("docs/architecture.md"));
+        assert!(re.is_match("crates/api/src/lib.rs".replace("rs", "md").as_str()));
+        assert!(!re.is_match("docs/notes.txt"));
+    }
+
+    /// The same zero-segment rule applies in the middle: `crates/**/*.rs` has to
+    /// reach `crates/lib.rs`, not just files one directory down.
+    #[test]
+    fn a_middle_double_star_matches_no_intermediate_directory() {
+        let re = Regex::new(&glob_to_regex("crates/**/*.rs")).unwrap();
+        assert!(re.is_match("crates/lib.rs"), "direct child must match");
+        assert!(re.is_match("crates/domain/src/lib.rs"));
+        assert!(!re.is_match("docs/lib.rs"));
     }
 
     #[test]
