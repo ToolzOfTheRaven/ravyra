@@ -373,7 +373,7 @@ find crates -name '*.rs' | xargs wc -l | tail -1  # lines of Rust
 cargo test 2>&1 | grep '^test result'             # passed / ignored
 ```
 
-Eight tests are `#[ignore]`d with a *reason* string, so grepping for a literal
-`#[ignore]` undercounts them; `cargo test` is the authority. They need a live
-inference server, a real Tor bootstrap, or they render audio for a human to
-listen to.
+Five tests are `#[ignore]`d with a *reason* string, so grepping for a literal
+`#[ignore]` undercounts them; `cargo test` is the authority. One writes the
+README screenshot and is run by hand; the rest need a live inference server
+or a real Tor bootstrap.
