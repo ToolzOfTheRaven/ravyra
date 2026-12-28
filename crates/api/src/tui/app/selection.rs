@@ -1,6 +1,7 @@
 //! Wrapping, row mapping and highlight styling.
 
 use crate::tui::chrome::theme;
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthChar;
@@ -33,9 +34,17 @@ pub(super) struct PendingDrag {
 /// State of an in-progress left-button drag on the conversation scrollbar.
 /// `grab_offset` is the row inside the thumb where the pointer went down, so
 /// the thumb moves with the pointer instead of snapping its top to the cursor.
+///
+/// The measured geometry rides along for the duration of the gesture: deriving
+/// it per pointer event rebuilds the whole transcript at pointer rate, and a
+/// drag cannot change the transcript's own height. `bar` is the scrollbar's
+/// rect at measurement time, so a resize mid-drag is still detected.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PendingScrollbarDrag {
     pub(super) grab_offset: u16,
+    pub(super) bar: Rect,
+    pub(super) total_visual: u16,
+    pub(super) view_height: u16,
 }
 
 /// One wrapped visual row, mapped back to its logical transcript line and
