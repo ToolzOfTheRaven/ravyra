@@ -41,9 +41,11 @@ use super::{ToolContext, dispatch_shared};
 /// persistent session state.
 ///
 /// `bash` is absent on purpose — it owns the session's working directory, so two
-/// of them racing would make `pwd` a lie. `read` and `view_image` qualify because
-/// the read-state map is interior-mutable and a stamp is last-writer-wins.
-pub const PARALLEL_SAFE: &[&str] = &["read", "view_image"];
+/// of them racing would make `pwd` a lie. `read`, `view_image` and `seek` qualify
+/// because the read-state map is interior-mutable and a stamp is last-writer-wins;
+/// `seek` additionally walks the tree read-only and keeps no session state, which
+/// makes a batch of searches the cheapest parallelism in the whole toolset.
+pub const PARALLEL_SAFE: &[&str] = &["read", "seek", "view_image"];
 
 /// Ceiling on how many calls one turn may run.
 ///
@@ -333,12 +335,19 @@ mod tests {
 
     /// The whitelist must stay in step with what can actually be dispatched
     /// concurrently, or a call would silently fall out of the batch.
-    #[test]
-    fn the_whitelist_matches_the_shared_dispatch_set() {
+    ///
+    /// Probed through `dispatch_shared` rather than a hand-copied list: the list
+    /// *is* what drifted when `seek` landed, and a stale list keeps passing while
+    /// the real invariant is broken. Missing arguments are fine — `Some(_)` proves
+    /// the arm exists, and only an unknown tool yields `None`.
+    #[tokio::test]
+    async fn the_whitelist_matches_the_shared_dispatch_set() {
+        let (ctx, _dir) = super::super::test_tool_context();
         for tool in PARALLEL_SAFE {
+            let call = json!({"tool": tool});
             assert!(
-                matches!(*tool, "read" | "view_image"),
-                "{tool} is whitelisted but has no shared implementation"
+                super::super::dispatch_shared(&ctx, &call).await.is_some(),
+                "{tool} is whitelisted for parallel runs but dispatch_shared has no arm for it"
             );
         }
     }

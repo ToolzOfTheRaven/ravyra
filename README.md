@@ -8,7 +8,7 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-1.88%2B_edition_2024-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-1134_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Tests](https://img.shields.io/badge/tests-1166_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Platforms](https://img.shields.io/badge/releases-linux_x86__64_and_aarch64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
 
@@ -193,7 +193,7 @@ flow.
 
 ## 🧰 the tools
 
-Twelve dispatch arms. The model emits them as **text**, not native
+Thirteen dispatch arms. The model emits them as **text**, not native
 function-calling:
 
 ```tool {"tool": "edit", "file_path": "crates/domain/src/ports.rs", "old_string": "…"}
@@ -204,6 +204,7 @@ function-calling:
 | 📖 | `read` | `cat -n` gutter, paginated, loud truncation that names the retrieval offset |
 | ✍️ | `write` | full-content writes; refuses to overwrite a file it has not read |
 | ✂️ | `edit` | exact string match, fail-closed on ambiguity, returns the edited region |
+| 🔍 | `seek` | ranked search over the tree — `def` finds definitions, not mentions; budget reports what it hid |
 | 💻 | `bash` | persistent cwd, combined bounded output, background jobs |
 | ⚙️ | `jobs` | list / poll / kill / prune background jobs |
 | 🧠 | `remember` | durable facts into `~/.ravyra/memory.jsonl`, namespaced by project, with ranked `recall` |
@@ -214,10 +215,11 @@ function-calling:
 | 🔔 | `sound` | additive synthesis → WAV, plus `mix`, `sequence` and a cochleagram `analyze` |
 | 👁️ | `view_image` | show an image to the model — only advertised to vision models |
 
-Independent calls in one message run **concurrently** — `read` and `view_image`
-are whitelisted, everything else stays sequential, and results always come back
-in the order they were issued. `bash` is deliberately not whitelisted: it owns
-the working directory, so two of them racing would make `pwd` a lie.
+Independent calls in one message run **concurrently** — `read`, `seek` and
+`view_image` are whitelisted, everything else stays sequential, and results
+always come back in the order they were issued. `bash` is deliberately not
+whitelisted: it owns the working directory, so two of them racing would make
+`pwd` a lie.
 
 Every one of them is built to the same contract, and the contract is the point:
 
@@ -385,7 +387,7 @@ local-model chat keep working.
 
 ```sh
 cargo build            # debug
-cargo test --release   # 1134 inline unit tests
+cargo test --release   # 1166 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
