@@ -4,6 +4,89 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
+## [0.3.2] — 2026-12-28
+
+The release that made the transcript hold still. 0.3.1 was about reading the
+world once instead of twice; this one is about what the reader then sees — one
+box primitive for every card, a scrollbar you can grab, and a render cache that
+stops throwing away the blocks a reader keeps returning to.
+
+**No crate-graph change**, so a patch. TUI work dominates the diff, but the one
+behaviour change outside it is an error message that now states its own fix.
+
+### Added
+
+- **One box primitive for every transcript card.** `CardBox` owns the borders,
+  padding and display-width accounting for tool cards in every lifecycle state
+  and for force-loaded skill cards. It was four copies that could drift, and
+  drift in display-width accounting is how a border ends up a column short.
+  Titles and statuses are truncated *before* the border is filled, so a long
+  skill name can no longer push the top-right corner past the card's right edge.
+- **The scrollbar can be grabbed.** The conversation pane reserves a scrollbar
+  column; pressing the thumb keeps its offset so the view does not jump, and
+  pressing the track pages straight there. The bar never starts a text selection,
+  and scrolling up releases auto-follow while reaching the tail resumes it — the
+  two gestures that used to be one undifferentiated drag.
+- **User, error and system rows render through the markdown renderer** that
+  assistant output already used. The render cache is keyed on `(text, base
+  style)`, so labelled rows keep their own colour while specialisation still
+  patches over it.
+
+### Fixed
+
+- **Dragging the scrollbar no longer relayouts the conversation.**
+  `scrollbar_geometry()` rebuilds the wrapped transcript, and `scrollbar_target()`
+  called it for every drag event — dozens of full relayouts a second while the
+  thumb moved. The measured rect, transcript height and view height now travel
+  with `PendingScrollbarDrag` from the press, and drag events do arithmetic.
+  A resize is still caught: the stored rect is compared against a fresh
+  `chat_scrollbar_rect`, and only a mismatch re-measures.
+- **The render cache evicts by age, not by census.** It cleared wholesale at 256
+  entries, which is backwards for the case it exists for: a reader scrolling back
+  through a long session keeps returning to the same blocks, and a full clear
+  makes all of them re-render on the next frame. It is now a bounded LRU keyed on
+  a monotonic use counter, so overflow drops the entry untouched longest.
+- **A rejected model id now says what to do.** The default `--model` is a
+  placeholder from the maintainer's machine, so a stranger's first request reached
+  a server that had never heard of it and came back with the provider's bare
+  rejection — the one error in the harness whose fix is a single command away, and
+  the message was the only place it could have been said. `corrective_hint`
+  appends "check `--base-url` ends in `/v1`, then run `/models` to see which model
+  ids this endpoint serves" when the provider rejects a model. It needs both
+  halves: naming a model is not enough, since an overloaded model or a
+  context-length complaint mentions one too, and telling a merely busy server to
+  run `/models` teaches people to skip the hint. It fires from both error paths —
+  the response status, and the mid-stream `StreamEvent::Error` arm because some
+  servers report a bad model id there with no status to read. A bare 404 on the
+  chat route gets it too: from here a wrong `/v1` path and a wrong model id are
+  indistinguishable, and the hint covers both causes. `DEFAULT_MODEL` itself is
+  unchanged — that is a behaviour change, not a message change.
+
+### Changed
+
+- **The README is rewritten around use, not around proof.** 612 lines that
+  answered "how is this implemented" long before "can I run this", with the
+  newcomer's first question unanswered until line 348. The configuration table
+  now calls the default model a placeholder rather than a default, a "what you
+  need" block opens the file with the one real prerequisite and a port table for
+  llama.cpp, Ollama, LM Studio and vLLM, and "what a turn looks like" sits after
+  quick start. That transcript is written from the tool contract and titled
+  accordingly — a fabricated exchange labelled "real" is worse than none. Roughly
+  260 lines of architecture material moved out to where it already lived, leaving
+  the README one copy instead of three.
+- **Counts were recounted, not estimated.** The test badge had drifted: 1118 →
+  1134 passing, 8 ignored. "Eleven dispatch arms" against "twelve" four lines
+  below it — there are 12. CONTRIBUTING said seven ignored tests; there are eight.
+
+### Notes
+
+- `fmt` and `clippy` clean at `-D warnings`.
+- One commit is `fmt` only: two sites that had drifted since the last
+  `cargo fmt --all`, kept out of the commit that found them so the reflow is not
+  buried in a diff about model errors.
+- Releases carry `x86_64-linux` and `aarch64-linux` binaries. The installer and
+  updater detect your platform and say so plainly when there is no build for it.
+
 ## [0.3.1] — 2026-12-27
 
 The release that made the harness read the world once instead of twice.
@@ -381,6 +464,7 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.3.2]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.2
 [0.3.1]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.1
 [0.2.0]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.2.0
 [0.1.9]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.1.9
