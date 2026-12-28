@@ -473,3 +473,9 @@ MIT — see [LICENSE](LICENSE).
 *made with ♡ by ravyra · rust, ratatui, tokio and arti*
 
 </div>
+
+---
+
+## 📈 star history
+
+[![Star History Chart](https://api.star-history.com/svg?repos=ToolzOfTheRaven/ravyra&type=Date)](https://star-history.com/#ToolzOfTheRaven/ravyra&Date)
