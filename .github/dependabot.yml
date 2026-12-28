@@ -7,6 +7,24 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "deps:"
+    # Known transitive alert — do NOT "fix" it by adding lru as a direct dep.
+    #
+    # Dependabot flags lru 0.12.5 (Stacked Borrows violation in `IterMut`,
+    # fixed upstream in 0.16.3) and suggests `lru = "0.16.3"`. That suggestion
+    # is wrong for this workspace:
+    #
+    #   - lru is not a direct dependency. It arrives transitively through
+    #     ratatui 0.29, which requires `lru = "0.12.0"` — a caret range that
+    #     cannot resolve to 0.16.x.
+    #   - Adding `lru = "0.16.3"` therefore only puts a second, uncalled copy
+    #     of lru in the tree. 0.12.5 stays, and the alert stays open.
+    #   - The flagged code is unreachable anyway: ratatui's only use of lru is
+    #     the thread-local layout cache, and it calls just get, get_or_insert,
+    #     resize and cap on it — never `iter_mut`.
+    #
+    # The real fix is ratatui 0.30, which drops the lru 0.12 dependency.
+    # Until that lands, dismiss the alert rather than patching around it.
+    #
     # Grouped so a routine week is three PRs, not fifteen. Patterns are
     # deliberately non-overlapping: dependabot rejects a crate in two groups.
     groups:
