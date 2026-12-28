@@ -425,7 +425,8 @@ map and tool protocol are in
 
 Pull requests, bug reports and ideas are all welcome — see
 **[CONTRIBUTING.md](CONTRIBUTING.md)** for the build loop, the rules for adding a
-tool, and what a good pull request looks like. Read
+tool, and what a good pull request looks like. Agents and quick orientation:
+**[AGENTS.md](AGENTS.md)** is the short version; read
 **[docs/architecture.md](docs/architecture.md)** before a non-trivial change.
 
 Questions and "how do I…" belong in

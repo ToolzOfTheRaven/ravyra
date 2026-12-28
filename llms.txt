@@ -20,6 +20,7 @@ behavior, find which half owns it before you edit.
 ## Docs
 
 - [README](README.md): install, quickstart, feature tour, comparison table, and a "good fit" note.
+- [AGENTS.md](AGENTS.md): the short version for an agent starting work — the build/test loop, the two rules that bite, the conventions. Read this first; it points at the rest.
 - [docs/architecture.md](docs/architecture.md): the engineering spec — two-halves diagram, crate layout, module map, data flow, tool protocol, invariants and conventions. Read this before changing code.
 - [CHANGELOG](CHANGELOG.md): version history.
 - [CONTRIBUTING](CONTRIBUTING.md): how to build, test and send a pull request; the rules for adding a tool.
@@ -34,7 +35,7 @@ behavior, find which half owns it before you edit.
 
 ## Core concepts
 
-- **Tool protocol**: tools are not OpenAI native function-calling. The model emits ```tool {"tool": "..."}``` JSON blocks as text; results come back as `role: "user"` messages prefixed `TOOL_RESULT:`. A message may carry several tool calls: independent ones run concurrently (only `read` and `view_image` are whitelisted, `bash` is not), and results always come back in issue order.
+- **Tool protocol**: tools are not OpenAI native function-calling. The model emits ```tool {"tool": "..."}``` JSON blocks as text; results come back as `role: "user"` messages prefixed `TOOL_RESULT:`. A message may carry several tool calls: independent ones run concurrently (only `read`, `seek` and `view_image` are whitelisted, `bash` is not), and results always come back in issue order.
 - **Tool ergonomics**: every tool contract follows the same principles — optimize the loop not the call, keep evidence contiguous, errors are prompts, guardrails before mutation.
 - **Configuration**: CLI flags and `RAVYRA_*` environment variables, plus the files under `~/.ravyra/` (persona, settings, models, mcp, memory, journal, sessions).
 - **Skills**: drop a folder with a `SKILL.md` into `~/.ravyra/skills/` and it is advertised to the model by name and description only; full instructions stay out of context until read.
@@ -42,7 +43,7 @@ behavior, find which half owns it before you edit.
 
 ## Built-in tools
 
-`read`, `write`, `edit`, `bash`, `jobs`, `remember`, `journal`, `context`,
+`read`, `write`, `edit`, `seek`, `bash`, `jobs`, `remember`, `journal`, `context`,
 `internet`, `draw_picture`, `sound`, `view_image`, plus one dynamic `mcp__` arm
 per installed MCP tool. `internet` is the only network-capable tool and offers `search`,
 `fetch`, `download` and `video` over hand-rolled HTTP/1.1 on Arti `DataStream`s.
