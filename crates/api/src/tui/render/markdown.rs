@@ -39,10 +39,65 @@ impl RenderedLine {
 const CACHE_LIMIT: usize = 256;
 
 type CacheKey = (String, Style);
-type RenderCache = HashMap<CacheKey, Vec<RenderedLine>>;
+
+/// One cached render plus the tick of its most recent use, which is the order
+/// the cache evicts by.
+type CacheValue = (Vec<RenderedLine>, u64);
+
+/// Bounded least-recently-used cache of finished renders.
+///
+/// Overflow evicts the single least recently used entry. Clearing the whole
+/// cache instead would be wrong for the case this cache exists for: a reader
+/// scrolling back through a long session keeps returning to the same blocks,
+/// and a full clear makes every one of them re-render on the next frame.
+struct RenderCache {
+    entries: HashMap<CacheKey, CacheValue>,
+    /// Monotonic use counter. Every hit and every insert takes the next value,
+    /// so the entry holding the lowest tick is the one untouched longest.
+    tick: u64,
+}
+
+impl RenderCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// Cached render for `text`, marked as just used.
+    fn get(&mut self, text: &str, base: Style) -> Option<Vec<RenderedLine>> {
+        let tick = self.next_tick();
+        let (lines, last_used) = self.entries.get_mut(&(text.to_string(), base))?;
+        *last_used = tick;
+        Some(lines.clone())
+    }
+
+    /// Store a render, evicting the least recently used entry when full.
+    fn put(&mut self, text: &str, base: Style, lines: Vec<RenderedLine>) {
+        let tick = self.next_tick();
+        if self.len() >= CACHE_LIMIT
+            // Ticks are unique, so this drops exactly the oldest entry.
+            && let Some(oldest) = self.entries.values().map(|(_, used)| *used).min()
+        {
+            self.entries.retain(|_, (_, used)| *used != oldest);
+        }
+        self.entries
+            .insert((text.to_string(), base), (lines, tick));
+    }
+}
 
 static RENDER_CACHE: std::sync::LazyLock<Mutex<RenderCache>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    std::sync::LazyLock::new(|| Mutex::new(RenderCache::new()));
 
 /// Render a finished markdown block (cached).
 pub fn render(text: &str) -> Vec<RenderedLine> {
@@ -82,18 +137,14 @@ fn render_inner(text: &str, base: Style) -> Vec<RenderedLine> {
 }
 
 fn cache_get(text: &str, base: Style) -> Option<Vec<RenderedLine>> {
-    lock().get(&(text.to_string(), base)).cloned()
+    lock().get(text, base)
 }
 
 fn cache_put(text: &str, base: Style, value: Vec<RenderedLine>) {
-    let mut cache = lock();
-    if cache.len() >= CACHE_LIMIT {
-        cache.clear();
-    }
-    cache.insert((text.to_string(), base), value);
+    lock().put(text, base, value);
 }
 
-fn lock() -> std::sync::MutexGuard<'static, HashMap<(String, Style), Vec<RenderedLine>>> {
+fn lock() -> std::sync::MutexGuard<'static, RenderCache> {
     RENDER_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -638,5 +689,42 @@ mod tests {
         let lines = render("> quoted words\n");
         assert_eq!(line_texts(&lines), vec!["▌ quoted words"]);
         assert!(!hanging_texts(&lines)[0].is_empty());
+    }
+
+    /// A full cache must evict the least recently used entry, not all of them:
+    /// the block a reader keeps returning to has to survive the pressure that
+    /// evicts one they have moved past.
+    #[test]
+    fn a_full_cache_evicts_the_least_recently_used_entry() {
+        let mut cache = RenderCache::new();
+        for i in 0..CACHE_LIMIT {
+            cache.put(&format!("block {i}"), Style::new(), Vec::new());
+        }
+        assert_eq!(cache.len(), CACHE_LIMIT);
+        // Touch the oldest block, so it is no longer the least recently used.
+        assert!(cache.get("block 0", Style::new()).is_some());
+        cache.put("overflow", Style::new(), Vec::new());
+
+        assert_eq!(cache.len(), CACHE_LIMIT, "the cache must stay bounded");
+        assert!(
+            cache.get("block 0", Style::new()).is_some(),
+            "the block touched just before the overflow was evicted"
+        );
+        assert!(
+            cache.get("block 1", Style::new()).is_none(),
+            "the least recently used block should be the one evicted"
+        );
+        assert!(cache.get("overflow", Style::new()).is_some());
+    }
+
+    /// Re-rendering a block must replace its entry rather than grow past the
+    /// bound, or a long session would evict everything else to keep one copy.
+    #[test]
+    fn re_rendering_a_block_does_not_grow_the_cache() {
+        let mut cache = RenderCache::new();
+        for _ in 0..3 {
+            cache.put("same block", Style::new(), Vec::new());
+        }
+        assert_eq!(cache.len(), 1);
     }
 }

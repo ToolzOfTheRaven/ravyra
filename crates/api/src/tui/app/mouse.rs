@@ -28,9 +28,7 @@ impl App {
         if x >= bar.x && x < bar.right() && y >= bar.y && y < bar.bottom() {
             self.pending_drag = None;
             self.selection = None;
-            if let Some(grab_offset) = self.scrollbar_grab_offset(y) {
-                self.pending_scrollbar_drag = Some(PendingScrollbarDrag { grab_offset });
-            }
+            self.pending_scrollbar_drag = self.scrollbar_grab(y);
             return;
         }
         if let Some(cell) = self.mouse_cell(x, y, false) {
@@ -48,7 +46,7 @@ impl App {
     /// past an edge still works.
     pub fn handle_mouse_drag(&mut self, x: u16, y: u16) {
         if let Some(drag) = self.pending_scrollbar_drag {
-            if let Some(target) = self.scrollbar_target(y, drag.grab_offset) {
+            if let Some(target) = self.scrollbar_target(y, &drag) {
                 self.scroll_to(target);
             }
             return;
@@ -76,7 +74,7 @@ impl App {
     /// cards, click-to-copy paths).
     pub fn handle_mouse_up(&mut self, x: u16, y: u16) {
         if let Some(drag) = self.pending_scrollbar_drag.take() {
-            if let Some(target) = self.scrollbar_target(y, drag.grab_offset) {
+            if let Some(target) = self.scrollbar_target(y, &drag) {
                 self.scroll_to(target);
             }
             return;
@@ -106,6 +104,9 @@ impl App {
     /// Scrollbar geometry and the transcript height it represents. Rendering
     /// and pointer handling measure these the same way, so the thumb lines up
     /// with the text even after a resize or a card collapse.
+    ///
+    /// This rebuilds the transcript, so it is called once per gesture (on the
+    /// press), never per pointer event.
     fn scrollbar_geometry(&self) -> (Rect, u16, u16) {
         let rect = widgets::chat_scrollbar_rect(self.chat_area);
         let width = chat_inner_width(self.chat_area);
@@ -115,41 +116,65 @@ impl App {
         (rect, total_visual, view_height)
     }
 
-    /// Where a press on the scrollbar column landed inside the thumb.
+    /// Begin a scrollbar gesture at `y`, measuring the geometry once.
     ///
-    /// Pressing the thumb returns its grab offset so dragging does not snap
+    /// Pressing the thumb records its grab offset so dragging does not snap
     /// the thumb; pressing the track centers the thumb on the click and pages
-    /// straight there, returning the offset for any subsequent drag.
-    fn scrollbar_grab_offset(&mut self, y: u16) -> Option<u16> {
-        let (rect, total_visual, view_height) = self.scrollbar_geometry();
+    /// straight there. Either way the measurement travels with the gesture, so
+    /// the following drag events do arithmetic instead of a relayout.
+    fn scrollbar_grab(&mut self, y: u16) -> Option<PendingScrollbarDrag> {
+        let (bar, total_visual, view_height) = self.scrollbar_geometry();
         self.max_scroll = total_visual.saturating_sub(view_height);
         let (thumb_top, thumb_len) =
-            widgets::scrollbar_thumb(self.view_scroll, total_visual, view_height, rect.height)?;
-        let row = y.saturating_sub(rect.y);
+            widgets::scrollbar_thumb(self.view_scroll, total_visual, view_height, bar.height)?;
+        let row = y.saturating_sub(bar.y);
         if row >= thumb_top && row < thumb_top + thumb_len {
-            return Some(row - thumb_top);
+            return Some(PendingScrollbarDrag {
+                grab_offset: row - thumb_top,
+                bar,
+                total_visual,
+                view_height,
+            });
         }
         let grab_offset = thumb_len / 2;
         let target = widgets::scrollbar_scroll_for_thumb(
             row.saturating_sub(grab_offset),
             total_visual,
             view_height,
-            rect.height,
+            bar.height,
         );
         self.scroll_to(target);
-        Some(grab_offset)
-    }
-
-    /// Scroll offset that places the grabbed thumb row under `y`.
-    fn scrollbar_target(&mut self, y: u16, grab_offset: u16) -> Option<u16> {
-        let (rect, total_visual, view_height) = self.scrollbar_geometry();
-        self.max_scroll = total_visual.saturating_sub(view_height);
-        widgets::scrollbar_thumb(self.view_scroll, total_visual, view_height, rect.height)?;
-        Some(widgets::scrollbar_scroll_for_thumb(
-            y.saturating_sub(rect.y).saturating_sub(grab_offset),
+        Some(PendingScrollbarDrag {
+            grab_offset,
+            bar,
             total_visual,
             view_height,
-            rect.height,
+        })
+    }
+
+    /// Scroll offset that places the grabbed thumb row under `y`, using the
+    /// geometry measured when the gesture began. A resize during the drag is
+    /// the one thing that can invalidate it, and that re-measures.
+    fn scrollbar_target(&mut self, y: u16, drag: &PendingScrollbarDrag) -> Option<u16> {
+        let PendingScrollbarDrag {
+            grab_offset,
+            bar,
+            total_visual,
+            view_height,
+        } = *drag;
+        let (bar, total_visual, view_height) = if bar == widgets::chat_scrollbar_rect(self.chat_area)
+        {
+            (bar, total_visual, view_height)
+        } else {
+            self.scrollbar_geometry()
+        };
+        self.max_scroll = total_visual.saturating_sub(view_height);
+        widgets::scrollbar_thumb(self.view_scroll, total_visual, view_height, bar.height)?;
+        Some(widgets::scrollbar_scroll_for_thumb(
+            y.saturating_sub(bar.y).saturating_sub(grab_offset),
+            total_visual,
+            view_height,
+            bar.height,
         ))
     }
 
