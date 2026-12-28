@@ -8,7 +8,7 @@
 and paints, listens, remembers and wanders the web through Tor while it works.*
 
 [![Rust](https://img.shields.io/badge/rust-1.88%2B_edition_2024-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
-[![Tests](https://img.shields.io/badge/tests-1129_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
+[![Tests](https://img.shields.io/badge/tests-1134_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Platforms](https://img.shields.io/badge/releases-linux_x86__64_and_aarch64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
 
@@ -384,7 +384,7 @@ local-model chat keep working.
 
 ```sh
 cargo build            # debug
-cargo test --release   # 1129 inline unit tests
+cargo test --release   # 1134 inline unit tests
 cargo fmt && cargo clippy
 cargo run              # the TUI
 ```
