@@ -215,7 +215,7 @@ function-calling:
 | 🧠 | `remember` | durable facts into `~/.ravyra/memory.jsonl`, namespaced by project, with ranked `recall` |
 | 📓 | `journal` | Ravyra's own journal — hers, or the project's |
 | 📊 | `context` | her own budget: tokens used, window size, what compaction dropped |
-| 🧅 | `internet` | search / fetch / download / video, all through embedded Tor |
+| 🧅 | `internet` | search / fetch / download, all through embedded Tor |
 | 🎨 | `draw_picture` | a persistent RGBA raster studio, 47 actions, undo, palettes |
 | 🔔 | `sound` | additive synthesis → WAV, plus `mix`, `sequence` and a cochleagram `analyze` |
 | 👁️ | `view_image` | show an image to the model — only advertised to vision models |
@@ -373,7 +373,6 @@ daemon you have to install first.
 - `search` — a cascade of engines over Tor, HTML extraction, dedupe, optional crawl
 - `fetch` — a page turned into readable markdown plus asset buckets
 - `download` — a file to disk, bounded by size and time
-- `video` — yt-dlp through a loopback SOCKS5 relay in front of the same circuit
 
 Startup is a *pure decision*: `--no-internet` skips the probe, no reachability
 means Offline Mode, and a Tor bootstrap failure degrades to Offline Mode carrying

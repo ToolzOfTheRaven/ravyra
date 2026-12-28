@@ -136,10 +136,6 @@ pub struct ToolContext {
     /// turn boundary. A tool call has no path to the message list, so this is how
     /// `context` can report real numbers instead of a second, disagreeing guess.
     pub context: crate::context::ContextHandle,
-    /// The loopback SOCKS5 relay in front of that connection, started on first
-    /// use by the `internet` `video` action so yt-dlp can share the circuit.
-    /// `None` for runs that never download video — nothing binds a port then.
-    pub(crate) tor_proxy: Option<internet::socks::RelayHandle>,
     /// The persistent painting studio, loaded from `~/.ravyra` on first use.
     /// Kept across session restores (its state lives on disk, not in a
     /// transcript) but reset with the rest of the process.
@@ -160,7 +156,6 @@ impl ToolContext {
             cancel: Arc::new(AtomicBool::new(false)),
             tor: None,
             context: crate::context::new_handle(),
-            tor_proxy: None,
             drawing: None,
             mcp: crate::mcp::McpManager::empty(),
         }
@@ -330,39 +325,25 @@ impl ToolContext {
         self.jobs.clear();
     }
 
-    /// Reap child processes, close the SOCKS relay, stop MCP servers and drop
-    /// the Tor connection at agent shutdown. Idempotent, so every exit path can
-    /// call it safely.
+    /// Reap child processes, stop MCP servers and drop the Tor connection at
+    /// agent shutdown. Idempotent, so every exit path can call it safely.
     pub async fn shutdown(&mut self) {
         self.shutdown_jobs();
-        self.stop_relay();
         if self.take_tor().is_some() {
             internet::tor::mark_closed();
         }
         self.mcp.shutdown().await;
     }
 
-    /// Stop the loopback SOCKS relay, leaving the Tor connection alive.
-    ///
-    /// Order matters: a listener outliving its Tor client would answer
-    /// CONNECTs that can only fail, so the relay always goes first.
-    pub fn stop_relay(&mut self) {
-        if let Some(proxy) = self.tor_proxy.take() {
-            proxy.stop();
-        }
-    }
-
     /// Release the resources that belong to *this* session while keeping the
     /// agent-owned pieces (Tor client, cancel flag, drawing store) intact.
     ///
     /// Dropping a `ToolContext` is not enough: dropping a
-    /// `tokio::process::Child` does not kill the process, and the relay handle
-    /// has no `Drop` impl. Without an explicit teardown, every `/sessions`
-    /// restore leaves background jobs reparented to init and orphaned
-    /// loopback listeners holding ports.
+    /// `tokio::process::Child` does not kill the process. Without an explicit
+    /// teardown, every `/sessions` restore leaves background jobs reparented to
+    /// init.
     pub fn release_session(&mut self) {
         self.shutdown_jobs();
-        self.stop_relay();
     }
 
     /// True when a `read` call succeeded on this path during this session.
@@ -863,15 +844,13 @@ pub fn tool_schemas(config: &Config) -> Value {
         },
         {
             "tool": "internet",
-            "description": "THE ONLY TOOL ALLOWED TO USE THE INTERNET. All network access goes through ravyra's embedded Arti Tor client (no external Tor service). Other tools (especially bash) must NOT make network requests — the one standing exception is `git push`, which is always allowed directly via bash. Actions: (1) search — web search via a Tor engine cascade (DDG/brave/startpage/bing); args: query (string, required), crawl (bool, default false, fetches readable text from top 2 results). (2) fetch — grab a page over Tor and return readable markdown plus grouped asset links (images/video/audio/archives/documents/links); args: url (string, required), timeout (seconds, default 60), max_bytes (default 2000000), max_links_per_bucket (default 25). (3) download — download a file over Tor to the working directory; args: url (string, required), filename (optional plain name, default derived from URL), timeout (seconds, default 120), max_bytes (default 104857600). (4) video — download video/audio via yt-dlp, routed through Tor; args: url (string, required), format (optional yt-dlp format selector, e.g. `bestvideo[height<=720]+bestaudio/best`), filename (optional plain name or yt-dlp template like `%(title)s.%(ext)s`), playlist (bool, default false — false fetches only the single video), timeout (seconds, default 600, max 1800), max_bytes (default 500000000). Use `video` for media sites yt-dlp supports and `download` for plain files. On failure the error names the cause and a remedy; the Tor connection is established at agent startup, so internet tools are ready to use immediately.",
+            "description": "THE ONLY TOOL ALLOWED TO USE THE INTERNET. All network access goes through ravyra's embedded Arti Tor client (no external Tor service). Other tools (especially bash) must NOT make network requests — the one standing exception is `git push`, which is always allowed directly via bash. Actions: (1) search — web search via a Tor engine cascade (DDG/brave/startpage/bing); args: query (string, required), crawl (bool, default false, fetches readable text from top 2 results). (2) fetch — grab a page over Tor and return readable markdown plus grouped asset links (images/video/audio/archives/documents/links); args: url (string, required), timeout (seconds, default 60), max_bytes (default 2000000), max_links_per_bucket (default 25). (3) download — download a file over Tor to the working directory; args: url (string, required), filename (optional plain name, default derived from URL), timeout (seconds, default 120), max_bytes (default 104857600). Use `download` for any file, including media. On failure the error names the cause and a remedy; the Tor connection is established at agent startup, so internet tools are ready to use immediately.",
             "parameters": {
-                "action": "string, required — one of: search, fetch, download, video",
+                "action": "string, required — one of: search, fetch, download",
                 "query": "string, for search — the search query",
                 "crawl": "boolean, for search — also fetch readable text from top results (default false)",
-                "url": "string, for fetch/download/video — the https:// (or .onion http://) URL",
-                "filename": "string, for download/video — plain filename, no paths; default derived from URL (video also accepts yt-dlp templates)",
-                "format": "string, for video — yt-dlp format selector; must not start with '-'",
-                "playlist": "boolean, for video — fetch the whole playlist (default false)",
+                "url": "string, for fetch/download — the https:// (or .onion http://) URL",
+                "filename": "string, for download — plain filename, no paths; default derived from URL",
                 "timeout": "integer seconds, optional — per-request timeout",
                 "max_bytes": "integer, optional — max response bytes",
                 "max_links_per_bucket": "integer, for fetch — max links shown per asset bucket (default 25)"

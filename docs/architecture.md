@@ -282,9 +282,8 @@ advertised count differ on purpose:
   snapshot the worker publishes each turn: tokens used, window size, what
   compaction has dropped.
 
-`internet` is the only network-capable tool: `search` / `fetch` / `download` /
-`video` over hand-rolled HTTP/1.1 on Arti `DataStream`s (no external tor service,
-no curl), plus a lazy loopback SOCKS5 relay so yt-dlp shares the same circuit.
+`internet` is the only network-capable tool: `search` / `fetch` / `download`
+over hand-rolled HTTP/1.1 on Arti `DataStream`s (no external tor service, no curl).
 
 ## Invariants worth not rediscovering
 

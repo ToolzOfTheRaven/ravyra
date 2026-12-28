@@ -46,7 +46,7 @@ behavior, find which half owns it before you edit.
 `read`, `write`, `edit`, `seek`, `bash`, `jobs`, `remember`, `journal`, `context`,
 `internet`, `draw_picture`, `sound`, `view_image`, plus one dynamic `mcp__` arm
 per installed MCP tool. `internet` is the only network-capable tool and offers `search`,
-`fetch`, `download` and `video` over hand-rolled HTTP/1.1 on Arti `DataStream`s.
+`fetch` and `download` over hand-rolled HTTP/1.1 on Arti `DataStream`s.
 
 ## Building and verifying
 
