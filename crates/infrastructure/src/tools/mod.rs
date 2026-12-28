@@ -794,11 +794,12 @@ pub fn tool_schemas(config: &Config) -> Value {
     let mut schemas = json!([
         {
             "tool": "read",
-            "description": "Read a text file as 1-based `cat -n` guttered output. Use for any file you may write or edit — write/edit fail on files not read this session. Missing files fail with a remedy (check with `ls`, create with `write`); directories and binaries fail with a bash remedy instead of garbage. Output is capped at 2000 lines or 50KB; truncation markers name the exact offset to continue from.",
+            "description": "Read a text file as 1-based `cat -n` guttered output. Use for any file you may write or edit — write/edit fail on files not read this session. Missing files fail with a remedy (check with `ls`, create with `write`); directories and binaries fail with a bash remedy instead of garbage. Output is capped at 2000 lines or 50KB; truncation markers name the exact offset to continue from. For a file with very long lines (minified bundles, single-line JSON) use `char_offset` to page by character instead — a cut line names the `char_offset` that continues it.",
             "parameters": {
                 "file_path": "string, required — file to read (relative paths resolve against the working directory)",
                 "offset": "integer, default 1 — first line to return (1-based)",
-                "limit": "integer, default 2000 — max lines to return"
+                "limit": "integer, default 2000 — max lines to return",
+                "char_offset": "integer, optional — first character to return (0-based), instead of paging by line; for files whose lines are too long to page"
             }
         },
         {

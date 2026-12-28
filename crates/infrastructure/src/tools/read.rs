@@ -22,13 +22,20 @@ const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub fn read_file(ctx: &ToolContext, call: &Value) -> Result<Value> {
     let path = ctx.resolve_path(call)?;
     let content = read_text_file(&path)?;
-    let offset = call["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = call["limit"]
-        .as_u64()
-        .unwrap_or(DEFAULT_LINE_LIMIT as u64)
-        .max(1) as usize;
-
-    let rendered = render_window(&content, offset, limit);
+    // `char_offset` pages by character instead of by line: a minified bundle or
+    // a single-line JSON file is *one line*, so line pagination cannot express
+    // "the rest of it" — which is exactly the case the line cap truncates.
+    let rendered = match call["char_offset"].as_u64() {
+        Some(char_offset) => render_char_window(&content, char_offset as usize),
+        None => {
+            let offset = call["offset"].as_u64().unwrap_or(1).max(1) as usize;
+            let limit = call["limit"]
+                .as_u64()
+                .unwrap_or(DEFAULT_LINE_LIMIT as u64)
+                .max(1) as usize;
+            render_window(&content, offset, limit)
+        }
+    };
     // The whole file, not the window above: a paginated read still has to
     // invalidate an edit to the part it never showed.
     ctx.mark_read(&path, content.as_bytes());
@@ -80,7 +87,21 @@ fn read_text_file(path: &std::path::Path) -> Result<String> {
             path.display()
         );
     }
-    String::from_utf8(bytes).context("file is not valid UTF-8 (binary?)")
+    // Every other failure in this file names its recovery; a bare diagnosis
+    // strands the model. Latin-1 is common in legacy German text and CSV
+    // exports, so name the conversion and the byte where it breaks.
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(err) => {
+            let at = err.utf8_error().valid_up_to();
+            anyhow::bail!(
+                "{} is not valid UTF-8 — the first invalid byte is at offset {at}. It is probably a legacy encoding: convert a copy with bash (`iconv -f latin1 -t utf8 {} > {}.utf8`) and read that file instead.",
+                path.display(),
+                path.display(),
+                path.display()
+            );
+        }
+    }
 }
 
 /// True when the first bytes contain a NUL — the classic binary heuristic.
@@ -134,9 +155,17 @@ fn render_window(content: &str, start: usize, limit: usize) -> String {
         bytes += line_bytes;
         end += 1;
     }
+    let offsets = line_char_offsets(content);
+    let mut capped_at: Option<usize> = None;
     let window = lines[start - 1..end]
         .iter()
-        .map(|line| cap_line(line))
+        .enumerate()
+        .map(|(i, line)| {
+            if capped_at.is_none() && is_capped(line) {
+                capped_at = offsets.get(start - 1 + i).copied();
+            }
+            cap_line(line)
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let mut out = render_guttered(&window, start);
@@ -153,7 +182,84 @@ fn render_window(content: &str, start: usize, limit: usize) -> String {
             end + 1
         ));
     }
+    // A cut line is not recoverable with `offset`: the rest of it sits on the
+    // *same* line. Name the parameter that can actually reach it.
+    if let Some(at) = capped_at {
+        out.push_str(&format!(
+            "\n[A long line was cut at {MAX_LINE_CHARS} characters. Re-read with char_offset={} to continue inside that line.]",
+            at + MAX_LINE_CHARS
+        ));
+    }
     out
+}
+
+/// Render from a character offset, for content whose lines are too long to page
+/// by line — minified bundles, single-line JSON, generated one-liners.
+///
+/// The budget is spent in characters here, not bytes; [`MAX_OUTPUT_BYTES`] is
+/// the same context allowance, counted the way this window counts.
+fn render_char_window(content: &str, char_start: usize) -> String {
+    let total = content.chars().count();
+    if char_start >= total {
+        return format!(
+            "[char_offset {char_start} is past the end of the file — it has {total} characters.]"
+        );
+    }
+    let end = (char_start + MAX_OUTPUT_BYTES).min(total);
+    // Slice at character boundaries: a byte offset taken from a character index
+    // would panic on multibyte text.
+    let byte_start = byte_offset_of_char(content, char_start);
+    let window = &content[byte_start..byte_offset_of_char(content, end)];
+    // The window starts mid-line at worst, and the lines after it follow in
+    // order — so sequential gutter numbering stays correct.
+    let start_line = 1 + content[..byte_start]
+        .bytes()
+        .filter(|b| *b == b'\n')
+        .count();
+    let mut out = render_guttered(window, start_line);
+    if end < total {
+        out.push_str(&format!(
+            "\n[... {} characters truncated. Re-read with char_offset={} to continue.]",
+            total - end,
+            end
+        ));
+    }
+    out
+}
+
+/// Byte offset of the `index`-th character of `content`, or the length of
+/// `content` when `index` runs past its end.
+fn byte_offset_of_char(content: &str, index: usize) -> usize {
+    content
+        .char_indices()
+        .nth(index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(content.len())
+}
+
+/// Character offset at which each line of `content` starts, so a cut line can
+/// name the `char_offset` that continues it.
+///
+/// Every character counts, `\r` included, so CRLF files stay aligned with what
+/// `lines()` reports.
+fn line_char_offsets(content: &str) -> Vec<usize> {
+    let mut offsets = vec![0usize];
+    let mut count = 0usize;
+    for ch in content.chars() {
+        count += 1;
+        if ch == '\n' {
+            offsets.push(count);
+        }
+    }
+    // A trailing newline yields one offset past the last line.
+    offsets.truncate(content.lines().count());
+    offsets
+}
+
+/// True when `line` exceeds the per-line character cap and has not already been
+/// capped by an earlier pass.
+fn is_capped(line: &str) -> bool {
+    line.chars().count() > MAX_LINE_CHARS && !line.ends_with(CAP_MARKER)
 }
 
 /// Rendered length of `line`, counted in **characters** (capped lines carry a
@@ -329,5 +435,123 @@ mod tests {
             "leads with the useful tool: {msg}"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Pull the recovery offset out of a truncation marker, the way the model
+    /// would: the marker keeps talking after the number, so take the digits and
+    /// stop. Panics if the output never named an offset — that is the bug.
+    fn hinted_char_offset(text: &str) -> usize {
+        let hint = text
+            .lines()
+            .find(|l| l.contains("char_offset="))
+            .unwrap_or_else(|| panic!("the output names a recovery offset: {text}"));
+        hint.split("char_offset=")
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or_else(|_| panic!("the recovery offset is a number: {hint}"))
+    }
+
+    /// Regression: a 198KB single-line file truncated at 2000 characters with no
+    /// parameter that could reach the rest — `offset` is line-based and the file
+    /// has one line, so `offset=2` answered "past the end".
+    #[test]
+    fn a_single_line_file_is_recoverable_by_char_offset() {
+        let (ctx, dir) = test_tool_context();
+        let path = dir.join("bundle.js");
+        std::fs::write(&path, "var x=".repeat(50_000)).unwrap();
+        let first = read_file(&ctx, &json!({"file_path": "bundle.js"})).unwrap();
+        let text = first["content"].as_str().unwrap();
+        assert!(
+            text.contains("chars truncated"),
+            "cuts the long line: {text}"
+        );
+        let next = hinted_char_offset(text);
+        // Following it returns different content, and keeps paginating.
+        let second = read_file(
+            &ctx,
+            &json!({"file_path": "bundle.js", "char_offset": next}),
+        )
+        .unwrap();
+        let second_text = second["content"].as_str().unwrap();
+        assert_ne!(second_text, text, "the offset actually moves the window");
+        assert!(
+            second_text.contains("char_offset="),
+            "and the new window paginates too: {second_text}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn char_offset_past_end_reports_the_character_count() {
+        let out = render_char_window("abc", 99);
+        assert!(
+            out.contains("past the end of the file — it has 3 characters"),
+            "{out}"
+        );
+    }
+
+    /// Every other failure names its recovery; the encoding failure used to stop
+    /// at a diagnosis. Latin-1 is common in legacy German text and CSV exports.
+    #[test]
+    fn invalid_utf8_error_names_the_conversion_remedy() {
+        let (ctx, dir) = test_tool_context();
+        let path = dir.join("legacy.txt");
+        std::fs::write(&path, b"caf\xe9 latin1\n").unwrap();
+        let err = read_file(&ctx, &json!({"file_path": "legacy.txt"})).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("iconv"), "names the remedy: {msg}");
+        assert!(msg.contains("latin1"), "names the likely encoding: {msg}");
+        assert!(msg.contains("offset"), "locates the bad byte: {msg}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_cut_line_names_the_char_offset_that_continues_it() {
+        // The long line is the *second* one, so the hint must carry its own
+        // offset rather than assuming the cut happened on line 1.
+        let content = format!("short\n{}\nlast", "z".repeat(MAX_LINE_CHARS + 500));
+        let out = render_window(&content, 1, 10);
+        let next = hinted_char_offset(&out);
+        // "short\n" is 6 characters, so line 2 starts at 6.
+        assert_eq!(next, 6 + MAX_LINE_CHARS);
+    }
+
+    #[test]
+    fn char_window_gutter_numbers_the_line_it_starts_on() {
+        // Character 6 is the 's' of "second", which sits on line 2.
+        let out = render_char_window("first\nsecond\n", 6);
+        assert!(out.starts_with("     2\tsecond\n"), "{out}");
+    }
+
+    /// The character offset is converted to a byte offset to slice the string, so
+    /// a multibyte file would panic on a boundary lands mid-character. Every
+    /// offset in this window must slice cleanly.
+    #[test]
+    fn char_window_never_slices_mid_character() {
+        // "ä" is 2 bytes, "€" is 3 — mixed widths, so byte and char counts differ.
+        let content = "aä€b".repeat(500);
+        let total = content.chars().count();
+        for offset in (0..total).step_by(7) {
+            // A panic here is the failure this test exists to catch.
+            let out = render_char_window(&content, offset);
+            assert!(out.starts_with(' '));
+        }
+        // And the very last character is reachable, not one past it.
+        assert!(render_char_window(&content, total - 1).starts_with(' '));
+        assert!(render_char_window(&content, total).contains("past the end"));
+    }
+
+    #[test]
+    fn line_char_offsets_track_crlf_and_trailing_newlines() {
+        // LF: line 2 starts after "short\n".
+        assert_eq!(line_char_offsets("short\nsecond"), vec![0, 6]);
+        // CRLF counts the \r, so the offsets still land on the right characters.
+        assert_eq!(line_char_offsets("short\r\nsecond"), vec![0, 7]);
+        // A trailing newline must not invent an offset past the last line.
+        assert_eq!(line_char_offsets("a\nb\n"), vec![0, 2]);
     }
 }
