@@ -41,7 +41,7 @@ is still a requirement rather than a preference; nothing enforces it for you.
 `rust-toolchain.toml` pins the toolchain and pulls in `rustfmt` and `clippy`.
 There is still no lint *config* file — clippy runs on defaults with `-D warnings`.
 Tests live inline in the modules they cover
-(`mod tests`); `#[tokio::test]` for async code. 1118
+(`mod tests`); `#[tokio::test]` for async code. 1166
 tests pass, and eight are `#[ignore]`d because they need things a plain
 `cargo test` must not assume: a running local inference server (`llm.rs`), a real
 Tor bootstrap (three in `tools/internet/`), three that render audio for manual
@@ -105,7 +105,7 @@ that owns the screen. They talk exclusively over two `mpsc` channels.
                                     │                  │
                             ┌───────▼───────┐   ┌──────▼───────────────┐
                             │ local LLM     │   │ tools/*              │
-                            │ (loopback URL │   │ read write edit      │
+                            │ (loopback URL │   │ read write edit seek │
                             │  policy only) │   │ bash jobs remember   │
                             │               │   │ journal internet     │
                             └───────────────┘   │ draw_picture sound   │
@@ -260,6 +260,7 @@ Grouped by responsibility; the owning crate is named in each header.
     edit.rs        exact string match, fail-closed ambiguity, verify-by-return
     bash.rs        persistent cwd, combined bounded output, timeout, bg jobs
     jobs.rs        list/poll/kill/prune background jobs
+    seek.rs        ranked search, symbol index, path finder, byte budget
     view_image.rs  decode + downscale + attach as a vision input
     internet/      the only network-facing tool (see below)
     draw_picture/  persistent RGBA raster studio + undo + palette + font
@@ -286,8 +287,8 @@ Grouped by responsibility; the owning crate is named in each header.
     render/        markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
 
-~57,600 lines of Rust including inline tests. The bulk is `tools/` (~22,500 —
-`internet` alone is ~5,540), then `tui/app/` (~9,400), then `agent/` (~4,400).
+~69,000 lines of Rust including inline tests. The bulk is `tools/` (~25,500 —
+`internet` alone is ~5,545), then `tui/app/` (~10,200), then `agent/` (~4,800).
 Run the recount command above before quoting a number.
 
 ### Data flow
@@ -324,10 +325,10 @@ Run the recount command above before quoting a number.
   through `tools::fanout`; results are always pushed back **in issue order**,
   because an out-of-order result set makes the model lose the thread, which costs
   more than the parallelism saves.
-- `fanout::PARALLEL_SAFE` is the whitelist (`read`, `view_image`) — tools that
-  take `&ToolContext` and touch no persistent session state. `bash` is excluded
-  on purpose: it owns the session's working directory, so two of them racing
-  would make `pwd` a lie. `fanout::is_parallel_safe` is the single definition;
+- `fanout::PARALLEL_SAFE` is the whitelist (`read`, `seek`, `view_image`) — tools
+  that take `&ToolContext` and touch no persistent session state. `bash` is
+  excluded on purpose: it owns the session's working directory, so two of them
+  racing would make `pwd` a lie. `fanout::is_parallel_safe` is the single definition;
   anything not whitelisted runs sequentially, and a mixed batch is *split*, not
   guessed at.
 - `fanout::MAX_BATCH = 8` caps one turn. Overflow is dropped with a note rather
@@ -346,8 +347,8 @@ Run the recount command above before quoting a number.
   prompt) + a rule in `prompt.rs` if the behavior needs explaining. Follow the
   Tool Ergonomics section below.
 
-Current tools (12 named dispatch arms): `read`, `write`, `edit`, `bash`, `jobs`,
-`remember`, `journal`, `context`, `internet`, `draw_picture`, `sound`,
+Current tools (13 named dispatch arms): `read`, `write`, `edit`, `bash`, `jobs`,
+`seek`, `remember`, `journal`, `context`, `internet`, `draw_picture`, `sound`,
 `view_image`, plus one dynamic `mcp__` arm — `view_image` is only advertised to
 image-capable models, so the arm count and the advertised count differ on
 purpose.
@@ -625,6 +626,18 @@ and no more, and (iii) failures carry the remedy, so recovery takes one step.
   both remedies (`replace_all: true` or more context). Success returns the
   edited region with gutters (verify-by-return). Multiple disjoint replacements
   batch into one call via the `edits` array (P1).
+- **seek** — ranked search over the tree, and the route for finding code
+  *instead of* `bash` + grep/rg. Actions `grep`/`def`/`files`/`outline`; `def`
+  finds where a symbol is *defined* — comments and strings never count — which is
+  the difference between one real hit and two hundred mentions. Ranking is
+  decomposed so a poor result is debuggable rather than mysterious: definitions
+  outrank comments, files defining the symbol outrank files mentioning it,
+  `src/` outranks `tests/`. Output is capped on a byte budget and the cap names
+  what was hidden, in how many files, and how to narrow it — silent truncation
+  reads as "there is nothing else", which is a lie the agent then acts on.
+  Skips `target/`, `node_modules/`, VCS internals and files over 1 MB; `hidden`
+  opts dot-directories back in. Read-only and context-shared, so it joins
+  `fanout::PARALLEL_SAFE`. `read` stays correct once you know the file.
 - **bash** — fresh shell per call, working directory persists (adopted via a
   trailing `pwd` capture); env vars, aliases and exit codes die with the
   process — the description says so. stdout+stderr combined into one file in
@@ -690,6 +703,8 @@ one cheap call (`pwd`).
       created; targeted changes routed to edit.
 - [ ] Edit: string-match addressing only; ambiguity fails closed with count +
       remedies; read-before-edit; success returns the edited region.
+- [ ] Seek: budget reports what it hid and how to narrow; `def` distinguished
+      from plain matching; search routed away from `bash`.
 - [ ] Bash: state contract stated; streams combined + exit code; bounded
       truncation; timeout returns partial output + remedy; background handles
       pollable/killable; no-TTY stated.
@@ -697,9 +712,13 @@ one cheap call (`pwd`).
       parameter names; minimal `required`.
 - [ ] Observations: familiar formats; loud truncation; receipts; nothing echoed.
 
-No `glob`/`grep` tool exists yet; `bash` covers search. If they are added they
-must return shaped, bounded output, respect ignore files by default, and
-`bash`'s description must route search work to them.
+`seek` is the search tool: ranked, budget-aware, with a symbol index (`def`) and
+a path finder (`files`). It ended the "no `glob`/`grep` tool exists yet" state.
+The routing is one-directional for now: `seek`'s own description says to use it
+*instead of* `bash` + grep/rg, but **`bash`'s description does not yet mention
+it**, so nothing pulls a model off `rg` once it has committed to the shell. Add
+that sentence to `bash`'s schema before claiming search is routed; until then,
+treat `seek` as discoverable but not self-advertising.
 
 ## TUI Design Spec
 
@@ -923,7 +942,7 @@ ANSI), **aider** (input editing, diffs).
 - **Dialogs**: split a modal into a pure `handle_key` state machine and a `draw`
   fn, so the event loop stays thin. `dialogs/settings.rs` and
   `dialogs/preview.rs` mirror `dialogs/persona.rs`.
-- Keep functions small and single-purpose. The harness is ~57,600 lines; resist
+- Keep functions small and single-purpose. The harness is ~69,000 lines; resist
   bloat — new capabilities fit the existing module boundaries or create a new
   one. The last three commits were all splits (`tui.rs` → modules,
   `app.rs` → 24 modules, `agent.rs` → 10 modules); a new 2000-line file is a

@@ -13,6 +13,7 @@ pub mod fanout;
 pub mod internet;
 pub mod jobs;
 pub mod read;
+pub mod seek;
 pub mod sound;
 pub mod view_image;
 pub mod write;
@@ -663,6 +664,7 @@ pub(crate) fn render_guttered(text: &str, first_line: usize) -> String {
 /// unknown-tool remedy, so the error can never drift from reality.
 pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "read",
+    "seek",
     "write",
     "edit",
     "bash",
@@ -682,6 +684,7 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
 pub async fn dispatch_shared(ctx: &ToolContext, call: &Value) -> Option<Result<Value>> {
     match call["tool"].as_str()? {
         "read" => Some(read::read_file(ctx, call)),
+        "seek" => Some(seek::run(ctx, call)),
         "view_image" => Some(view_image::run(ctx, call)),
         _ => None,
     }
@@ -694,6 +697,7 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         .context("tool call missing 'tool' field")?;
     match tool {
         "read" => read::read_file(ctx, call),
+        "seek" => seek::run(ctx, call),
         "write" => write::write_file(ctx, call),
         "edit" => edit::edit_file(ctx, call),
         "bash" => bash::run_bash(ctx, call).await,
@@ -885,7 +889,8 @@ pub fn tool_schemas(config: &Config) -> Value {
         },
         journal::schema(),
         draw_picture::schema(),
-        sound::schema()
+        sound::schema(),
+        seek::schema()
     ]);
     // Only advertised to image-capable models (P6: the tool surface should show
     // the boundary). A text-only model would otherwise spend a turn on a tool
