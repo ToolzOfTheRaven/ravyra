@@ -224,6 +224,12 @@ struct Request {
     terms: Vec<String>,
     pattern: Option<Regex>,
     filter: Option<Regex>,
+    /// The glob as the caller wrote it, so a filter that selected no file at all
+    /// can be quoted back at them instead of the query taking the blame.
+    glob: Option<String>,
+    /// Whether whole-word matching was asked for, so the truncation remedy does
+    /// not re-suggest a lever the caller already pulled.
+    word: bool,
     context: usize,
     max_hits: usize,
     max_bytes: usize,
@@ -252,12 +258,14 @@ fn grep(ctx: &ToolContext, call: &Value, started: Instant) -> Result<Value> {
     let mut files = Vec::new();
     let mut scanned = 0usize;
     let mut bytes = 0u64;
+    let mut filter_passed = 0usize;
 
     for path in walk(&request.root, request.hidden) {
         scanned += 1;
         if !matches_filter(&path, &request.base, request.filter.as_ref()) {
             continue;
         }
+        filter_passed += 1;
         let Some(scanned) = scan(&path, request.pattern.as_ref(), &request.terms) else {
             continue;
         };
@@ -285,7 +293,14 @@ fn grep(ctx: &ToolContext, call: &Value, started: Instant) -> Result<Value> {
             .then_with(|| a.rel.cmp(&b.rel))
     });
 
-    let body = render_grep(&files, &request, scanned, bytes, started.elapsed());
+    let body = render_grep(
+        &files,
+        &request,
+        scanned,
+        bytes,
+        filter_passed,
+        started.elapsed(),
+    );
     let total_hits: usize = files.iter().map(|f| f.hits.len()).sum();
     Ok(json!({
         "ok": true,
@@ -331,14 +346,7 @@ fn def(ctx: &ToolContext, call: &Value, started: Instant) -> Result<Value> {
         }
     }
 
-    // Definitions beat mentions and beat depth: a `fn` at the crate root is a
-    // better answer than a `type alias` three directories down.
-    found.sort_by(|a, b| {
-        kind_rank(a.1.kind)
-            .cmp(&kind_rank(b.1.kind))
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| a.1.line.cmp(&b.1.line))
-    });
+    rank_definitions(&mut found, &needle);
 
     let max = call["limit"].as_u64().unwrap_or(40) as usize;
     let shown = found.len().min(max);
@@ -554,8 +562,9 @@ fn build(ctx: &ToolContext, call: &Value) -> Result<Request> {
     // Smart case: a query with any uppercase is treated as case-sensitive, which
     // is what people mean when they type `ToolContext` instead of `toolcontext`.
     let case_sensitive = query.chars().any(|c| c.is_uppercase());
+    let word = call["word"].as_bool().unwrap_or(false);
     let mut pattern = String::new();
-    if call["word"].as_bool().unwrap_or(false) {
+    if word {
         pattern.push_str(r"\b");
     }
     for (i, term) in terms.iter().enumerate() {
@@ -564,7 +573,7 @@ fn build(ctx: &ToolContext, call: &Value) -> Result<Request> {
         }
         pattern.push_str(&regex::escape(term));
     }
-    if call["word"].as_bool().unwrap_or(false) {
+    if word {
         pattern.push_str(r"\b");
     }
     let regex = RegexBuilder::new(&pattern)
@@ -579,6 +588,8 @@ fn build(ctx: &ToolContext, call: &Value) -> Result<Request> {
         terms,
         pattern: Some(regex),
         filter,
+        glob: path_filter(call),
+        word,
         context: call["context"].as_u64().unwrap_or(0) as usize,
         max_hits: call["max_hits"].as_u64().unwrap_or(40) as usize,
         max_bytes: call["max_bytes"]
@@ -1012,6 +1023,38 @@ fn kind_rank(kind: &str) -> u8 {
     }
 }
 
+/// How closely a symbol's name matches the query: 0 exact, 1 prefix, 2 inside.
+///
+/// Without this, `def run` answers with `fn marker_quotes_are_stripped_not_
+/// truncated` — "run" is genuinely inside "truncated", and both are `fn`s, so
+/// kind alone cannot tell the answer apart from the accident.
+fn name_rank(name: &str, needle: &str) -> u8 {
+    let lowered = name.to_lowercase();
+    let needle = needle.to_lowercase();
+    if lowered == needle {
+        0
+    } else if lowered.starts_with(&needle) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Order `def` answers: closest name first, then strongest kind, then path.
+///
+/// A function rather than an inline closure so the ordering is testable without
+/// a filesystem. The first line of a `def` result *is* the answer, which is
+/// exactly why a substring coincidence must not be allowed to occupy it.
+fn rank_definitions(found: &mut [(PathBuf, Symbol)], needle: &str) {
+    found.sort_by(|a, b| {
+        name_rank(&a.1.name, needle)
+            .cmp(&name_rank(&b.1.name, needle))
+            .then_with(|| kind_rank(a.1.kind).cmp(&kind_rank(b.1.kind)))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.line.cmp(&b.1.line))
+    });
+}
+
 /// Greedy subsequence match: does `needle` appear in order within `hay`?
 /// Returns the span it covers, which is what makes the ranking meaningful.
 fn subsequence_span(needle: &[char], hay: &[char]) -> Option<usize> {
@@ -1034,12 +1077,50 @@ fn subsequence_span(needle: &[char], hay: &[char]) -> Option<usize> {
     None
 }
 
+/// Why the output stopped, and which levers are still worth pulling.
+///
+/// Two jobs. Name the constraint that actually bound — telling someone to raise
+/// `max_bytes` when `max_hits` stopped them sends them round in circles — and
+/// leave out remedies already applied, which read as the tool ignoring its own
+/// argument.
+fn budget_remedy(request: &Request, hit_capped: bool, byte_capped: bool) -> String {
+    let kb = request.max_bytes / 1024;
+    let reason = match (hit_capped, byte_capped) {
+        (true, true) => format!(
+            "the `max_hits` cap of {} and the {kb} KB byte budget",
+            request.max_hits
+        ),
+        (true, false) => format!("the `max_hits` cap of {}", request.max_hits),
+        (false, true) => format!("the {kb} KB byte budget"),
+        (false, false) => "the ranking".to_string(),
+    };
+
+    let mut remedies: Vec<String> = Vec::new();
+    if hit_capped {
+        remedies.push("raise `max_hits`".to_string());
+    }
+    if byte_capped {
+        remedies.push("raise `max_bytes`".to_string());
+    }
+    if !request.word {
+        remedies.push("`word=true`".to_string());
+    }
+    if request.filter.is_none() {
+        remedies.push("`glob` (e.g. '*.rs')".to_string());
+    }
+    if remedies.is_empty() {
+        return reason;
+    }
+    format!("{reason} — narrow with {}", remedies.join(", "))
+}
+
 /// Render ranked grep hits inside the byte budget.
 fn render_grep(
     files: &[FileResult],
     request: &Request,
     scanned: usize,
     bytes: u64,
+    filter_passed: usize,
     elapsed: std::time::Duration,
 ) -> String {
     let total_hits: usize = files.iter().map(|f| f.hits.len()).sum();
@@ -1053,18 +1134,36 @@ fn render_grep(
         elapsed.as_millis()
     ));
     if files.is_empty() {
-        out.push_str(
-            "\nNo matches. Try: fewer terms, a shorter substring, or hidden=true for dotfiles.",
-        );
+        match &request.glob {
+            Some(glob) if filter_passed == 0 => out.push_str(&format!(
+                "\nNo file matched the glob '{glob}', so the query never ran against anything. \
+                 '*' stays within one path segment and '**' crosses them — drop the glob, or \
+                 find the real paths with action=files."
+            )),
+            _ => out.push_str(
+                "\nNo matches. Try: fewer terms, a shorter substring, or hidden=true for dotfiles.",
+            ),
+        }
         return out;
     }
 
     let mut shown_hits = 0usize;
     let mut hidden_files = 0usize;
     let mut hidden_hits = 0usize;
+    // Which constraint actually stopped the output. Naming the wrong one sends
+    // the caller to raise a budget that was never the problem.
+    let mut hit_capped = false;
+    let mut byte_capped = false;
 
     for file in files {
-        if shown_hits >= request.max_hits || out.len() >= request.max_bytes {
+        if shown_hits >= request.max_hits {
+            hit_capped = true;
+            hidden_files += 1;
+            hidden_hits += file.hits.len();
+            continue;
+        }
+        if out.len() >= request.max_bytes {
+            byte_capped = true;
             hidden_files += 1;
             hidden_hits += file.hits.len();
             continue;
@@ -1084,7 +1183,13 @@ fn render_grep(
             std::collections::BTreeMap::new();
         let mut hit_lines: Vec<usize> = Vec::new();
         for hit in &file.hits {
-            if in_file >= request.max_hits || out.len() >= request.max_bytes {
+            if in_file >= request.max_hits {
+                hit_capped = true;
+                hidden_hits += 1;
+                continue;
+            }
+            if out.len() >= request.max_bytes {
+                byte_capped = true;
                 hidden_hits += 1;
                 continue;
             }
@@ -1127,9 +1232,8 @@ fn render_grep(
 
     if hidden_hits > 0 {
         out.push_str(&format!(
-            "\n[... {hidden_hits} hit(s) in ~{hidden_files} file(s) hidden by the {} KB budget — \
-             narrow with `glob` (e.g. '*.rs'), `path`, `word=true`, or raise `max_bytes`]",
-            request.max_bytes / 1024
+            "\n[... {hidden_hits} hit(s) in ~{hidden_files} file(s) hidden by {}]",
+            budget_remedy(request, hit_capped, byte_capped)
         ));
     }
     out
@@ -1181,7 +1285,7 @@ pub fn schema() -> Value {
             "context": "integer, default 0 — lines of surrounding context per hit",
             "exact": "boolean, default false — for def: require the symbol name to match exactly instead of containing the query",
             "hidden": "boolean, default false — include dot-directories (skipped by default, along with target/ and node_modules/)",
-            "max_hits": "integer, default 40 — ceiling on hits returned",
+            "max_hits": "integer, default 40 — ceiling on hits shown, per file and in total",
             "max_bytes": "integer, default 12000 — output budget; truncation states how much was hidden and how to narrow",
             "limit": "integer, default 40 — for def/files: ceiling on entries returned"
         }
@@ -1368,12 +1472,14 @@ mod tests {
             terms: vec!["line".into()],
             pattern: None,
             filter: None,
+            glob: None,
+            word: false,
             context: 1,
             max_hits: 40,
             max_bytes: DEFAULT_MAX_BYTES,
             hidden: false,
         };
-        let out = render_grep(&[file], &request, 1, 100, std::time::Duration::ZERO);
+        let out = render_grep(&[file], &request, 1, 100, 1, std::time::Duration::ZERO);
         // Hits at 5 and 6 with context=1 leave scaffolding only at 4 and 7.
         assert!(out.contains("     4- line 4"), "{out}");
         assert!(out.contains("     7- line 7"), "{out}");
@@ -1406,12 +1512,14 @@ mod tests {
             terms: vec!["line".into()],
             pattern: None,
             filter: None,
+            glob: None,
+            word: false,
             context: 1,
             max_hits: 40,
             max_bytes: DEFAULT_MAX_BYTES,
             hidden: false,
         };
-        let out = render_grep(&[file], &request, 1, 100, std::time::Duration::ZERO);
+        let out = render_grep(&[file], &request, 1, 100, 1, std::time::Duration::ZERO);
         assert!(
             out.contains("     2> line 2"),
             "definition marker lost: {out}"
@@ -1425,6 +1533,100 @@ mod tests {
         assert!(kind_rank("fn") < kind_rank("struct"));
         assert!(kind_rank("struct") < kind_rank("trait"));
         assert!(kind_rank("trait") < kind_rank("const"));
+    }
+
+    #[test]
+    fn the_exact_name_outranks_a_name_that_only_contains_it() {
+        // `def run` used to answer with the truncated-name function: "run" is
+        // inside "truncated", and both are `fn`s, so kind could not separate them.
+        let lines = vec![
+            "fn marker_quotes_are_stripped_not_truncated() {}",
+            "fn run() {}",
+            "fn runtime() {}",
+        ];
+        let mut found: Vec<(PathBuf, Symbol)> = symbols_for(Path::new("x.rs"), &lines)
+            .into_iter()
+            .filter(|s| s.name.to_lowercase().contains("run"))
+            .map(|s| (PathBuf::from("x.rs"), s))
+            .collect();
+        rank_definitions(&mut found, "run");
+
+        let names: Vec<&str> = found.iter().map(|f| f.1.name.as_str()).collect();
+        assert_eq!(names[0], "run", "the exact name must take the first line: {names:?}");
+        assert_eq!(names[1], "runtime", "a prefix beats a substring: {names:?}");
+    }
+
+    #[test]
+    fn the_budget_names_the_constraint_that_actually_stopped_it() {
+        let (ctx, dir) = super::super::test_tool_context();
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.join(name).join("w.rs"), "fn widget() {}\n").unwrap();
+        }
+
+        // A generous byte budget with a tight hit cap: only `max_hits` can bind.
+        let out = super::run(
+            &ctx,
+            &json!({"tool": "seek", "query": "widget", "max_hits": 1, "max_bytes": 100000}),
+        )
+        .unwrap();
+        let body = out["result"].as_str().unwrap();
+        assert!(body.contains("max_hits"), "must name the binding constraint: {body}");
+        assert!(
+            !body.contains("byte budget"),
+            "must not blame a budget that never bound: {body}"
+        );
+    }
+
+    #[test]
+    fn the_budget_does_not_offer_a_lever_already_pulled() {
+        let (ctx, dir) = super::super::test_tool_context();
+        let many: String = (0..200).map(|i| format!("fn widget_{i}() {{}}\n")).collect();
+        std::fs::write(dir.join("many.rs"), many).unwrap();
+
+        let out = super::run(
+            &ctx,
+            &json!({"tool": "seek", "query": "widget", "word": true, "max_hits": 2}),
+        )
+        .unwrap();
+        let body = out["result"].as_str().unwrap();
+        assert!(
+            !body.contains("`word=true`"),
+            "re-advising a flag the caller set reads as ignoring its argument: {body}"
+        );
+    }
+
+    #[test]
+    fn a_glob_that_matches_nothing_is_reported_as_a_glob_problem() {
+        let (ctx, dir) = super::super::test_tool_context();
+        std::fs::create_dir_all(dir.join("crates/domain/src")).unwrap();
+        std::fs::write(
+            dir.join("crates/domain/src/compaction.rs"),
+            "fn truncate_to_tail() {}\n",
+        )
+        .unwrap();
+
+        // '*' stays inside one segment, so this filter selects no file at all and
+        // the query never runs against anything.
+        let out = super::run(
+            &ctx,
+            &json!({
+                "tool": "seek",
+                "query": "truncate_to_tail",
+                "glob": "crates/domain/*.rs"
+            }),
+        )
+        .unwrap();
+        let body = out["result"].as_str().unwrap();
+        assert!(
+            body.contains("crates/domain/*.rs"),
+            "must quote the filter back: {body}"
+        );
+        assert!(
+            !body.contains("fewer terms"),
+            "blaming the query sends the caller the wrong way: {body}"
+        );
     }
 
     #[test]
