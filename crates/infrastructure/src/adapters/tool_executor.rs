@@ -72,7 +72,7 @@ impl ToolExecutor for DispatchToolExecutor {
             context.set_cancel(cancel.shared().clone());
             let value = match tools::dispatch(&mut context, &wire).await {
                 Ok(value) => value,
-                // P3/AGENTS contract: a failed tool never aborts the loop —
+                // Tool contract: a failed tool never aborts the loop —
                 // the failure becomes the result the model reads.
                 Err(error) => json!({"ok": false, "error": error.to_string()}),
             };
