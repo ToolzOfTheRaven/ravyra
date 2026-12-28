@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use super::color::{BlendMode, Rect, Rgba, Symmetry, clamp, format_color_full, parse_color};
 use super::raster::{
     Canvas, DEFAULT_BACKGROUND, Histogram, MAX_DIMENSION, MIN_DIMENSION, PngResult, adjust_region,
-    blur_region, copy_region, draw_text, drop_shadow, encode_rle, flip_canvas, outline_region,
-    paint_dither, paint_gradient, paint_noise, region_histogram, render_ascii_preview, render_png,
-    replace_color, rotate_arbitrary, rotate_canvas,
+    blur_region, copy_region, decode_rle, draw_text, drop_shadow, encode_rle, flip_canvas,
+    outline_region, paint_dither, paint_gradient, paint_noise, region_histogram,
+    render_ascii_preview, render_png, replace_color, rotate_arbitrary, rotate_canvas,
 };
 
 /// Result of one draw action: text for the model plus an optional PNG.
@@ -156,6 +156,13 @@ const BATCH_FORBIDDEN: &[&str] = &[
 pub struct DrawingStore {
     pub canvas: Option<Canvas>,
     background: Rgba,
+    /// Pristine copy of the backdrop pixels `erase` restores from.
+    ///
+    /// `erase` used to fill with `background`, one flat color, which stamped a
+    /// dead rectangle over any non-flat backdrop — a gradient, a vignette, a
+    /// sky — while the receipt claimed it had restored the background. There is
+    /// no color that can stand in for "whatever was here", so this keeps it.
+    backdrop: Option<Vec<u8>>,
     operations: u64,
     undo: Vec<Canvas>,
     redo: Vec<Canvas>,
@@ -170,6 +177,7 @@ impl DrawingStore {
         Self {
             canvas: None,
             background: DEFAULT_BACKGROUND,
+            backdrop: None,
             operations: 0,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -216,6 +224,18 @@ impl DrawingStore {
         {
             store.canvas_mut().symmetry = mode;
         }
+        // Older state files have no backdrop; leaving it `None` sends `erase`
+        // down its flat-background fallback instead of guessing. A backdrop that
+        // fails to decode is dropped the same way rather than aborting the load.
+        let backdrop = state["backdrop"]
+            .as_array()
+            .and_then(|flat| serde_json::from_value::<Vec<u64>>(Value::Array(flat.clone())).ok());
+        if let Some(pixels) = backdrop {
+            let mut restored = vec![0u8; width * height * 4];
+            if decode_rle(&pixels, width * height, &mut restored).is_ok() {
+                store.backdrop = Some(restored);
+            }
+        }
         Some(store)
     }
 
@@ -254,6 +274,12 @@ impl DrawingStore {
             Ok(output) => {
                 if mutating {
                     self.operations += 1;
+                    // Only for real paint ops: `undo`/`redo`/`new` must not
+                    // re-record the backdrop, or stepping back would bake the
+                    // state being stepped *out of* in as the thing to restore.
+                    if record_undo {
+                        self.refresh_backdrop(params);
+                    }
                     self.persist()?;
                 }
                 Ok(output)
@@ -404,6 +430,9 @@ impl DrawingStore {
                     action_str(op).unwrap_or("?")
                 )
             })?;
+            // Batches dispatch straight past `run`, so the backdrop has to be
+            // refreshed here too or a batched gradient never becomes one.
+            self.refresh_backdrop(op);
             notes.push(output.text.lines().next().unwrap_or("").to_string());
             completed += 1;
         }
@@ -566,6 +595,77 @@ impl DrawingStore {
         ))
     }
 
+    /// Re-record the backdrop after a paint op that replaced the whole canvas.
+    ///
+    /// Only an *opaque, non-combining* full-canvas paint counts: that is an op
+    /// establishing the backdrop (a sky gradient, a base wash), not one laying
+    /// a translucent layer on top of existing artwork. Refreshing on the latter
+    /// would bake the artwork into the backdrop and make `erase` restore it.
+    fn refresh_backdrop(&mut self, params: &Value) {
+        let Some(canvas) = self.canvas.as_ref() else {
+            return;
+        };
+        if !Self::establishes_backdrop(canvas, params) {
+            return;
+        }
+        self.backdrop = Some(canvas.data.clone());
+    }
+
+    /// True when `params` describes a paint covering the entire canvas opaquely.
+    fn establishes_backdrop(canvas: &Canvas, params: &Value) -> bool {
+        let opacity = match optional_number(params, "opacity", 1.0) {
+            Ok(value) if value > 1.0 => value / 100.0,
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        if opacity < 1.0 {
+            return false;
+        }
+        let combining = params
+            .get("blend")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| !matches!(raw.to_ascii_lowercase().as_str(), "normal" | "replace"));
+        if combining {
+            return false;
+        }
+        let width = canvas.width as f64;
+        let height = canvas.height as f64;
+        let x = optional_number(params, "x", 0.0).unwrap_or(0.0) as i32;
+        let y = optional_number(params, "y", 0.0).unwrap_or(0.0) as i32;
+        let w = optional_number(params, "w", width).unwrap_or(width) as i32;
+        let h = optional_number(params, "h", height).unwrap_or(height) as i32;
+        x <= 0 && y <= 0 && x + w >= canvas.width as i32 && y + h >= canvas.height as i32
+    }
+
+    /// Re-derive the backdrop after a geometry transform.
+    ///
+    /// `resize`/`crop`/`rotate` change how coordinates map to pixels, so a stale
+    /// buffer would restore the wrong pixels — and on a square canvas it would
+    /// do so silently, because the length guard still passes. Running the
+    /// backdrop through the same transform keeps `erase` honest instead of
+    /// dropping back to a flat fill it would then have to warn about.
+    fn transform_backdrop(&mut self, transform: impl FnOnce(&Canvas) -> Canvas) {
+        let Some(data) = self.backdrop.clone() else {
+            return;
+        };
+        let Some(canvas) = self.canvas.as_ref() else {
+            return;
+        };
+        let (width, height, background) = (canvas.width, canvas.height, canvas.background);
+        let Ok(source) = Canvas::from_raw(width, height, background, &data) else {
+            return;
+        };
+        let result = transform(&source);
+        let fits = self
+            .canvas
+            .as_ref()
+            .map(|canvas| canvas.width == result.width && canvas.height == result.height)
+            .unwrap_or(false);
+        if fits {
+            self.backdrop = Some(result.data);
+        }
+    }
+
     fn required_rect(canvas: &Canvas, params: &Value) -> Result<Rect> {
         let action = action_str(params).unwrap_or("?");
         let x = Self::number_or_fail(params, "x", action, None, None)?;
@@ -670,6 +770,8 @@ impl DrawingStore {
         let mut canvas = Canvas::new(width, height, background)?;
         canvas.palette = inherited.clone();
         self.canvas = Some(canvas);
+        // A fresh canvas is nothing but its backdrop, so it seeds the buffer.
+        self.backdrop = self.canvas.as_ref().map(|c| c.data.clone());
         self.background = background;
         self.operations = 0;
         self.undo.clear();
@@ -770,37 +872,46 @@ impl DrawingStore {
         ))
     }
 
-    /// Restore the background over a region - the one way to *remove* something.
+    /// Restore the backdrop over a region - the one way to *remove* something.
     ///
     /// Without this a mis-placed shape can only be painted over, which leaves
-    /// tonal seams and forces repeated repaints of the same area. Painted with
-    /// `Replace` at full opacity so blend/opacity left over from earlier calls
-    /// cannot leave a ghost of the erased shape behind.
+    /// tonal seams and forces repeated repaints of the same area. Restored by
+    /// copying the recorded backdrop pixels back, bypassing blend and opacity
+    /// so neither the erased shape nor leftover paint settings can ghost
+    /// through. Falls back to a flat `background` fill only when no backdrop
+    /// was ever recorded (a canvas loaded from an older state file), and says
+    /// so in the receipt rather than implying a restoration that did not happen.
     fn act_erase(&mut self, params: &Value) -> Result<DrawOutput> {
         let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        // Snapshot before `begin_paint` takes the mutable borrow of `self`.
+        let backdrop = self.backdrop.clone();
         let canvas = self.begin_paint(params)?;
         let background = canvas.background;
-        canvas.blend = BlendMode::Replace;
-        canvas.opacity = 1.0;
-        let painted = canvas.fill_rect(
-            rect.x as f64,
-            rect.y as f64,
-            rect.w as f64,
-            rect.h as f64,
-            background,
-            true,
-            1.0,
-        );
+        let (painted, source) = match backdrop.as_deref() {
+            Some(data) if data.len() == canvas.data.len() => {
+                (canvas.restore_from(rect, data), "backdrop")
+            }
+            _ => {
+                canvas.blend = BlendMode::Replace;
+                canvas.opacity = 1.0;
+                let painted = canvas.fill_rect(
+                    rect.x as f64,
+                    rect.y as f64,
+                    rect.w as f64,
+                    rect.h as f64,
+                    background,
+                    true,
+                    1.0,
+                );
+                (painted, "background")
+            }
+        };
         Ok(DrawOutput::text(
             format!(
-                "erased ({},{}) {}x{} back to background {}, {painted}px",
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                format_color_full(background)
+                "erased ({},{}) {}x{} back to the {source}, {painted}px",
+                rect.x, rect.y, rect.w, rect.h
             ),
-            json!({"action": "erase", "painted": painted}),
+            json!({"action": "erase", "painted": painted, "source": source}),
         ))
     }
 
@@ -1400,6 +1511,7 @@ impl DrawingStore {
             let angle = optional_number(params, "angle", 0.0)?;
             let canvas = self.begin_paint(params)?;
             self.canvas = Some(rotate_arbitrary(canvas, angle));
+            self.transform_backdrop(|source| rotate_arbitrary(source, angle));
             let size = self.ensure_canvas()?;
             return Ok(DrawOutput::text(
                 format!(
@@ -1423,6 +1535,7 @@ impl DrawingStore {
         };
         let canvas = self.begin_paint(params)?;
         self.canvas = Some(rotate_canvas(canvas, turns));
+        self.transform_backdrop(|source| rotate_canvas(source, turns));
         let size = self.ensure_canvas()?;
         let degrees = turns * 90;
         let suffix = if degrees == 90 || degrees == 270 {
@@ -1597,6 +1710,9 @@ impl DrawingStore {
         let smooth = params["smooth"].as_bool().unwrap_or(true);
         let resized = super::raster::resize_canvas(canvas, width, height, smooth);
         self.canvas = Some(resized);
+        self.transform_backdrop(|source| {
+            super::raster::resize_canvas(source, width, height, smooth)
+        });
         Ok(DrawOutput::text(
             format!(
                 "resized canvas to {}x{} ({})",
@@ -1615,6 +1731,9 @@ impl DrawingStore {
         let cropped = super::raster::crop_canvas(canvas, Rect { x, y, w, h }, bg);
         let (nw, nh) = (cropped.width, cropped.height);
         self.canvas = Some(cropped);
+        self.transform_backdrop(|source| {
+            super::raster::crop_canvas(source, Rect { x, y, w, h }, bg)
+        });
         Ok(DrawOutput::text(
             format!("cropped canvas to {}x{} from ({x},{y})", nw, nh),
             json!({"action":"crop","width":nw,"height":nh,"x":x,"y":y}),
@@ -2100,13 +2219,16 @@ impl DrawingStore {
     }
 
     fn act_clear(&mut self) -> Result<DrawOutput> {
-        let canvas = self.ensure_canvas_mut()?;
-        canvas.clear();
+        // Scoped so the mutable borrow ends before the backdrop is re-recorded.
+        let background = {
+            let canvas = self.ensure_canvas_mut()?;
+            canvas.clear();
+            format_color_full(canvas.background)
+        };
+        // Clearing wipes the artwork, so the flat fill *is* the new backdrop.
+        self.backdrop = self.canvas.as_ref().map(|c| c.data.clone());
         Ok(DrawOutput::text(
-            format!(
-                "canvas cleared to background {}",
-                format_color_full(canvas.background)
-            ),
+            format!("canvas cleared to background {background}"),
             json!({"action": "clear"}),
         ))
     }
@@ -2155,11 +2277,26 @@ impl DrawingStore {
             .iter()
             .map(|(name, color)| (name.clone(), json!(format_color_full(*color))))
             .collect();
+        // Only worth writing when it actually differs from a flat fill, which
+        // is the common case and would otherwise double the state file.
+        let backdrop = self
+            .backdrop
+            .as_ref()
+            .filter(|data| {
+                data.len() == canvas.data.len()
+                    && data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| *pixel != self.background)
+            })
+            .map(|data| encode_rle(data));
         let state = json!({
             "version": 1,
             "width": canvas.width,
             "height": canvas.height,
             "background": self.background,
+            "backdrop": backdrop,
             "operations": self.operations,
             "encoding": if use_rle { "rle" } else { "raw" },
             "data": if use_rle {
@@ -2565,6 +2702,64 @@ mod tests {
         );
     }
 
+    /// The bug this replaces: `erase` filled with one flat `background`, so over
+    /// a gradient backdrop it stamped a dead rectangle while the receipt claimed
+    /// it had restored the background.
+    #[test]
+    fn erase_restores_a_gradient_backdrop() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+            .unwrap();
+        store
+            .run(&json!({
+                "action": "gradient", "direction": "vertical",
+                "from": "#2b2050", "to": "#09060f"
+            }))
+            .unwrap();
+        let backdrop_pixel = store.canvas.as_ref().unwrap().get_pixel(8, 8).unwrap();
+        store
+            .run(&json!({"action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "color": "red"}))
+            .unwrap();
+        let out = store
+            .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+            .unwrap();
+        assert!(out.text.contains("backdrop"), "{}", out.text);
+        assert_eq!(
+            store.canvas.as_ref().unwrap().get_pixel(8, 8),
+            Some(backdrop_pixel),
+            "erase must put the gradient back, not a flat stand-in for it"
+        );
+    }
+
+    /// A translucent wash is a layer *on top of* the artwork, not a new
+    /// backdrop: refreshing on it would bake the wash in and make `erase`
+    /// restore the very thing it is meant to remove.
+    #[test]
+    fn a_translucent_wash_does_not_become_the_backdrop() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+            .unwrap();
+        store
+            .run(&json!({
+                "action": "rect", "x": 0, "y": 0, "w": 32, "h": 32, "filled": true,
+                "color": "red", "blend": "multiply", "opacity": 0.1
+            }))
+            .unwrap();
+        store
+            .run(&json!({"action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "color": "red"}))
+            .unwrap();
+        store
+            .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+            .unwrap();
+        assert_eq!(
+            store.canvas.as_ref().unwrap().get_pixel(8, 8),
+            Some([0x10u8, 0x10, 0x20, 0xff]),
+            "the backdrop is still the fresh-canvas fill, wash or no wash"
+        );
+    }
+
     /// Undo has to reach back several passes, not one and a half.
     #[test]
     fn undo_reaches_back_across_many_steps() {
@@ -2630,6 +2825,50 @@ mod tests {
         assert_eq!(canvas.symmetry, Symmetry::Xy);
         assert!(canvas.palette.contains_key("c6"));
         assert_eq!(canvas.get_pixel(2, 2), Some([208, 70, 72, 255]));
+    }
+
+    /// The backdrop has to ride along in the state file: without it a reloaded
+    /// canvas silently loses the fix and `erase` falls back to a flat fill.
+    #[test]
+    fn a_gradient_backdrop_survives_a_reload() {
+        let mut store = store();
+        let path = store.state_path.clone();
+        let workdir = store.workdir.clone();
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+            .unwrap();
+        store
+            .run(&json!({
+                "action": "gradient", "direction": "vertical",
+                "from": "#2b2050", "to": "#09060f"
+            }))
+            .unwrap();
+        let backdrop_pixel = store.canvas.as_ref().unwrap().get_pixel(8, 8).unwrap();
+
+        let mut restored = DrawingStore::load(path, workdir).expect("state should reload");
+        let buffer = restored
+            .backdrop
+            .as_ref()
+            .expect("the gradient backdrop should have persisted");
+        let index = (8 * 32 + 8) * 4;
+        assert_eq!(
+            &buffer[index..index + 4],
+            &backdrop_pixel,
+            "the reloaded backdrop must hold the gradient, not the flat background"
+        );
+
+        // And it is still usable: a shape painted on top erases back to it.
+        restored
+            .run(&json!({"action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "color": "red"}))
+            .unwrap();
+        let out = restored
+            .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+            .unwrap();
+        assert!(out.text.contains("backdrop"), "{}", out.text);
+        assert_eq!(
+            restored.canvas.as_ref().unwrap().get_pixel(8, 8),
+            Some(backdrop_pixel)
+        );
     }
 
     #[test]

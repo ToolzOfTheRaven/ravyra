@@ -600,6 +600,29 @@ impl Canvas {
         }
     }
 
+    /// Copy `rect` back from a same-layout pixel buffer, bypassing blend and
+    /// opacity entirely.
+    ///
+    /// `erase` needs a hard copy rather than a paint: blending the backdrop
+    /// back in would leave a ghost of whatever was being removed, and an
+    /// erased region must land on the *actual* pixels that were there — a
+    /// gradient backdrop, for one — not on one flat color standing in for it.
+    pub fn restore_from(&mut self, rect: Rect, source: &[u8]) -> i32 {
+        let r = clamp_rect(rect, self.width, self.height);
+        if r.w <= 0 || r.h <= 0 || source.len() != self.data.len() {
+            return 0;
+        }
+        let mut painted = 0;
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                let index = (y as usize * self.width + x as usize) * 4;
+                self.data[index..index + 4].copy_from_slice(&source[index..index + 4]);
+                painted += 1;
+            }
+        }
+        painted
+    }
+
     /// Tight bounding box of pixels that differ from the background.
     pub fn content_bounds(&self) -> Option<Rect> {
         let (mut min_x, mut min_y) = (self.width as i32, self.height as i32);
