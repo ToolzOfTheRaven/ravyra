@@ -835,8 +835,11 @@ impl Worker {
                         let _ = self.events.send(UiEvent::RecallChanged);
                     }
 
+                    // `{:#}` keeps the whole anyhow chain: the outermost context
+                    // alone ("fetching <url> through Tor") hides the cause, which
+                    // is the only part worth acting on.
                     let result_json = result
-                        .unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}));
+                        .unwrap_or_else(|error| json!({"ok": false, "error": format!("{error:#}")}));
                     self.session.push_message(tool_result_message(
                         result_json.clone(),
                         self.tools.config.model_supports_images,
