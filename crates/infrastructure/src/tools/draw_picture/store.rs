@@ -1165,19 +1165,29 @@ impl DrawingStore {
         let canvas = self.begin_paint(params)?;
         let color = Self::color_or_fail(canvas, params, "color", None)?;
         let scale = scale_or_fail(params)?;
+        let (canvas_w, canvas_h) = (canvas.width, canvas.height);
         let (painted, unknown) = draw_text(canvas, x, y, &text, color, scale);
         let unknown_note = if unknown.is_empty() {
             String::new()
         } else {
             format!(" (no glyph for: {})", unknown.join(" "))
         };
+        // The built-in font is 3x5, so scale=1 is a 5px-tall label: specks on
+        // anything but an icon. Name the fix rather than letting the model
+        // discover it by squinting at the PNG.
+        let scale_note = if scale == 1 && canvas_w.min(canvas_h) >= 96 {
+            " WARNING: the 3x5 font at scale=1 is ~5px tall and reads as specks \n\
+             on a canvas this size — pass scale 2-4 for legible text."
+        } else {
+            ""
+        };
         Ok(DrawOutput::text(
             format!(
-                "text '{}' at ({x},{y}) scale={scale} -> {}, {painted}px{unknown_note}",
+                "text '{}' at ({x},{y}) scale={scale} -> {}, {painted}px{unknown_note}{scale_note}",
                 text.replace('\n', "\\n"),
                 format_color_full(color)
             ),
-            json!({"action": "text", "painted": painted, "unknown": unknown}),
+            json!({"action": "text", "painted": painted, "unknown": unknown, "scale": scale}),
         ))
     }
 
@@ -1529,6 +1539,9 @@ impl DrawingStore {
             anyhow::bail!("action 'spray' needs 'radius' between 0.01 and 4096 (got {radius})");
         }
         let density = clamp(optional_number(params, "density", 0.25)?, 0.0, 1.0);
+        // 0 keeps the old flat speckle; higher thins the dots toward the rim so
+        // the brush reads as an airbrush instead of a hard fuzz disc.
+        let falloff = clamp(optional_number(params, "falloff", 0.5)?, 0.0, 1.0);
         let seed = match params.get("seed") {
             Some(_) => Self::number_or_fail(params, "seed", "spray", None, None)? as u32,
             None => std::time::SystemTime::now()
@@ -1551,10 +1564,10 @@ impl DrawingStore {
         } else {
             format!(" (ignored {ignored}: spray x/y is the brush CENTER, not a region origin)")
         };
-        let painted = super::raster::spray(canvas, cx, cy, radius, color, density, seed);
+        let painted = super::raster::spray(canvas, cx, cy, radius, color, density, seed, falloff);
         Ok(DrawOutput::text(
             format!(
-                "spray at ({cx},{cy}) r={radius} density={density} seed={seed} -> {}, {painted}px{ignored_note}",
+                "spray at ({cx},{cy}) r={radius} density={density} falloff={falloff} seed={seed} -> {}, {painted}px{ignored_note}",
                 format_color_full(color)
             ),
             // Report the footprint too: spray takes a center point while most
@@ -1722,7 +1735,14 @@ impl DrawingStore {
         let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
         let canvas = self.begin_paint(params)?;
         let color = Self::color_or_fail(canvas, params, "color", Some([0, 0, 0, 255]))?;
-        let strength = clamp(optional_number(params, "opacity", 0.55)?, 0.0, 1.0);
+        // 0.55 crushed the corners so hard it erased the background gradient
+        // underneath; 0.35 darkens the frame without eating the picture.
+        let strength = clamp(optional_number(params, "opacity", 0.35)?, 0.0, 1.0);
+        // `begin_paint` already stored `opacity` on the canvas and
+        // `composite_at` multiplies every pixel by it, so leaving it there
+        // squared the vignette strength (0.55 became 0.30). Vignette computes
+        // its own per-pixel alpha, so neutralise the canvas copy.
+        canvas.opacity = 1.0;
         // `softness` is a softness radius in pixels, matching `shadow`/`blur`.
         // Clamping it to 0.05..1.0 silently turned `softness: 40` into a
         // hard-edged vignette; it is now a pixel radius normalised against the
@@ -1738,7 +1758,11 @@ impl DrawingStore {
             for px in rect.x..rect.x + rect.w {
                 let dx = (px as f64 + 0.5 - cx) / (rect.w as f64 / 2.0).max(1.0);
                 let dy = (py as f64 + 0.5 - cy) / (rect.h as f64 / 2.0).max(1.0);
-                let d = (dx * dx + dy * dy).sqrt();
+                // dx/dy are each normalized by their own half-extent, so the
+                // corners always sit at sqrt(2). Dividing by that spreads the
+                // ramp over the whole region instead of saturating at the edge
+                // midpoints, which is what made the frame go uniformly black.
+                let d = (dx * dx + dy * dy).sqrt() / std::f64::consts::SQRT_2;
                 let t = ((d - (1.0 - softness)) / softness).clamp(0.0, 1.0);
                 let a = t * t * strength;
                 if a > 0.01 && canvas.set_pixel(px as f64, py as f64, color, a) {
@@ -1752,7 +1776,7 @@ impl DrawingStore {
                 softness_px.round() as i32,
                 format_color_full(color)
             ),
-            json!({"action":"vignette","painted":painted,"softness":softness_px}),
+            json!({"action":"vignette","painted":painted,"softness":softness_px,"strength":strength}),
         ))
     }
 
@@ -2820,8 +2844,12 @@ mod tests {
         store
             .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#ffffff"}))
             .unwrap();
+        // `opacity` is pinned: this test is about the softness ramp, not about
+        // whatever the default strength happens to be.
         let out = store
-            .run(&json!({"action": "vignette", "color": "black", "softness": 40}))
+            .run(&json!({
+                "action": "vignette", "color": "black", "softness": 40, "opacity": 0.55
+            }))
             .unwrap();
         assert_eq!(
             out.details["softness"].as_f64().unwrap(),
@@ -2834,6 +2862,113 @@ mod tests {
         // rather than a uniform tint.
         assert!(canvas.get_pixel(16, 16).unwrap()[0] > 200);
         assert!(canvas.get_pixel(1, 1).unwrap()[0] < 160);
+    }
+
+    /// The vignette ramp saturated at the edge MIDPOINTS, so everything outside
+    /// the inscribed circle came out uniformly black and erased the background
+    /// gradient underneath. Corners must now be the darkest point, with the edge
+    /// midpoints noticeably lighter.
+    #[test]
+    fn vignette_darkens_corners_more_than_edge_midpoints() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 64, "height": 64, "background": "#ffffff"}))
+            .unwrap();
+        let out = store
+            .run(&json!({"action": "vignette", "color": "black"}))
+            .unwrap();
+        assert_eq!(
+            out.details["strength"].as_f64().unwrap(),
+            0.35,
+            "default strength is no longer hot enough to crush the picture: {}",
+            out.text
+        );
+        let canvas = store.canvas.as_ref().unwrap();
+        let corner = canvas.get_pixel(1, 1).unwrap()[0] as f64;
+        let edge_midpoint = canvas.get_pixel(32, 1).unwrap()[0] as f64;
+        let center = canvas.get_pixel(32, 32).unwrap()[0] as f64;
+        assert!(center > 250.0, "the center must stay clear, got {center}");
+        assert!(
+            corner < edge_midpoint - 40.0,
+            "corner {corner} should be far darker than edge midpoint {edge_midpoint}"
+        );
+    }
+
+    /// `spray` gave every dot equal probability, so a glow came out as a static
+    /// cloud with a hard visible rim. `falloff` thins the dots toward the edge.
+    #[test]
+    fn spray_falloff_thins_the_rim() {
+        let ring_pixels = |falloff: f64| -> i32 {
+            let mut store = store();
+            store
+                .run(&json!({
+                    "action": "new", "width": 64, "height": 64, "background": "#000000"
+                }))
+                .unwrap();
+            store
+                .run(&json!({
+                    "action": "spray", "x": 32, "y": 32, "radius": 24,
+                    "density": 0.5, "falloff": falloff, "seed": 11, "color": "red"
+                }))
+                .unwrap();
+            let canvas = store.canvas.as_ref().unwrap();
+            let mut ring = 0;
+            for y in 0..64 {
+                for x in 0..64 {
+                    let dx = x as f64 - 32.0;
+                    let dy = y as f64 - 32.0;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if (22.0..=24.0).contains(&d) && canvas.get_pixel(x, y).unwrap()[0] > 0 {
+                        ring += 1;
+                    }
+                }
+            }
+            ring
+        };
+        let soft = ring_pixels(1.0);
+        let flat = ring_pixels(0.0);
+        assert!(flat > 0, "the flat brush painted nothing at all");
+        assert!(
+            soft * 2 < flat,
+            "falloff=1 should thin the outer rim hard: soft {soft} vs flat {flat}"
+        );
+    }
+
+    /// The built-in font is 3x5, so scale=1 is a 5px label — unreadable specks
+    /// on a scene-sized canvas. The receipt has to name the fix rather than let
+    /// the model discover it by squinting at the PNG.
+    #[test]
+    fn text_warns_about_scale_only_when_the_glyphs_will_be_too_small() {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 320, "height": 320}))
+            .unwrap();
+        let tiny = store
+            .run(&json!({
+                "action": "text", "x": 10, "y": 10, "text": "RAVYRA", "color": "white"
+            }))
+            .unwrap();
+        assert!(tiny.text.contains("WARNING"), "{}", tiny.text);
+        assert!(tiny.text.contains("scale 2-4"), "{}", tiny.text);
+
+        let legible = store
+            .run(&json!({
+                "action": "text", "x": 10, "y": 40, "text": "RAVYRA",
+                "color": "white", "scale": 3
+            }))
+            .unwrap();
+        assert!(!legible.text.contains("WARNING"), "{}", legible.text);
+
+        // On an icon-sized canvas scale=1 is the right call, so stay quiet.
+        store
+            .run(&json!({"action": "new", "width": 32, "height": 32}))
+            .unwrap();
+        let icon = store
+            .run(&json!({
+                "action": "text", "x": 2, "y": 2, "text": "HI", "color": "white"
+            }))
+            .unwrap();
+        assert!(!icon.text.contains("WARNING"), "{}", icon.text);
     }
 
     /// An outline that finds no edge is a silent no-op unless the receipt says

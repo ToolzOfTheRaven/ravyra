@@ -1816,6 +1816,11 @@ pub fn draw_arc(
 }
 
 /// Airbrush/spray: random dots inside a circle.
+///
+/// `falloff` thins the dots toward the rim (0 = flat speckle, 1 = soft-edged
+/// airbrush). Without it the brush is a hard-edged fuzz disc that eats whatever
+/// it lands on, which made it useless for glows and haze.
+#[allow(clippy::too_many_arguments)] // canvas + geometry + paint; see fill_rect rationale.
 pub fn spray(
     canvas: &mut Canvas,
     cx: f64,
@@ -1824,15 +1829,26 @@ pub fn spray(
     color: Rgba,
     density: f64,
     seed: u32,
+    falloff: f64,
 ) -> i32 {
     let r = radius.max(1.0);
+    let falloff = falloff.clamp(0.0, 1.0);
     let mut random = mulberry32(seed);
     let area = std::f64::consts::PI * r * r;
-    let count = ((area * density.clamp(0.0, 1.0)) as i32).clamp(1, 20000);
+    // Oversample by the mean acceptance rate so a soft rim still delivers
+    // roughly `density` dots per pixel instead of thinning the whole brush.
+    let mean_keep = 1.0 - falloff * 0.5;
+    let count = ((area * density.clamp(0.0, 1.0) / mean_keep.max(0.25)) as i32).clamp(1, 40000);
     let mut painted = 0;
     for _ in 0..count {
         let angle = random() * std::f64::consts::PI * 2.0;
         let dist = random().sqrt() * r;
+        if falloff > 0.0 {
+            let t = dist / r;
+            if random() > 1.0 - falloff * t * t {
+                continue;
+            }
+        }
         let px = cx + angle.cos() * dist;
         let py = cy + angle.sin() * dist;
         if canvas.set_pixel(px, py, color, 1.0) {
