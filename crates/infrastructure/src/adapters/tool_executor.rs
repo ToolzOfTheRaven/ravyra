@@ -74,7 +74,12 @@ impl ToolExecutor for DispatchToolExecutor {
                 Ok(value) => value,
                 // Tool contract: a failed tool never aborts the loop —
                 // the failure becomes the result the model reads.
-                Err(error) => json!({"ok": false, "error": error.to_string()}),
+                //
+                // `{:#}` renders the *whole* anyhow chain. `to_string()` returns
+                // only the outermost context, so a fetch that died inside a TLS
+                // handshake reported nothing but "fetching <url> through Tor" —
+                // the one layer that never explains anything.
+                Err(error) => json!({"ok": false, "error": format!("{error:#}")}),
             };
             Ok(tool_result(value))
         })
