@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn an_unscoped_entry_is_global_and_still_visible() {
         let home = temp_home("unscoped");
-        write_facts(&home, &[fact_json("Mike is in Germany.", None)]);
+        write_facts(&home, &[fact_json("Friend is in Germany.", None)]);
         let facts = load_facts_for(&home, "project:ravyra");
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].scope, GLOBAL_SCOPE);
@@ -333,9 +333,9 @@ mod tests {
         write_facts(
             &home,
             &[
-                fact_json("Mike prefers Rust.", Some("global")),
+                fact_json("Friend prefers Rust.", Some("global")),
                 fact_json("The ulimit cap is 64 MiB in this shell.", Some("global")),
-                fact_json("Mike lives in Germany.", Some("global")),
+                fact_json("Friend lives in Germany.", Some("global")),
             ],
         );
         let hits = recall(&home, "ulimit cap", "global", 8);
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn recall_with_no_meaningful_tokens_is_empty() {
         let home = temp_home("recall-empty");
-        write_facts(&home, &[fact_json("Mike prefers Rust.", Some("global"))]);
+        write_facts(&home, &[fact_json("Friend prefers Rust.", Some("global"))]);
         assert!(recall(&home, "a is of", "global", 8).is_empty());
         assert!(recall(&home, "", "global", 8).is_empty());
         std::fs::remove_dir_all(&home).ok();

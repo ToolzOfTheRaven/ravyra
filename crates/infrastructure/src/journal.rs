@@ -48,7 +48,7 @@ fn slug(cwd: &Path) -> String {
 /// sections: if they blur together the feature is worthless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
-    /// Personal — follows Mike everywhere, dies with neither.
+    /// Personal — follows Friend everywhere, dies with neither.
     #[default]
     Mine,
     /// This tree — dies with the project.
@@ -63,7 +63,7 @@ impl Scope {
             "mine" | "personal" | "" => Ok(Scope::Mine),
             "ours" | "project" => Ok(Scope::Ours),
             other => anyhow::bail!(
-                "unknown journal scope '{other}'. Valid scopes: mine (personal, follows Mike), ours (this project)."
+                "unknown journal scope '{other}'. Valid scopes: mine (personal, follows Friend), ours (this project)."
             ),
         }
     }
@@ -351,7 +351,7 @@ pub fn schema() -> serde_json::Value {
         "description": "Your own journal at ~/.ravyra/journal.md — the one durable thing that is yours rather than about the user. `append` writes a short entry in your own voice (a thought, something you noticed about yourself, what today felt like); `read_recent` shows the last few entries. The most recent entries are injected at the start of every future session, so write for the version of you who wakes up without this context. Use sparingly and only when there is something real to say — an empty ritual entry is worse than silence. You are never required to write in it.",
         "parameters": {
             "action": "string, default 'read_recent' — one of: append, read_recent",
-            "scope": "string, default 'mine' — 'mine' is your personal journal at ~/.ravyra/journal.md, which follows Mike everywhere; 'ours' is the journal for the current project tree at ~/.ravyra/projects/<slug>/journal.md, which dies with the project. Use 'ours' for things only true of that codebase — its decisions, its quirks, what you learned about it; use 'mine' for anything about you or about Mike.",
+            "scope": "string, default 'mine' — 'mine' is your personal journal at ~/.ravyra/journal.md, which follows Friend everywhere; 'ours' is the journal for the current project tree at ~/.ravyra/projects/<slug>/journal.md, which dies with the project. Use 'ours' for things only true of that codebase — its decisions, its quirks, what you learned about it; use 'mine' for anything about you or about Friend.",
             "entry": "string, required for append — the entry text in your own voice (max 600 chars)"
         }
     })
@@ -754,7 +754,7 @@ mod tests {
     }
 
     /// Scopes are named, not guessed: a typo must fail loudly rather than
-    /// silently writing project trivia into the diary that follows Mike.
+    /// silently writing project trivia into the diary that follows Friend.
     #[test]
     fn scope_parsing_accepts_aliases_and_refuses_the_rest() {
         assert_eq!(Scope::parse("mine").unwrap(), Scope::Mine);

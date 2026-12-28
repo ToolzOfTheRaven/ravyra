@@ -554,7 +554,7 @@ mod tests {
 
     /// The meter must move *during* a reply, not only at loop boundaries.
     ///
-    /// Mike's report: the displayed usage trails the real one he sees in Strata.
+    /// Friend's report: the displayed usage trails the real one he sees in Strata.
     /// Cause: the worker measures before it asks and Strata reports `usage` in
     /// the final chunk, so a long generation left the header frozen at the
     /// pre-request count. The overlay closes that gap.
