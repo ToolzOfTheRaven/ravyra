@@ -382,7 +382,13 @@ impl LlmClient {
                         }
                     }
                     StreamEvent::Error { message } => {
-                        anyhow::bail!("LLM server error: {message}");
+                        // Some servers report a bad model id mid-stream instead
+                        // of as an HTTP status, so the hint applies here too.
+                        let mut text = format!("LLM server error: {message}");
+                        if let Some(hint) = corrective_hint(None, &message) {
+                            text.push_str(&format!("\n\u{2192} {hint}"));
+                        }
+                        anyhow::bail!(text);
                     }
                 },
             }
@@ -522,12 +528,50 @@ fn map_scoville_error(err: scoville::Error) -> anyhow::Error {
             status, message, ..
         } => {
             let verdict = classify_status(status);
-            anyhow::anyhow!(
+            let mut text = format!(
                 "LLM server error {status} — {phrase}: {message}",
                 phrase = verdict.phrase()
-            )
+            );
+            if let Some(hint) = corrective_hint(Some(status), &message) {
+                text.push_str(&format!("\n\u{2192} {hint}"));
+            }
+            anyhow::anyhow!(text)
         }
         other => anyhow::anyhow!(other),
+    }
+}
+
+/// The corrective action for the failure a first run actually hits: the
+/// configured model is not the one this endpoint serves.
+///
+/// The default `--model` is a placeholder from the maintainer's machine, so a
+/// stranger's first launch names a model their server has never heard of. The
+/// provider answers with a bare rejection, which states the observed state and
+/// nothing else — the one case where the fix is a single command away, and the
+/// message was the only place it could be said.
+///
+/// `None` for status when the server reported the problem mid-stream rather
+/// than as a response code. Pure, so the wording is testable without a server.
+fn corrective_hint(status: Option<u16>, message: &str) -> Option<&'static str> {
+    const HINT: &str = "check --base-url ends in /v1, then run /models to see which model ids this endpoint serves";
+
+    let lower = message.to_ascii_lowercase();
+    // Both halves are required: "model" alone would fire on an overload or a
+    // context-length complaint, where this hint is just noise.
+    let names_a_model = lower.contains("model");
+    let rejects_it = lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("unknown")
+        || lower.contains("no such");
+
+    if names_a_model && rejects_it {
+        Some(HINT)
+    } else if status == Some(404) {
+        // A 404 on the chat route is a bad base-url path or a bad model id, and
+        // the two are indistinguishable from here — so the hint covers both.
+        Some(HINT)
+    } else {
+        None
     }
 }
 
@@ -1504,11 +1548,11 @@ fn json_object_in(text: &str) -> Option<&str> {
 mod tests {
     use super::MAX_REDIRECTS;
     use super::{
-        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN, close_reasoning, extract_tool_call,
-        extract_tool_calls, finish_reason_warning, has_tool_block, human_size, json_object_in,
-        message_from_value, open_reasoning, parse_model_supports_images, pick_catalog_model,
-        rejected_tool_call_reason, salvage_live_tool_call, sorted_catalog, split_tool_block,
-        text_without_tool_call, thinking_content, tool_args_summary_of,
+        Config, LlmClient, WRAPPER_CLOSE, WRAPPER_OPEN, close_reasoning, corrective_hint,
+        extract_tool_call, extract_tool_calls, finish_reason_warning, has_tool_block, human_size,
+        json_object_in, message_from_value, open_reasoning, parse_model_supports_images,
+        pick_catalog_model, rejected_tool_call_reason, salvage_live_tool_call, sorted_catalog,
+        split_tool_block, text_without_tool_call, thinking_content, tool_args_summary_of,
         unparsable_tool_block_reason,
     };
     use scoville::types::ModelInfo;
@@ -2746,5 +2790,75 @@ mod tests {
         // An unclosed trailing block is ignored, like the stripper.
         assert_eq!(thinking_content("<thinking>unclosed"), None);
         assert_eq!(thinking_content("<thinking></thinking>"), None);
+    }
+
+    /// A model id the server does not serve is the failure a first run hits,
+    /// and it is the one error whose fix is a single command away.
+    #[test]
+    fn a_rejected_model_id_offers_the_corrective_action() {
+        // llama.cpp's wording.
+        assert!(
+            corrective_hint(
+                Some(404),
+                "model 'qwen4-35b-a3b-ud-iq4_xs' is not found, try deleting it"
+            )
+            .is_some(),
+            "llama.cpp wording must be recognised"
+        );
+
+        // vLLM's.
+        assert!(
+            corrective_hint(Some(400), "The model `foo` does not exist.").is_some(),
+            "vLLM wording must be recognised"
+        );
+
+        // Case must not matter: servers capitalise differently.
+        assert!(
+            corrective_hint(Some(404), "Model not found").is_some(),
+            "matching is case-insensitive"
+        );
+    }
+
+    /// A 404 on the chat route is a bad base-url path or a bad model id, and
+    /// nothing here can tell them apart — so the hint covers both.
+    #[test]
+    fn a_bare_404_offers_the_hint_without_a_model_mention() {
+        assert!(
+            corrective_hint(Some(404), "Not Found").is_some(),
+            "a wrong /v1 path is the other half of this failure"
+        );
+    }
+
+    /// The hint is noise when the model is fine and the server is merely busy.
+    /// Naming a model is not enough on its own; it has to be *rejecting* it.
+    #[test]
+    fn a_busy_or_overloaded_model_gets_no_hint() {
+        assert!(
+            corrective_hint(Some(503), "model is overloaded, retry later").is_none(),
+            "overload is not a configuration error"
+        );
+        assert!(
+            corrective_hint(Some(400), "model context length exceeded").is_none(),
+            "a context complaint is not a wrong model id"
+        );
+    }
+
+    /// An unrelated failure must stay unrelated: a hint that fires on
+    /// everything is a hint that teaches the reader to ignore errors.
+    #[test]
+    fn an_unrelated_error_gets_no_hint() {
+        assert!(corrective_hint(Some(500), "internal server error").is_none());
+        assert!(corrective_hint(Some(401), "invalid api key").is_none());
+        assert!(corrective_hint(None, "stream ended early").is_none());
+    }
+
+    /// Some servers report a bad model mid-stream, with no status to read.
+    /// The message alone has to be enough there.
+    #[test]
+    fn a_mid_stream_rejection_still_offers_the_hint() {
+        assert!(
+            corrective_hint(None, "model not found: qwen").is_some(),
+            "status is optional, the wording carries it"
+        );
     }
 }
