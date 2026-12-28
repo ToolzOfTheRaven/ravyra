@@ -18,6 +18,47 @@ single binary · single user · loopback only · no cloud, no required API key, 
 
 ---
 
+<a id="install"></a>
+
+## 📦 install
+
+One line, no sudo, no package manager — it drops the latest release into
+`~/.local/bin` and puts that on your `PATH`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ToolzOfTheRaven/ravyra/main/install.sh | sh
+```
+
+The script verifies the download against the release's `.sha256` and refuses to
+install on a mismatch. Options: `--prefix DIR` (default `~/.local/bin`) and
+`--version TAG` to pin a release.
+
+Releases are **Linux only** — x86_64 and aarch64, each built natively on its own
+runner with a sibling `.sha256`. **macOS is not published:** the installer says so
+plainly and points you at `cargo build --release`, which works — the harness
+itself is portable, only the prebuilt binary does not exist.
+
+<details>
+<summary><b>🔄 updating</b></summary>
+
+<br>
+
+```sh
+ravyra update
+```
+
+It downloads the newest release, verifies it against the published `.sha256`,
+renames it over the binary you are running, and starts over as the new version.
+Arguments after `update` are passed through. It swaps by **renaming**, never by
+writing over a running executable, so the swap is atomic. This is the one command
+that talks to `github.com` directly instead of through Tor — bootstrapping a
+circuit to ask for a version number would be slow, and the payload is
+checksum-verified either way.
+
+</details>
+
+---
+
 <a id="what-you-need"></a>
 
 ## what you need
@@ -36,7 +77,7 @@ is misconfigured.
 
 ## 📑 contents
 
-- [what you need](#what-you-need) · [why ravyra](#why-ravyra) · [install](#install)
+- [install](#install) · [what you need](#what-you-need) · [why ravyra](#why-ravyra)
 - [quick start](#quick-start) · [what a turn looks like](#a-turn-looks-like)
 - [the tools](#the-tools) · [the TUI](#the-tui)
 - [configuration](#configuration) · [network policy](#network-policy)
@@ -84,42 +125,6 @@ care that it still sounds like itself 200k tokens in.
 **Bad fit** if you want a hosted frontier model, a multi-user setup, or an agent
 you can run untrusted: `bash` here is unsandboxed and runs as you. That is a
 design choice, stated plainly below.
-
----
-
-<a id="install"></a>
-
-## 📦 install
-
-One line, no sudo, no package manager — it drops the latest release into
-`~/.local/bin` and puts that on your `PATH`:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/ToolzOfTheRaven/ravyra/main/install.sh | sh
-```
-
-The script verifies the download against the release's `.sha256` and refuses to
-install on a mismatch. Options: `--prefix DIR` (default `~/.local/bin`) and
-`--version TAG` to pin a release.
-
-Releases are **Linux only** — x86_64 and aarch64, each built natively on its own
-runner with a sibling `.sha256`. **macOS is not published:** the installer says so
-plainly and points you at `cargo build --release`, which works — the harness
-itself is portable, only the prebuilt binary does not exist.
-
-### updating
-
-```sh
-ravyra update
-```
-
-It downloads the newest release, verifies it against the published `.sha256`,
-renames it over the binary you are running, and starts over as the new version.
-Arguments after `update` are passed through. It swaps by **renaming**, never by
-writing over a running executable, so the swap is atomic. This is the one command
-that talks to `github.com` directly instead of through Tor — bootstrapping a
-circuit to ask for a version number would be slow, and the payload is
-checksum-verified either way.
 
 ---
 
