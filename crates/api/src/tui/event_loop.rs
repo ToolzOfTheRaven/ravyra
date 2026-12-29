@@ -71,6 +71,13 @@ pub async fn run(
             }
         }
 
+        // The branch moves outside the TUI without announcing itself: a rename in
+        // another terminal, a checkout from a script, a tool call made here. The
+        // throttle inside keeps this to one `git` spawn per second at most.
+        if app.refresh_git_branch() {
+            dirty = true;
+        }
+
         if dirty && last_frame.elapsed() >= FRAME_INTERVAL {
             terminal.draw(|frame| app.render(frame))?;
             // Sync terminal image layers to this frame's anchors (place /

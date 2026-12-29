@@ -1,7 +1,6 @@
 //! Turn lifecycle: starting a turn, queueing, pausing after a cancel.
 
 use super::App;
-use super::git::detect_git_branch;
 use super::model::{AgentState, TranscriptItem};
 use super::recall;
 /// Map a user message onto its transcript entry: a force-loaded skill's full
@@ -40,7 +39,7 @@ impl App {
         self.stream_weighted = 0;
         self.compacting = false;
         self.compaction_started = None;
-        self.git_branch = detect_git_branch(&self.workdir);
+        self.resync_git_branch();
         // Refreshed at the turn boundary as well as on every durable write
         // (`UiEvent::RecallChanged`), so a store changed outside a tool call —
         // a hand-trimmed file, another window — is still picked up even when no

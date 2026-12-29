@@ -65,6 +65,7 @@ impl App {
             stream_weighted: 0,
             throughput: Throughput::default(),
             git_branch: detect_git_branch(&workdir),
+            git_branch_checked: Instant::now(),
             recall,
             context_window,
             chat_area: Rect::default(),
