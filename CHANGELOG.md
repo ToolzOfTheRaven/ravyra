@@ -70,6 +70,13 @@ All notable changes to ravyra. The format follows
   `write` and `edit` do run concurrently; `bash`, `draw` and `internet` always
   run alone, and the line now says so and points at `run_in_background` for
   real wall-clock concurrency.
+- **The status bar's branch name follows a rename.** It was read at startup and
+  at each turn boundary, and nowhere else — so renaming the branch mid-session
+  left the bar naming a branch that no longer existed until the next message.
+  `git` now owns the label behind a one-second throttle in the render loop, which
+  catches a rename from another terminal, a checkout from a script, or a tool
+  call made here. The turn boundary shares that one reader instead of keeping a
+  second copy of it.
 
 ## [0.3.2] — 2026-12-28
 
