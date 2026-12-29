@@ -4,10 +4,26 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.3.3] — 2026-12-29
+
+The release that made the tool surface smaller and sharper. `seek` arrived as
+the answer to "grep and guess", the `sound` tool went out for costing 2k tokens
+a turn, and `draw_picture` became `draw` with a real reference behind it. Most
+of the diff is receipts telling the truth: a tool that truncates, caps, filters
+or fails now says which of those happened, instead of implying the good case.
 
 ### Added
 
+- **`seek`: ranked search instead of shelling out to `grep`.** `bash` + grep
+  answers "where is this string" and leaves the caller to decide which of two
+  hundred mentions matter. `seek` ranks them — definition lines beat comments,
+  files that define the symbol beat files that mention it, `src/` beats
+  `tests/` — and `def` answers *where it is defined*, with comments and strings
+  never counting. The byte budget reports what it hid and how to narrow, because
+  silent truncation reads as "there is nothing else", which is a lie an agent
+  then acts on. It joined `fanout::PARALLEL_SAFE` beside `read` and
+  `view_image`: read-only and stateless, so a batch of searches is the cheapest
+  parallelism in the box.
 - **`write` and `edit` fan out — across different files.** Stage 2 of parallel
   tool calls: a batch of mutations to distinct files now runs concurrently
   instead of one at a time, so a refactor across four modules costs one round
@@ -36,6 +52,52 @@ All notable changes to ravyra. The format follows
   wording that tells them to judge the image before the next move.
 - **`cx`/`cy` center anchors** for `circle`, `ellipse`, `arc` and `spray`;
   `x`/`y` still work as aliases.
+- **`read` pages by character as well as by line.** A minified bundle, a
+  single-line JSON, a generated one-liner — all truncated at the 2000-character
+  line cap with the rest unreachable, because `offset` is line-based and
+  `offset=2` on a one-line file answers "past the end of the file".
+  `char_offset` reaches the remainder, and a cut line now names the offset that
+  continues it, computed from that line's own position rather than assumed to be
+  line 1.
+
+### Changed
+
+- **`docs/architecture.md` replaces a 1078-line AGENTS.md.** Too big to read,
+  and most of what it held was duplicated elsewhere or already true of the code
+  it described. The new file keeps what would cost someone a day to rediscover:
+  the two-halves diagram and the no-shared-state rule, the crate layout with the
+  inward-only dependency graph, a module map refreshed against the tree, the
+  tool protocol, and the invariants each paid for with a bug. A short AGENTS.md
+  is now a pointer to it and states the tiebreak — if they disagree, that file
+  wins.
+- **No `.rs` file may exceed 1500 lines.** The cap is an AGENTS rule, and the
+  files over it are split by responsibility: inline tests into sibling
+  `tests.rs`, `draw`'s store and raster into action groups, the tool-call text
+  protocol out of `llm/mod.rs`. Hexagonal boundaries unchanged, no behaviour
+  change.
+- **The README opens with the install command.** It sat 90 lines below the hero,
+  behind the contents list and the comparison table — below the fold twice over
+  for the one thing a visitor came to run. `updating` folds into a `<details>`
+  block; anchors are unchanged, so the Platforms badge still resolves.
+
+### Removed
+
+- **The `sound` tool is gone.** It cost roughly 2k tokens of schema in every
+  system prompt for a capability used rarely: additive synthesis for WAVs the
+  `internet` tool could already fetch, and a cochleagram analyzer that only ever
+  reported its loudest band. 6,078 lines out, with its dispatch and schema arms
+  and its listings in README, `llms.txt` and `docs/architecture.md`. Three of
+  the ignored tests went with it — none of the remaining five are audio.
+- **`internet` action=video, and the SOCKS5 relay that served it.** It never
+  worked: every yt-dlp run died at the TLS handshake with
+  `[SSL: UNEXPECTED_EOF_WHILE_READING]` on YouTube and on an unrelated PeerTube
+  host alike, while `fetch` returned 200 from that same URL over the in-process
+  Arti client. `pump` selects on both directions and returns `Ok(())` when
+  either one ends, so a half-close in one tore down the other mid-handshake.
+  Rather than carry a relay with no remaining caller, `yt_dlp.rs`, `socks.rs`,
+  the dispatch branch, the `tor_proxy` slot and both shutdown call sites are
+  gone, and the orphaned `format` and `playlist` parameters with them.
+  **Media now goes through `download`.**
 
 ### Fixed
 
@@ -77,6 +139,56 @@ All notable changes to ravyra. The format follows
   catches a rename from another terminal, a checkout from a script, or a tool
   call made here. The turn boundary shares that one reader instead of keeping a
   second copy of it.
+- **`edit` no longer reports its own change as stale disk drift.** It mutated
+  the file without refreshing the read stamp, so the next edit compared disk
+  against the pre-edit bytes and failed closed — about a change the agent had
+  just made itself. `write` already refreshed the stamp; `edit` does too.
+- **`bash` no longer caps every file it writes.** The 64 MiB `ulimit -f` guard
+  bounded *every* file the process touches, not the output artifact, so
+  `cargo test` died with SIGXFSZ while linking a ~350 MB debug binary: the guard
+  broke the build it was meant to protect. Output stays bounded where it is
+  read — `read_bounded_output` caps the model context and spools the true bytes
+  to `.ravyra/tmp/`, and `prune_temp_artifacts` sweeps the abandoned ones.
+- **`seek`'s `**/` matches zero path segments.** It compiled to `.*/` — "one or
+  more" — so `glob: '**/*.md'` silently skipped every file at the root of the
+  tree while reporting success on the nested ones that did match. `**/` now
+  consumes its own separator and compiles to `(?:.*/)?`, which also lets
+  `crates/**/*.rs` reach `crates/lib.rs`.
+- **`seek def` ranks by name closeness.** `def run` could answer with
+  `fn marker_quotes_are_stripped_not_truncated`: "run" is genuinely inside
+  "truncated", both are `fn`s, and kind alone cannot tell the answer apart from
+  the accident. The truncation remedy also named whichever budget happened to be
+  checked last, so raising `max_bytes` was suggested when `max_hits` had bound —
+  it now names the constraint that actually bit.
+- **`journal` reports the entry cap instead of applying it in silence.** An
+  entry over `MAX_ENTRY_CHARS` lost its ending to a trailing ellipsis that reads
+  as the writer's own punctuation, and the receipt counted the uncapped body, so
+  a cut entry looked intact. The receipt now reports `chars` and `truncated`,
+  and `append` returns what was stored rather than what was passed in.
+- **Tool errors render the whole chain.** Both error paths used
+  `error.to_string()`, which in anyhow is only the outermost context — so every
+  failed fetch reported nothing but "fetching <url> through Tor", the one layer
+  that never explains anything. `{:#}` renders the chain, which is why those
+  failures could not be diagnosed before.
+- **`erase` restores the backdrop, not one flat colour.** Filling with
+  `canvas.background` stamped a dead rectangle over any gradient, vignette or
+  base wash while the receipt claimed it had restored the background. The store
+  keeps the pixels in a `backdrop` buffer, re-derived through `resize`, `crop`
+  and `rotate`, and `restore_from` copies it back hard so the removed shape
+  cannot ghost through. It persists as RLE, written only when it differs from a
+  flat fill.
+- **`draw`'s vignette stopped applying `opacity` twice**, and its ramp is
+  normalised against the corner distance instead of saturating at the edge
+  midpoints — it had been darkening everything outside the inscribed circle
+  uniformly and erasing the gradient underneath. `spray` takes a `falloff` so a
+  glow is not a hard-edged fuzz disc, and `text` warns about `scale` only when
+  the glyphs will actually be too small.
+
+### Notes
+
+- 1054 tests pass, 5 ignored; `fmt` clean and `clippy` clean at `-D warnings`.
+- Releases carry `x86_64-linux` and `aarch64-linux` binaries. The installer and
+  updater detect your platform and say so plainly when there is no build for it.
 
 ## [0.3.2] — 2026-12-28
 
@@ -538,7 +650,10 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.3.3]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.3
 [0.3.2]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.2
 [0.3.1]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.1
+[0.3.0]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.0
+[0.2.1]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.2.1
 [0.2.0]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.2.0
 [0.1.9]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.1.9
