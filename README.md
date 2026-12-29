@@ -216,7 +216,7 @@ function-calling:
 | 📓 | `journal` | Ravyra's own journal — hers, or the project's |
 | 📊 | `context` | her own budget: tokens used, window size, what compaction dropped |
 | 🧅 | `internet` | search / fetch / download, all through embedded Tor |
-| 🎨 | `draw_picture` | a persistent RGBA raster studio, 47 actions, undo, palettes |
+| 🎨 | `draw` | a persistent RGBA raster studio, 48 actions, undo, palettes |
 | 👁️ | `view_image` | show an image to the model — only advertised to vision models |
 
 Independent calls in one message run **concurrently** — `read`, `seek` and

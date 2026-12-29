@@ -54,7 +54,7 @@ out.
                             │ (loopback URL │   │ read write edit seek │
                             │  policy only) │   │ bash jobs remember   │
                             │               │   │ journal internet     │
-                            └───────────────┘   │ draw_picture          │
+                            └───────────────┘   │ draw          │
                                                 │ view_image mcp__*    │
                                                 └──────┬───────────────┘
                                                        │
@@ -188,7 +188,7 @@ mcp/registry.rs  process-wide live MCP tool names/schemas shared by llm.rs and
 tools/mod.rs  dispatch() match, ToolContext, tool_schemas(), gutter and
               truncation helpers, the remember tool
               read write edit bash jobs seek view_image context
-              internet/ draw_picture/
+              internet/ draw/
 tools/fanout.rs  PARALLEL_SAFE, MAX_BATCH, is_parallel_safe — the single
                  definition of what may run concurrently
 

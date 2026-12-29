@@ -118,13 +118,13 @@ pub(crate) fn image_mime_type(path: &Path, bytes: &[u8]) -> &'static str {
 /// Build the `TOOL_RESULT` user message, attaching a tool-generated PNG as an
 /// `image_url` part when the model is image-capable.
 ///
-/// The image is a base64 payload returned by `draw_picture::view`; it is
+/// The image is a base64 payload returned by `draw::view`; it is
 /// removed from the JSON *before* the text is formatted, so it can never be
 /// persisted as text or shown in a tool card. Without vision the message is
 /// plain text and says why the image was omitted (P3: a legible boundary).
 /// Extract the inline-display payload from a tool result before the model
 /// message consumes the base64 `image` key. Only image-attaching tools
-/// (view_image, draw_picture view) produce one. Dimensions come from the
+/// (view_image, draw view) produce one. Dimensions come from the
 /// PNG IHDR — attached bytes are always PNG — with the tool's details as
 /// fallback for hand-built results.
 pub(crate) fn tool_image_payload(tool: &str, result: &Value) -> Option<ToolImage> {

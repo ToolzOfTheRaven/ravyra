@@ -140,7 +140,7 @@ pub fn plan(calls: &[Value]) -> Vec<Group> {
 fn alone_reason(call: &Value) -> Option<Alone> {
     match call["tool"].as_str().unwrap_or("") {
         "bash" => Some(Alone::WorkingDirectory),
-        "draw_picture" => Some(Alone::PersistentState),
+        "draw" => Some(Alone::PersistentState),
         // One predicate decides what may run beside its siblings, so `plan()`
         // and `run_safe()` cannot drift apart. They used to answer this
         // question twice, which is how a whitelist quietly splits in two.
@@ -197,7 +197,7 @@ mod tests {
         assert!(is_parallel_safe(&json!({"tool": "read"})));
         assert!(is_parallel_safe(&json!({"tool": "view_image"})));
 
-        for tool in ["write", "edit", "bash", "jobs", "draw_picture", "internet"] {
+        for tool in ["write", "edit", "bash", "jobs", "draw", "internet"] {
             assert!(
                 !is_parallel_safe(&json!({"tool": tool})),
                 "{tool} must not fan out"
@@ -257,7 +257,7 @@ mod tests {
     fn each_serialized_call_carries_a_reason() {
         let cases = [
             (json!({"tool": "bash"}), Alone::WorkingDirectory),
-            (json!({"tool": "draw_picture"}), Alone::PersistentState),
+            (json!({"tool": "draw"}), Alone::PersistentState),
             (json!({"tool": "edit"}), Alone::ExclusiveContext),
             (json!({"tool": "write"}), Alone::ExclusiveContext),
             (json!({"tool": "internet"}), Alone::ExclusiveContext),
@@ -300,7 +300,7 @@ mod tests {
             "read",
             "view_image",
             "bash",
-            "draw_picture",
+            "draw",
             "write",
             "edit",
             "internet",

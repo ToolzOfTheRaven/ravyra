@@ -133,7 +133,7 @@ fn repetition_exempt(call_json: &str) -> bool {
     };
     match value["tool"].as_str() {
         Some("jobs") => true,
-        Some("draw_picture") => value["action"].as_str() == Some("view"),
+        Some("draw") => value["action"].as_str() == Some("view"),
         _ => false,
     }
 }
@@ -187,12 +187,8 @@ mod tests {
         assert!(repetition_exempt(
             r#"{"tool":"jobs","action":"poll","id":"1"}"#
         ));
-        assert!(repetition_exempt(
-            r#"{"tool":"draw_picture","action":"view"}"#
-        ));
-        assert!(!repetition_exempt(
-            r#"{"tool":"draw_picture","action":"draw"}"#
-        ));
+        assert!(repetition_exempt(r#"{"tool":"draw","action":"view"}"#));
+        assert!(!repetition_exempt(r#"{"tool":"draw","action":"draw"}"#));
         assert!(!repetition_exempt(r#"{"tool":"read","file_path":"a.rs"}"#));
         // Fail closed: garbage is not exempt.
         assert!(!repetition_exempt("not json"));

@@ -7,10 +7,11 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::super::color::{BlendMode, Rect, Rgba, Symmetry, clamp, format_color_full};
+use super::super::help;
 use super::super::raster::{
-    Histogram, MAX_DIMENSION, MIN_DIMENSION, PngResult, adjust_region, blur_region, copy_region,
-    drop_shadow, encode_rle, flip_canvas, outline_region, region_histogram, render_ascii_preview,
-    render_png, replace_color, rotate_arbitrary, rotate_canvas,
+    Canvas, Histogram, MAX_DIMENSION, MIN_DIMENSION, PngResult, adjust_region, blur_region,
+    copy_region, drop_shadow, encode_rle, flip_canvas, outline_region, region_histogram,
+    render_ascii_preview, render_png, replace_color, rotate_arbitrary, rotate_canvas,
 };
 use super::{
     DrawOutput, DrawingStore, PREVIEW_COLS, coerce_number, opt_num, optional_number,
@@ -335,8 +336,7 @@ impl DrawingStore {
     }
 
     pub(super) fn act_arc(&mut self, params: &Value) -> Result<DrawOutput> {
-        let cx = Self::number_or_fail(params, "x", "arc", None, None)? as f64;
-        let cy = Self::number_or_fail(params, "y", "arc", None, None)? as f64;
+        let (cx, cy) = Self::center_xy(params, "arc")?;
         let radius = positive_number_or_fail(params, "radius", "arc")?;
         let start = optional_number(params, "start", 0.0)?;
         let end = optional_number(params, "end", 360.0)?;
@@ -358,8 +358,7 @@ impl DrawingStore {
     }
 
     pub(super) fn act_spray(&mut self, params: &Value) -> Result<DrawOutput> {
-        let cx = Self::number_or_fail(params, "x", "spray", None, None)? as f64;
-        let cy = Self::number_or_fail(params, "y", "spray", None, None)? as f64;
+        let (cx, cy) = Self::center_xy(params, "spray")?;
         // Default radius: spray is a brush, and forcing an explicit size just
         // made the common "spray some texture" call fail.
         let radius = optional_number(params, "radius", 8.0)?;
@@ -464,7 +463,7 @@ impl DrawingStore {
             self.workdir.join(&raw)
         };
         super::super::super::confine_to_workdir(&joined, &self.workdir, "path")
-            .with_context(|| "draw_picture import path must stay inside the working directory")?;
+            .with_context(|| "draw import path must stay inside the working directory")?;
         let bytes =
             std::fs::read(&joined).with_context(|| format!("reading {}", joined.display()))?;
         let format = image::guess_format(&bytes)
@@ -797,6 +796,15 @@ impl DrawingStore {
         ))
     }
 
+    /// Assemble the preview + legend block shared by `status` and `view`.
+    fn ascii_body(preview: String, legend: String) -> String {
+        if legend.is_empty() {
+            preview
+        } else {
+            format!("{preview}\n{legend}")
+        }
+    }
+
     pub(super) fn act_status(&self) -> Result<DrawOutput> {
         let Some(canvas) = self.canvas.as_ref() else {
             return Ok(DrawOutput::text(
@@ -828,11 +836,7 @@ impl DrawingStore {
                 .map(|b| format!("content {}x{} at ({},{})", b.w, b.h, b.x, b.y))
                 .unwrap_or_else(|| "empty".to_string()),
         );
-        let body = if legend.is_empty() {
-            preview
-        } else {
-            format!("{preview}\n{legend}")
-        };
+        let body = Self::ascii_body(preview, legend);
         Ok(DrawOutput::text(
             format!("{header}\n{body}"),
             json!({
@@ -845,9 +849,21 @@ impl DrawingStore {
         ))
     }
 
-    pub(super) fn act_view(&mut self, params: &Value) -> Result<DrawOutput> {
+    /// Look at the canvas: PNG when the model can see images, ASCII preview
+    /// otherwise. A text-only model asked for `view` used to get "PNG attached"
+    /// with no way to actually see it — the honest fallback is a character grid.
+    pub(super) fn act_view(
+        &mut self,
+        params: &Value,
+        model_supports_images: bool,
+    ) -> Result<DrawOutput> {
         let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
         let canvas = self.ensure_canvas()?;
+
+        if !model_supports_images {
+            return self.view_ascii(canvas, rect, params);
+        }
+
         let scale = if params.get("scale").is_some() {
             Some(optional_number(params, "scale", 1.0)?)
         } else {
@@ -865,7 +881,8 @@ impl DrawingStore {
             String::new()
         };
         let text = format!(
-            "canvas {}x{} · region ({},{}) {}x{} · rendered {}x{} (scale {}{suffix}) — PNG attached",
+            "canvas {}x{} · region ({},{}) {}x{} · rendered {}x{} (scale {}{suffix}) — \
+             PNG attached: judge the image now, then keep drawing or save",
             canvas.width,
             canvas.height,
             rect.x,
@@ -877,7 +894,7 @@ impl DrawingStore {
             rendered.scale
         );
         let details = json!({
-            "action": "view", "width": canvas.width, "height": canvas.height,
+            "action": "view", "mode": "png", "width": canvas.width, "height": canvas.height,
             "region": rect_json(rect), "scale": rendered.scale, "grid": grid,
             "bytes": rendered.bytes.len(),
         });
@@ -886,6 +903,40 @@ impl DrawingStore {
             details,
             image: Some(rendered.bytes),
         })
+    }
+
+    /// The text-only `view`: whole-canvas character grid plus a color legend.
+    ///
+    /// Region/scale/grid only apply to PNG output, so when the caller passed a
+    /// region the text says so instead of silently ignoring it.
+    fn view_ascii(&self, canvas: &Canvas, rect: Rect, params: &Value) -> Result<DrawOutput> {
+        let cols = optional_number(params, "cols", PREVIEW_COLS as f64)?.round() as usize;
+        let cols = cols.clamp(8, canvas.width);
+        let (preview, legend) = render_ascii_preview(canvas, cols);
+        let body = Self::ascii_body(preview, legend);
+        let whole = rect.x == 0
+            && rect.y == 0
+            && rect.w == canvas.width as i32
+            && rect.h == canvas.height as i32;
+        let note = if whole {
+            String::new()
+        } else {
+            " (ASCII preview always shows the whole canvas — region/scale/grid apply to PNG \
+             output only)"
+                .to_string()
+        };
+        let text = format!(
+            "canvas {}x{} · ASCII preview ({cols} cols){note}:\n{body}",
+            canvas.width, canvas.height
+        );
+        Ok(DrawOutput::text(
+            text,
+            json!({
+                "action": "view", "mode": "ascii",
+                "width": canvas.width, "height": canvas.height,
+                "cols": cols, "region": rect_json(rect),
+            }),
+        ))
     }
 
     pub(super) fn act_save(&mut self, params: &Value) -> Result<DrawOutput> {
@@ -900,7 +951,7 @@ impl DrawingStore {
             self.workdir.join(requested)
         };
         super::super::super::confine_to_workdir(&joined, &self.workdir, "path")
-            .with_context(|| "draw_picture save path must stay inside the working directory")?;
+            .with_context(|| "draw save path must stay inside the working directory")?;
         let region = if params.get("w").is_some() || params.get("h").is_some() {
             Self::rect_or_canvas(self.ensure_canvas()?, params)?
         } else {
@@ -950,34 +1001,92 @@ impl DrawingStore {
         ))
     }
 
-    pub(super) fn act_undo(&mut self) -> Result<DrawOutput> {
-        let previous = self.undo.pop().ok_or_else(|| anyhow!("nothing to undo"))?;
-        if let Some(canvas) = self.canvas.as_ref() {
-            self.redo.push(canvas.clone_with_settings());
-        }
-        self.background = previous.background;
-        self.canvas = Some(previous);
+    /// The action reference: the whole catalogue, or one action's card.
+    ///
+    /// Read-only and canvas-independent — it answers "what keys does this
+    /// action take, where is its anchor" so the model never has to guess.
+    pub(super) fn act_help(&self, params: &Value) -> Result<DrawOutput> {
+        let about = params.get("about").and_then(Value::as_str);
+        let text = help::render(about)?;
         Ok(DrawOutput::text(
-            format!(
-                "undid last edit — {} undo step(s) left, {} redo step(s) available",
-                self.undo.len(),
-                self.redo.len()
-            ),
-            json!({"action": "undo", "remaining": self.undo.len(), "redo": self.redo.len()}),
+            text,
+            json!({"action": "help", "about": about}),
         ))
     }
 
-    pub(super) fn act_redo(&mut self) -> Result<DrawOutput> {
-        let next = self.redo.pop().ok_or_else(|| anyhow!("nothing to redo"))?;
-        if let Some(canvas) = self.canvas.as_ref() {
-            self.undo.push(canvas.clone_with_settings());
+    /// `steps` for undo/redo: an integer >= 1, default 1.
+    fn step_count(params: &Value) -> Result<usize> {
+        let steps = optional_number(params, "steps", 1.0)?;
+        if !(steps >= 1.0 && steps == steps.round()) {
+            anyhow::bail!("'steps' must be an integer >= 1 (got {steps})");
+        }
+        Ok(steps as usize)
+    }
+
+    pub(super) fn act_undo(&mut self, params: &Value) -> Result<DrawOutput> {
+        let requested = Self::step_count(params)?;
+        let available = self.undo.len();
+        if available == 0 {
+            anyhow::bail!("nothing to undo — the undo stack is empty");
+        }
+        let steps = requested.min(available);
+        for _ in 0..steps {
+            let previous = self.undo.pop().expect("loop bounded by available");
+            if let Some(canvas) = self.canvas.as_ref() {
+                self.redo.push(canvas.clone_with_settings());
+            }
+            self.background = previous.background;
+            self.canvas = Some(previous);
+        }
+        let capped = if steps < requested {
+            format!(" (requested {requested}, only {available} available)")
+        } else {
+            String::new()
+        };
+        Ok(DrawOutput::text(
+            format!(
+                "undid {steps} edit(s){capped} — {} undo step(s) left, {} redo step(s) available",
+                self.undo.len(),
+                self.redo.len()
+            ),
+            json!({
+                "action": "undo", "steps": steps,
+                "remaining": self.undo.len(), "redo": self.redo.len(),
+            }),
+        ))
+    }
+
+    pub(super) fn act_redo(&mut self, params: &Value) -> Result<DrawOutput> {
+        let requested = Self::step_count(params)?;
+        let available = self.redo.len();
+        if available == 0 {
+            anyhow::bail!("nothing to redo — the redo stack is empty");
+        }
+        let steps = requested.min(available);
+        for _ in 0..steps {
+            let next = self.redo.pop().expect("loop bounded by available");
+            if let Some(canvas) = self.canvas.as_ref() {
+                self.undo.push(canvas.clone_with_settings());
+            }
+            self.background = next.background;
+            self.canvas = Some(next);
         }
         self.trim_undo();
-        self.background = next.background;
-        self.canvas = Some(next);
+        let capped = if steps < requested {
+            format!(" (requested {requested}, only {available} available)")
+        } else {
+            String::new()
+        };
         Ok(DrawOutput::text(
-            format!("redid edit — {} redo step(s) left", self.redo.len()),
-            json!({"action": "redo", "redo": self.redo.len()}),
+            format!(
+                "redid {steps} edit(s){capped} — {} redo step(s) left, {} undo step(s) available",
+                self.redo.len(),
+                self.undo.len()
+            ),
+            json!({
+                "action": "redo", "steps": steps,
+                "redo": self.redo.len(), "remaining": self.undo.len(),
+            }),
         ))
     }
 

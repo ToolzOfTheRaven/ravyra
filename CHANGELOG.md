@@ -4,6 +4,39 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **The `draw_picture` tool is now `draw`** — one verb, matching `read`,
+  `write`, `edit` and `seek`. The state file becomes `~/.ravyra/draw-state.json`;
+  a legacy `draw-picture-state.json` is loaded once on first use, so an existing
+  painting carries over untouched.
+- **A `help` action for `draw`.** `help` lists all 48 actions grouped by family;
+  `help` with `about=<action>` returns one card: exact parameters, where the
+  anchor sits for that action, and a worked example. The always-present schema
+  is now the slim version — the full reference lives where it is asked for,
+  instead of riding along on every turn. A test keeps the catalogue in sync
+  with the dispatcher, so the two cannot drift.
+- **`steps` on `undo` and `redo`.** Step back or forward through several edits
+  in one call — a `batch` counts as one step, so `steps` walks whole passes.
+  Asking for more than the stack holds steps back what exists and says so.
+- **`view` works without eyes.** A model that cannot receive images gets a
+  whole-canvas ASCII preview with a color legend (`cols` sets the width) instead
+  of a "PNG attached" it has no way to see. Vision models get the PNG, with
+  wording that tells them to judge the image before the next move.
+- **`cx`/`cy` center anchors** for `circle`, `ellipse`, `arc` and `spray`;
+  `x`/`y` still work as aliases.
+
+### Fixed
+
+- **`settings` governs again.** Paint settings (blend, opacity, antialias) set
+  via `settings` or per-op params are inherited by later ops instead of being
+  reset to defaults between calls, so layered translucent paint stacks.
+- **Schema honesty.** The duplicate `smooth` entry is gone, the `filled`
+  defaults say what they mean, and the action count in the docs matches the
+  dispatcher.
+
 ## [0.3.2] — 2026-12-28
 
 The release that made the transcript hold still. 0.3.1 was about reading the
