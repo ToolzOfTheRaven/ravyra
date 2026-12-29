@@ -968,6 +968,5 @@ pub fn draw_follow_pill(frame: &mut Frame, area: Rect) {
     frame.render_widget(pill, rect);
 }
 
-
 #[cfg(test)]
 mod tests;

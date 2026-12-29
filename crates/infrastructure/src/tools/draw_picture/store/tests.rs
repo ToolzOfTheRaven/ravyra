@@ -1,0 +1,864 @@
+use super::*;
+
+/// A store over a *unique* temp dir. Keying it by pid alone (as this did)
+/// made every test share one state file, so parallel tests raced: one
+/// test's `remove_file`/save could clobber another's canvas mid-assertion.
+/// A per-test counter keeps each store's state isolated.
+fn store() -> DrawingStore {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ravyra-draw-test-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("state.json");
+    let _ = std::fs::remove_file(&path);
+    DrawingStore::new(path, dir)
+}
+
+#[test]
+fn advanced_artist_actions_paint_and_transform() {
+    let mut store = store();
+    store
+        .run(&json!({"action":"new","width":32,"height":32}))
+        .unwrap();
+    let ops = json!([
+        {"action":"round_rect","x":2,"y":2,"w":28,"h":28,"radius":6,"filled":true,"color":"#224466"},
+        {"action":"arc","x":16,"y":16,"radius":10,"start":0,"end":270,"color":"gold","thickness":2},
+        {"action":"spray","x":8,"y":8,"radius":5,"density":0.8,"seed":7,"color":"white"},
+        {"action":"vignette","opacity":0.4},
+        {"action":"resize","width":48,"height":48},
+        {"action":"crop","x":4,"y":4,"w":32,"h":32},
+    ]);
+    let result = store.run(&json!({"action":"batch","ops":ops})).unwrap();
+    assert_eq!(result.details["ops"], 6);
+    let canvas = store.canvas.as_ref().unwrap();
+    assert_eq!((canvas.width, canvas.height), (32, 32));
+}
+
+#[test]
+fn rect_paints_the_region_it_names() {
+    // Regression: fill_rect used `left` as the start bound of BOTH loops, so
+    // the row loop walked x and the column loop walked x again. Any rect with
+    // x != y painted the wrong region, and x > y painted nothing at all.
+    let mut store = store();
+    store
+        .run(&json!({"action":"new","width":64,"height":64,"background":"#000000"}))
+        .unwrap();
+
+    // x > y (the case that used to return 0px) and x < y (used to be skewed).
+    for (x, y, w, h) in [(40, 8, 16, 12), (8, 40, 12, 16), (20, 20, 10, 10)] {
+        store
+            .run(&json!({
+                "action":"rect","x":x,"y":y,"w":w,"h":h,"filled":true,"color":"#ff0000"
+            }))
+            .unwrap();
+        let canvas = store.canvas.as_ref().unwrap();
+        for py in y..y + h {
+            for px in x..x + w {
+                let index = (py as usize * canvas.width + px as usize) * 4;
+                assert_eq!(
+                    &canvas.data[index..index + 3],
+                    &[255, 0, 0],
+                    "pixel ({px},{py}) of rect ({x},{y}) {w}x{h} was not painted"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rect_clips_to_the_canvas_instead_of_wrapping() {
+    let mut store = store();
+    store
+        .run(&json!({"action":"new","width":32,"height":32,"background":"#000000"}))
+        .unwrap();
+    let result = store
+        .run(&json!({
+            "action":"rect","x":28,"y":28,"w":20,"h":20,"filled":true,"color":"#00ff00"
+        }))
+        .unwrap();
+    // Only the 4x4 overlap with the canvas may report as painted.
+    assert_eq!(result.details["painted"], 16);
+}
+
+#[test]
+fn shadow_casts_from_the_artwork_on_any_background() {
+    // Regression: the silhouette was derived from the background colour, so
+    // art sitting on a contrasting surface produced no shadow at all and
+    // reported 0px with no warning.
+    let mut store = store();
+    store
+        .run(&json!({"action":"new","width":64,"height":64,"background":"#ff00ff"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action":"rect","x":10,"y":10,"w":20,"h":20,"filled":true,"color":"#0000ff"
+        }))
+        .unwrap();
+    let result = store
+        .run(&json!({
+            "action":"shadow","x":6,"y":6,"color":"#000000","opacity":0.5,"softness":2
+        }))
+        .unwrap();
+    let painted = result.details["painted"].as_i64().unwrap();
+    assert!(
+        painted > 0,
+        "shadow painted {painted}px — a blue rect on magenta should cast one"
+    );
+}
+
+#[test]
+fn pick_samples_the_points_it_is_given() {
+    // Regression: `points` was documented but silently ignored, so every
+    // call returned a whole-canvas average.
+    let mut store = store();
+    store
+        .run(&json!({"action":"new","width":16,"height":16,"background":"#000000"}))
+        .unwrap();
+    store
+        .run(&json!({"action":"rect","x":0,"y":0,"w":8,"h":8,"filled":true,"color":"#ff0000"}))
+        .unwrap();
+    let result = store
+        .run(&json!({"action":"pick","points":[[2,2],[12,12]]}))
+        .unwrap();
+    let samples = result.details["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0]["color"], "#ff0000");
+    assert_eq!(samples[1]["color"], "#000000");
+}
+
+#[test]
+fn pick_reports_exact_and_average_colors() {
+    let mut store = store();
+    store
+        .run(&json!({"action":"new","width":16,"height":16,"background":"#101018"}))
+        .unwrap();
+    store
+        .run(&json!({"action":"rect","x":0,"y":0,"w":8,"h":16,"filled":true,"color":"white"}))
+        .unwrap();
+    let exact = store.run(&json!({"action":"pick","x":2,"y":2})).unwrap();
+    assert_eq!(exact.details["color"], "#ffffff");
+    let avg = store
+        .run(&json!({"action":"pick","x":0,"y":0,"w":16,"h":16}))
+        .unwrap();
+    let color = avg.details["color"].as_str().unwrap();
+    assert!(color.starts_with('#'));
+}
+
+#[test]
+fn needs_new_before_painting() {
+    let mut store = store();
+    let error = store.run(&json!({"tool": "draw_picture", "action": "rect", "x": 1, "y": 1, "w": 2, "h": 2, "color": "red"}));
+    let message = error.unwrap_err().to_string();
+    assert!(message.contains("action 'new'"), "{message}");
+}
+
+#[test]
+fn batch_builds_a_picture_in_one_undo_step() {
+    let mut store = store();
+    // Create the canvas first: undo snapshots the *pre-batch* canvas, so
+    // a batch that also creates the canvas has nothing to roll back to.
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    let result = store.run(&json!({
+            "action": "batch",
+            "ops": [
+                {"action": "rect", "x": 0, "y": 0, "w": 32, "h": 32, "filled": true, "color": "#101018"},
+                {"action": "circle", "x": 16, "y": 16, "radius": 8, "filled": true, "color": "red"},
+                {"action": "outline", "color": "white"}
+            ]
+        })).unwrap();
+    assert_eq!(result.details["ops"], 3);
+    assert_eq!(result.details["undoDepth"], 1);
+    assert_eq!(store.canvas.as_ref().unwrap().width, 32);
+    assert_eq!(store.undo.len(), 1);
+    assert!(store.canvas.as_ref().unwrap().get_pixel(16, 16).is_some());
+
+    let undone = store.run(&json!({"action": "undo"})).unwrap();
+    assert!(undone.text.contains("undid last edit"));
+    assert!(store.undo.is_empty());
+}
+
+/// The gradient schema once documented `from`/`to` while the code only read
+/// `color`/`color2`. Both spellings must work, or a model that follows the
+/// docs loses a turn to a rollback.
+#[test]
+fn gradient_accepts_both_color_spellings() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    for colors in [
+        json!({"color": "#ff0000", "color2": "#0000ff"}),
+        json!({"from": "#ff0000", "to": "#0000ff"}),
+        json!({"from": "#ff0000", "color2": "#0000ff"}),
+    ] {
+        let mut call = json!({"action": "gradient", "x": 0, "y": 0, "w": 32, "h": 32});
+        call.as_object_mut()
+            .unwrap()
+            .extend(colors.as_object().unwrap().clone());
+        let out = store.run(&call).unwrap_or_else(|e| panic!("{colors}: {e}"));
+        assert!(out.text.contains("gradient"), "{}", out.text);
+    }
+    // A gradient with no colors still says which keys it wanted.
+    let error = store
+        .run(&json!({"action": "gradient", "x": 0, "y": 0, "w": 8, "h": 8}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("'color'"), "{error}");
+    assert!(error.contains("alias 'from'"), "{error}");
+}
+
+/// `circle` shares the radius surface with `ellipse`: `rx`/`ry` must not be
+/// rejected, and unequal radii must give an oval.
+#[test]
+fn circle_accepts_rx_and_ry() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 64, "height": 64}))
+        .unwrap();
+    let oval = store
+        .run(&json!({
+            "action": "circle", "x": 32, "y": 32, "rx": 20, "ry": 10,
+            "filled": true, "color": "red"
+        }))
+        .unwrap();
+    assert!(oval.text.contains("rx=20"), "{}", oval.text);
+    // `radius` alone still works and stays circular.
+    let round = store
+        .run(&json!({
+            "action": "circle", "x": 32, "y": 32, "radius": 8, "filled": true, "color": "red"
+        }))
+        .unwrap();
+    assert!(round.text.contains("r=8"), "{}", round.text);
+    // No radius at all is still an error, not a silent 1px dot.
+    let error = store
+        .run(&json!({
+            "action": "circle", "x": 32, "y": 32, "filled": true, "color": "red"
+        }))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("needs 'radius'"), "{error}");
+}
+
+/// `erase` is the only way to remove something: it must restore the
+/// background even when blend/opacity were left in a non-default state.
+#[test]
+fn erase_restores_the_background() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "filled": true, "color": "red"
+        }))
+        .unwrap();
+    // A leftover low-opacity multiply blend must not ghost through.
+    store
+            .run(&json!({"action": "rect", "x": 0, "y": 0, "w": 32, "h": 32, "filled": true, "color": "red", "blend": "multiply", "opacity": 0.1}))
+            .unwrap();
+    let out = store
+        .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+        .unwrap();
+    assert!(out.text.contains("erased"), "{}", out.text);
+    let background = [0x10u8, 0x10, 0x20, 0xff];
+    assert_eq!(
+        store.canvas.as_ref().unwrap().get_pixel(8, 8),
+        Some(background)
+    );
+    // Erasing is undoable like any other mutation.
+    store.run(&json!({"action": "undo"})).unwrap();
+    assert_ne!(
+        store.canvas.as_ref().unwrap().get_pixel(8, 8),
+        Some(background)
+    );
+}
+
+/// The bug this replaces: `erase` filled with one flat `background`, so over
+/// a gradient backdrop it stamped a dead rectangle while the receipt claimed
+/// it had restored the background.
+#[test]
+fn erase_restores_a_gradient_backdrop() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "gradient", "direction": "vertical",
+            "from": "#2b2050", "to": "#09060f"
+        }))
+        .unwrap();
+    let backdrop_pixel = store.canvas.as_ref().unwrap().get_pixel(8, 8).unwrap();
+    store
+        .run(&json!({"action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "color": "red"}))
+        .unwrap();
+    let out = store
+        .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+        .unwrap();
+    assert!(out.text.contains("backdrop"), "{}", out.text);
+    assert_eq!(
+        store.canvas.as_ref().unwrap().get_pixel(8, 8),
+        Some(backdrop_pixel),
+        "erase must put the gradient back, not a flat stand-in for it"
+    );
+}
+
+/// A translucent wash is a layer *on top of* the artwork, not a new
+/// backdrop: refreshing on it would bake the wash in and make `erase`
+/// restore the very thing it is meant to remove.
+#[test]
+fn a_translucent_wash_does_not_become_the_backdrop() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "rect", "x": 0, "y": 0, "w": 32, "h": 32, "filled": true,
+            "color": "red", "blend": "multiply", "opacity": 0.1
+        }))
+        .unwrap();
+    store
+        .run(&json!({"action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "color": "red"}))
+        .unwrap();
+    store
+        .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+        .unwrap();
+    assert_eq!(
+        store.canvas.as_ref().unwrap().get_pixel(8, 8),
+        Some([0x10u8, 0x10, 0x20, 0xff]),
+        "the backdrop is still the fresh-canvas fill, wash or no wash"
+    );
+}
+
+/// Undo has to reach back several passes, not one and a half.
+#[test]
+fn undo_reaches_back_across_many_steps() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    for index in 0..20 {
+        store
+            .run(&json!({
+                "action": "rect", "x": index, "y": 0, "w": 2, "h": 2,
+                "filled": true, "color": "red"
+            }))
+            .unwrap();
+    }
+    assert!(
+        store.undo.len() >= 20,
+        "20 steps must be undoable, got {}",
+        store.undo.len()
+    );
+    for _ in 0..20 {
+        store.run(&json!({"action": "undo"})).unwrap();
+    }
+    assert!(store.undo.is_empty());
+    assert_eq!(store.canvas.as_ref().unwrap().content_bounds(), None);
+}
+
+#[test]
+fn batch_rolls_back_on_a_failed_op() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    let before = store.canvas.as_ref().unwrap().data.clone();
+    let error = store
+        .run(&json!({
+            "action": "batch",
+            "ops": [
+                {"action": "rect", "x": 1, "y": 1, "w": 4, "h": 4, "filled": true, "color": "red"},
+                {"action": "circle", "x": 2, "y": 2}
+            ]
+        }))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("rolled back at op 2"), "{error}");
+    assert_eq!(store.canvas.as_ref().unwrap().data, before);
+}
+
+#[test]
+fn state_persists_and_reloads() {
+    let mut store = store();
+    let path = store.state_path.clone();
+    let workdir = store.workdir.clone();
+    store
+        .run(&json!({
+            "action": "batch",
+            "ops": [
+                {"action": "new", "width": 32, "height": 32, "background": "#101018"},
+                {"action": "palette_preset", "preset": "db16"},
+                {"action": "rect", "x": 2, "y": 2, "w": 8, "h": 8, "filled": true, "color": "c6"},
+                {"action": "symmetry", "mode": "xy"}
+            ]
+        }))
+        .unwrap();
+    let restored = DrawingStore::load(path, workdir).unwrap();
+    let canvas = restored.canvas.as_ref().unwrap();
+    assert_eq!((canvas.width, canvas.height), (32, 32));
+    assert_eq!(canvas.symmetry, Symmetry::Xy);
+    assert!(canvas.palette.contains_key("c6"));
+    assert_eq!(canvas.get_pixel(2, 2), Some([208, 70, 72, 255]));
+}
+
+/// The backdrop has to ride along in the state file: without it a reloaded
+/// canvas silently loses the fix and `erase` falls back to a flat fill.
+#[test]
+fn a_gradient_backdrop_survives_a_reload() {
+    let mut store = store();
+    let path = store.state_path.clone();
+    let workdir = store.workdir.clone();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "gradient", "direction": "vertical",
+            "from": "#2b2050", "to": "#09060f"
+        }))
+        .unwrap();
+    let backdrop_pixel = store.canvas.as_ref().unwrap().get_pixel(8, 8).unwrap();
+
+    let mut restored = DrawingStore::load(path, workdir).expect("state should reload");
+    let buffer = restored
+        .backdrop
+        .as_ref()
+        .expect("the gradient backdrop should have persisted");
+    let index = (8 * 32 + 8) * 4;
+    assert_eq!(
+        &buffer[index..index + 4],
+        &backdrop_pixel,
+        "the reloaded backdrop must hold the gradient, not the flat background"
+    );
+
+    // And it is still usable: a shape painted on top erases back to it.
+    restored
+        .run(&json!({"action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "color": "red"}))
+        .unwrap();
+    let out = restored
+        .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+        .unwrap();
+    assert!(out.text.contains("backdrop"), "{}", out.text);
+    assert_eq!(
+        restored.canvas.as_ref().unwrap().get_pixel(8, 8),
+        Some(backdrop_pixel)
+    );
+}
+
+#[test]
+fn view_returns_a_png_without_keeping_base64_in_state() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16}))
+        .unwrap();
+    let output = store.run(&json!({"action": "view"})).unwrap();
+    let png = output.image.expect("view attaches a PNG");
+    assert_eq!(&png[..4], b"\x89PNG");
+    assert!(output.details["bytes"].as_u64().unwrap() > 0);
+    let raw = std::fs::read_to_string(&store.state_path).unwrap();
+    assert!(!raw.contains("base64"));
+}
+
+/// Malformed parameters fail closed with the violated rule named, so the
+/// model's recovery is one step (paper P3).
+#[test]
+fn malformed_params_fail_with_the_violated_rule() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+
+    // Unknown action lists every valid one.
+    let error = store
+        .run(&json!({"action": "squircle"}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unknown action 'squircle'"), "{error}");
+    assert!(error.contains("undo, redo, batch"), "{error}");
+
+    // Non-enum string params name the allowed set (colors first: the
+    // color check runs before the direction check).
+    let error = store
+        .run(&json!({
+            "action": "gradient", "direction": "sideways",
+            "color": "#ff0000", "color2": "#0000ff"
+        }))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("horizontal|vertical|diagonal|radial"),
+        "{error}"
+    );
+
+    // Missing numeric params say which key is missing.
+    let error = store
+        .run(&json!({"action": "circle", "x": 4, "y": 4}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("radius"), "{error}");
+
+    // A nested batch is refused before anything mutates.
+    let error = store
+        .run(&json!({
+            "action": "batch",
+            "ops": [{"action": "batch", "ops": []}]
+        }))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cannot run inside a batch"), "{error}");
+}
+
+/// Save stays inside the working directory like every other file path in
+/// the tool layer, and writes a real PNG on success.
+#[test]
+fn save_confines_to_the_workdir_and_writes_a_png() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16}))
+        .unwrap();
+
+    let error = store
+        .run(&json!({"action": "save", "path": "../evil.png"}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("inside the working directory"), "{error}");
+
+    let saved = store
+        .run(&json!({"action": "save", "path": "out/art.png"}))
+        .unwrap();
+    assert!(saved.text.contains("saved 16x16 PNG"), "{}", saved.text);
+    let png = std::fs::read(store.workdir.join("out/art.png")).unwrap();
+    assert_eq!(&png[..4], b"\x89PNG");
+}
+
+// The following five tests each reproduce a real failed call: every one of
+// them used to error out on an argument that should have been optional.
+
+#[test]
+fn rect_fills_without_an_explicit_filled_flag() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16}))
+        .unwrap();
+    let out = store
+        .run(&json!({
+            "action": "rect", "x": 2, "y": 2, "w": 4, "h": 4, "color": "red"
+        }))
+        .unwrap();
+    assert!(out.text.starts_with("filled rect"), "{}", out.text);
+    // A filled 4x4 is 16px; the old outline default painted a thin frame.
+    assert_eq!(out.details["painted"], 16);
+}
+
+#[test]
+fn dither_accepts_a_single_color() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16}))
+        .unwrap();
+    let out = store
+        .run(&json!({
+            "action": "dither", "pattern": "checker", "color": "red", "density": 0.5
+        }))
+        .unwrap();
+    assert_eq!(out.details["painted"], 256);
+}
+
+#[test]
+fn spray_defaults_its_brush_radius() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    let out = store
+        .run(&json!({
+            "action": "spray", "x": 16, "y": 16, "color": "red", "seed": 3
+        }))
+        .unwrap();
+    assert!(out.details["painted"].as_i64().unwrap() > 0, "{}", out.text);
+    assert_eq!(out.details["radius"].as_f64(), Some(8.0));
+}
+
+#[test]
+fn numeric_strings_are_accepted_for_numbers() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16}))
+        .unwrap();
+    let out = store
+        .run(&json!({
+            "action": "text", "x": 1, "y": 1, "text": "HI",
+            "color": "white", "scale": "2"
+        }))
+        .unwrap();
+    assert!(out.details["painted"].as_i64().unwrap() > 0, "{}", out.text);
+}
+
+#[test]
+fn a_missing_radius_says_it_is_missing_not_out_of_range() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16}))
+        .unwrap();
+    let error = store
+        .run(&json!({"action": "arc", "x": 8, "y": 8, "color": "red"}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("needs 'radius'"), "{error}");
+}
+
+/// A region grade used to stop dead at the rectangle edge, so a local
+/// brightness change read as a pasted-on box. The default feather ramps it
+/// in from the border instead.
+#[test]
+fn a_region_grade_fades_in_instead_of_showing_a_seam() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 40, "height": 40, "background": "#808080"}))
+        .unwrap();
+    store
+        .run(&json!({"action": "adjust", "x": 10, "y": 10, "w": 20, "h": 20, "brightness": -50}))
+        .unwrap();
+    let canvas = store.canvas.as_ref().unwrap();
+    // Inside the region: darkened.
+    assert!(canvas.get_pixel(20, 20).unwrap()[0] < 100);
+    // Just outside the border: untouched, so the ramp is what bridges them.
+    assert!(canvas.get_pixel(9, 20).unwrap()[0] > 120);
+    // The first pixel *inside* the region is the feather's weakest point,
+    // not a full jump to the graded value.
+    let edge = canvas.get_pixel(10, 20).unwrap()[0] as f64;
+    assert!(edge > 120.0, "no feather at the border: {edge}");
+    // The ramp must be gradual, not a step: walking inward from the border
+    // the value falls monotonically and no single pixel jumps most of the
+    // way from the untouched to the graded level.
+    let ramp: Vec<f64> = (10..=15)
+        .map(|x| canvas.get_pixel(x, 20).unwrap()[0] as f64)
+        .collect();
+    for pair in ramp.windows(2) {
+        assert!(pair[1] <= pair[0], "ramp is not monotonic: {ramp:?}");
+    }
+    let biggest_step = ramp
+        .windows(2)
+        .map(|p| (p[0] - p[1]).abs())
+        .fold(0.0, f64::max);
+    assert!(
+        biggest_step < 60.0,
+        "the feather is a step, not a ramp: biggest step {biggest_step}"
+    );
+}
+
+/// `vignette softness` is a pixel radius. Clamping it to 0..1 silently
+/// turned `softness: 40` into a hard-edged vignette.
+#[test]
+fn vignette_softness_is_a_pixel_radius_and_survives_large_values() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#ffffff"}))
+        .unwrap();
+    // `opacity` is pinned: this test is about the softness ramp, not about
+    // whatever the default strength happens to be.
+    let out = store
+        .run(&json!({
+            "action": "vignette", "color": "black", "softness": 40, "opacity": 0.55
+        }))
+        .unwrap();
+    assert_eq!(
+        out.details["softness"].as_f64().unwrap(),
+        40.0,
+        "{}",
+        out.text
+    );
+    let canvas = store.canvas.as_ref().unwrap();
+    // The center stays clear and the corner darkens, with a gradient between
+    // rather than a uniform tint.
+    assert!(canvas.get_pixel(16, 16).unwrap()[0] > 200);
+    assert!(canvas.get_pixel(1, 1).unwrap()[0] < 160);
+}
+
+/// The vignette ramp saturated at the edge MIDPOINTS, so everything outside
+/// the inscribed circle came out uniformly black and erased the background
+/// gradient underneath. Corners must now be the darkest point, with the edge
+/// midpoints noticeably lighter.
+#[test]
+fn vignette_darkens_corners_more_than_edge_midpoints() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 64, "height": 64, "background": "#ffffff"}))
+        .unwrap();
+    let out = store
+        .run(&json!({"action": "vignette", "color": "black"}))
+        .unwrap();
+    assert_eq!(
+        out.details["strength"].as_f64().unwrap(),
+        0.35,
+        "default strength is no longer hot enough to crush the picture: {}",
+        out.text
+    );
+    let canvas = store.canvas.as_ref().unwrap();
+    let corner = canvas.get_pixel(1, 1).unwrap()[0] as f64;
+    let edge_midpoint = canvas.get_pixel(32, 1).unwrap()[0] as f64;
+    let center = canvas.get_pixel(32, 32).unwrap()[0] as f64;
+    assert!(center > 250.0, "the center must stay clear, got {center}");
+    assert!(
+        corner < edge_midpoint - 40.0,
+        "corner {corner} should be far darker than edge midpoint {edge_midpoint}"
+    );
+}
+
+/// `spray` gave every dot equal probability, so a glow came out as a static
+/// cloud with a hard visible rim. `falloff` thins the dots toward the edge.
+#[test]
+fn spray_falloff_thins_the_rim() {
+    let ring_pixels = |falloff: f64| -> i32 {
+        let mut store = store();
+        store
+            .run(&json!({
+                "action": "new", "width": 64, "height": 64, "background": "#000000"
+            }))
+            .unwrap();
+        store
+            .run(&json!({
+                "action": "spray", "x": 32, "y": 32, "radius": 24,
+                "density": 0.5, "falloff": falloff, "seed": 11, "color": "red"
+            }))
+            .unwrap();
+        let canvas = store.canvas.as_ref().unwrap();
+        let mut ring = 0;
+        for y in 0..64 {
+            for x in 0..64 {
+                let dx = x as f64 - 32.0;
+                let dy = y as f64 - 32.0;
+                let d = (dx * dx + dy * dy).sqrt();
+                if (22.0..=24.0).contains(&d) && canvas.get_pixel(x, y).unwrap()[0] > 0 {
+                    ring += 1;
+                }
+            }
+        }
+        ring
+    };
+    let soft = ring_pixels(1.0);
+    let flat = ring_pixels(0.0);
+    assert!(flat > 0, "the flat brush painted nothing at all");
+    assert!(
+        soft * 2 < flat,
+        "falloff=1 should thin the outer rim hard: soft {soft} vs flat {flat}"
+    );
+}
+
+/// The built-in font is 3x5, so scale=1 is a 5px label — unreadable specks
+/// on a scene-sized canvas. The receipt has to name the fix rather than let
+/// the model discover it by squinting at the PNG.
+#[test]
+fn text_warns_about_scale_only_when_the_glyphs_will_be_too_small() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 320, "height": 320}))
+        .unwrap();
+    let tiny = store
+        .run(&json!({
+            "action": "text", "x": 10, "y": 10, "text": "RAVYRA", "color": "white"
+        }))
+        .unwrap();
+    assert!(tiny.text.contains("WARNING"), "{}", tiny.text);
+    assert!(tiny.text.contains("scale 2-4"), "{}", tiny.text);
+
+    let legible = store
+        .run(&json!({
+            "action": "text", "x": 10, "y": 40, "text": "RAVYRA",
+            "color": "white", "scale": 3
+        }))
+        .unwrap();
+    assert!(!legible.text.contains("WARNING"), "{}", legible.text);
+
+    // On an icon-sized canvas scale=1 is the right call, so stay quiet.
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    let icon = store
+        .run(&json!({
+            "action": "text", "x": 2, "y": 2, "text": "HI", "color": "white"
+        }))
+        .unwrap();
+    assert!(!icon.text.contains("WARNING"), "{}", icon.text);
+}
+
+/// An outline that finds no edge is a silent no-op unless the receipt says
+/// so — the usual cause is a subject filling the whole region.
+#[test]
+fn an_outline_that_paints_nothing_says_so() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16, "background": "#101018"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "gradient", "color": "#2b2f4a", "color2": "#0d0f1a",
+            "direction": "vertical"
+        }))
+        .unwrap();
+    let out = store
+        .run(&json!({"action": "outline", "color": "black"}))
+        .unwrap();
+    assert_eq!(out.details["painted"].as_i64().unwrap(), 0);
+    assert!(
+        out.details["warning"].as_bool().unwrap(),
+        "a 0px outline must flag itself: {}",
+        out.text
+    );
+    assert!(out.text.contains("WARNING"), "{}", out.text);
+}
+
+/// `spray` takes a brush center, so a region-sized call silently dropped
+/// w/h. The receipt now names what it ignored.
+#[test]
+fn spray_reports_the_region_keys_it_ignored() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    let out = store
+        .run(&json!({
+            "action": "spray", "x": 16, "y": 16, "w": 60, "h": 60,
+            "color": "cyan", "radius": 3, "seed": 1
+        }))
+        .unwrap();
+    assert!(out.text.contains("ignored w/h"), "{}", out.text);
+    assert!(out.text.contains("CENTER"), "{}", out.text);
+}
+#[test]
+fn original_probing_session_geometry() {
+    // The exact rects from the original probing session, which reported
+    // 8000 / 0 / 6000 / 18000 px for identical 100x80 rects.
+    let mut store = store();
+    store
+        .run(&json!({"action":"new","width":512,"height":512,"background":"#101018"}))
+        .unwrap();
+    for (i, (x, y)) in [(20, 20), (140, 20), (140, 120), (20, 120)]
+        .iter()
+        .enumerate()
+    {
+        let r = store.run(&json!({"action":"rect","x":x,"y":y,"w":100,"h":80,"filled":true,"color":"#00ff00"})).unwrap();
+        assert_eq!(
+            r.details["painted"], 8000,
+            "rect {i} at ({x},{y}) painted {} px",
+            r.details["painted"]
+        );
+    }
+    let canvas = store.canvas.as_ref().unwrap();
+    let green = canvas
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[1] > 200 && p[0] < 50)
+        .count();
+    assert_eq!(green, 32000, "expected 4 rects x 8000px, got {green}");
+}
