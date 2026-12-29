@@ -1,4 +1,4 @@
-//! Colors, palettes, the pixel font, and small math helpers for `draw_picture`.
+//! Colors, palettes, the pixel font, and small math helpers for `draw`.
 //!
 //! Everything here is shared by the raster engine and the action dispatcher.
 //! The color model is a plain `[r, g, b, a]` byte tuple — the same shape the

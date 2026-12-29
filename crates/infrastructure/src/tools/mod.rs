@@ -7,7 +7,7 @@
 
 pub mod bash;
 pub mod context;
-pub mod draw_picture;
+pub mod draw;
 pub mod edit;
 pub mod fanout;
 pub mod internet;
@@ -138,7 +138,7 @@ pub struct ToolContext {
     /// The persistent painting studio, loaded from `~/.ravyra` on first use.
     /// Kept across session restores (its state lives on disk, not in a
     /// transcript) but reset with the rest of the process.
-    pub(crate) drawing: Option<draw_picture::store::DrawingStore>,
+    pub(crate) drawing: Option<draw::store::DrawingStore>,
     /// Live MCP servers and their tools, started once at agent boot.
     pub mcp: crate::mcp::McpManager,
 }
@@ -669,7 +669,7 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "journal",
     "context",
     "internet",
-    "draw_picture",
+    "draw",
     "view_image",
 ];
 
@@ -701,7 +701,7 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "journal" => journal::run(ctx, call),
         "context" => context::run(ctx),
         "internet" => internet::run_internet(ctx, call).await,
-        "draw_picture" => draw_picture::run(ctx, call),
+        "draw" => draw::run(ctx, call),
         "view_image" => view_image::run(ctx, call),
         name if name.starts_with("mcp__") => {
             let arguments = mcp_arguments(name, call)?;
@@ -881,7 +881,7 @@ pub fn tool_schemas(config: &Config) -> Value {
             }
         },
         journal::schema(config.persona.display_name()),
-        draw_picture::schema(),
+        draw::schema(),
         seek::schema()
     ]);
     // Only advertised to image-capable models (P6: the tool surface should show
@@ -903,7 +903,7 @@ pub fn tool_schemas(config: &Config) -> Value {
 
 /// Remove and return a generated image payload from a tool result.
 ///
-/// `draw_picture::view` and `view_image` return a base64 PNG here so the agent
+/// `draw::view` and `view_image` return a base64 PNG here so the agent
 /// can attach it as an `image_url` part. Stripping it before the result is
 /// formatted keeps base64 out of tool cards and the persisted `TOOL_RESULT`
 /// text. The single call site is `agent::tool_result_message`, which both the

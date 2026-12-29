@@ -870,7 +870,7 @@ mod tests {
         Some(ravyra_domain::message::ToolCall(json.to_string()))
     }
 
-    /// A tool that produces an image, the way `draw_picture` does: the payload
+    /// A tool that produces an image, the way `draw` does: the payload
     /// travels beside the JSON, never inside it.
     struct ImageTools;
 
@@ -902,8 +902,8 @@ mod tests {
             replies: std::sync::Mutex::new(VecDeque::from([
                 ModelReply {
                     text: String::new(),
-                    stored_turn: "drawing\n```tool\n{\"tool\":\"draw_picture\"}\n```".to_string(),
-                    tool_call: call("{\"tool\":\"draw_picture\"}"),
+                    stored_turn: "drawing\n```tool\n{\"tool\":\"draw\"}\n```".to_string(),
+                    tool_call: call("{\"tool\":\"draw\"}"),
                     ..Default::default()
                 },
                 ModelReply {
@@ -973,8 +973,8 @@ mod tests {
             replies: std::sync::Mutex::new(VecDeque::from([
                 ModelReply {
                     text: String::new(),
-                    stored_turn: "drawing\n```tool\n{\"tool\":\"draw_picture\"}\n```".to_string(),
-                    tool_call: call("{\"tool\":\"draw_picture\"}"),
+                    stored_turn: "drawing\n```tool\n{\"tool\":\"draw\"}\n```".to_string(),
+                    tool_call: call("{\"tool\":\"draw\"}"),
                     ..Default::default()
                 },
                 ModelReply {
