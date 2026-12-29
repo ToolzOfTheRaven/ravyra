@@ -188,7 +188,10 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
     // times all three actions and they cannot drift apart.
     match result {
         Ok(Value::Object(mut map)) => {
-            map.insert("elapsed_ms".to_string(), json!(started.elapsed().as_millis()));
+            map.insert(
+                "elapsed_ms".to_string(),
+                json!(started.elapsed().as_millis()),
+            );
             Ok(Value::Object(map))
         }
         other => other,
