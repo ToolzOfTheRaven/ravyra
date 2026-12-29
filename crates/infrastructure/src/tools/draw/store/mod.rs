@@ -154,6 +154,19 @@ const BATCH_FORBIDDEN: &[&str] = &[
     "help",
 ];
 
+/// Actions whose `x`/`y`/`w`/`h` name a paint region, and so are the only ones
+/// that can re-record the backdrop from a declared coverage.
+///
+/// Deliberately narrow. `circle` positions itself with `cx`/`cy`/`radius`,
+/// `polygon` with `points`, `line` with `x2`/`y2` — reading `x`/`y`/`w`/`h` for
+/// those falls through to whole-canvas defaults, passes the coverage gate, and
+/// promotes whatever the op drew into the backdrop. Modify-in-place actions
+/// (`blur`, `adjust`, `flip`, `outline`, `replace`) are excluded on purpose too:
+/// they edit existing pixels rather than replacing them, so the backdrop stays
+/// the pre-edit reference `erase` restores to.
+const BACKDROP_REGION_ACTIONS: &[&str] =
+    &["rect", "round_rect", "erase", "gradient", "dither", "noise"];
+
 /// Persistent painting studio.
 pub struct DrawingStore {
     pub canvas: Option<Canvas>,
@@ -641,6 +654,18 @@ impl DrawingStore {
 
     /// Region from x/y/w/h, defaulting to the whole canvas.
     pub(super) fn rect_or_canvas(canvas: &Canvas, params: &Value) -> Result<Rect> {
+        Ok(Self::rect_or_canvas_noted(canvas, params)?.0)
+    }
+
+    /// [`Self::rect_or_canvas`] plus a note naming a region clamping trimmed.
+    ///
+    /// Truncation changes the output: a 120-wide gradient asked for at x=160 on
+    /// a 256-wide canvas paints 96 columns. A receipt reporting only the clamped
+    /// size hides that, because it reads as if 96 was what was requested.
+    pub(super) fn rect_or_canvas_noted(
+        canvas: &Canvas,
+        params: &Value,
+    ) -> Result<(Rect, Option<String>)> {
         let x = optional_number(params, "x", 0.0)? as i32;
         let y = optional_number(params, "y", 0.0)? as i32;
         let w = match params.get("w") {
@@ -654,11 +679,9 @@ impl DrawingStore {
         if w <= 0 || h <= 0 {
             anyhow::bail!("region width and height must be positive (got {w}x{h})");
         }
-        Ok(super::color::clamp_rect(
-            Rect { x, y, w, h },
-            canvas.width,
-            canvas.height,
-        ))
+        let requested = Rect { x, y, w, h };
+        let clamped = super::color::clamp_rect(requested, canvas.width, canvas.height);
+        Ok((clamped, clamp_note(requested, clamped)))
     }
 
     /// Re-record the backdrop after a paint op that replaced the whole canvas.
@@ -678,7 +701,24 @@ impl DrawingStore {
     }
 
     /// True when `params` describes a paint covering the entire canvas opaquely.
+    ///
+    /// The action gate comes first and is load-bearing. Without it, any op that
+    /// does not declare `x`/`y`/`w`/`h` defaults to "covers the whole canvas",
+    /// which silently promoted every `circle`/`ellipse`/`polygon`/`line` into
+    /// the backdrop — and `erase` then restored the very shape it was meant to
+    /// remove, reporting `ok: true` and a real pixel count while changing
+    /// nothing visible.
     pub(super) fn establishes_backdrop(canvas: &Canvas, params: &Value) -> bool {
+        let Some(action) = params["action"].as_str() else {
+            return false;
+        };
+        if !BACKDROP_REGION_ACTIONS.contains(&action) {
+            return false;
+        }
+        // An outlined shape covers only its border, not the region it names.
+        if params["filled"].as_bool() == Some(false) {
+            return false;
+        }
         let opacity = match optional_number(params, "opacity", 1.0) {
             Ok(value) if value > 1.0 => value / 100.0,
             Ok(value) => value,
@@ -832,6 +872,42 @@ pub(super) fn rgba_from_value(value: &Value) -> Option<Rgba> {
 
 pub(super) fn rect_json(rect: Rect) -> Value {
     json!({"x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h})
+}
+
+/// Note naming a region that clamping trimmed to the canvas edge, or `None`.
+pub(super) fn clamp_note(requested: Rect, clamped: Rect) -> Option<String> {
+    if requested.x == clamped.x
+        && requested.y == clamped.y
+        && requested.w == clamped.w
+        && requested.h == clamped.h
+    {
+        return None;
+    }
+    let mut edges = Vec::new();
+    if clamped.x > requested.x {
+        edges.push("left");
+    }
+    if clamped.y > requested.y {
+        edges.push("top");
+    }
+    if clamped.x + clamped.w < requested.x + requested.w {
+        edges.push("right");
+    }
+    if clamped.y + clamped.h < requested.y + requested.h {
+        edges.push("bottom");
+    }
+    let edges = if edges.is_empty() {
+        "canvas".to_string()
+    } else {
+        edges.join("+")
+    };
+    let dropped = (requested.w as i64 * requested.h as i64)
+        .saturating_sub(clamped.w as i64 * clamped.h as i64);
+    Some(format!(
+        " WARNING: clamped to {}x{} at the {edges} canvas edge — requested \
+         ({},{}) {}x{}, so {dropped}px of the requested region were dropped.",
+        clamped.w, clamped.h, requested.x, requested.y, requested.w, requested.h
+    ))
 }
 
 pub(super) fn axis_pair(value: &str) -> (&'static str, &'static str) {
