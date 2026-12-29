@@ -75,6 +75,10 @@ are in [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-tool).
   re-implement it.
 - Keep functions small and single-purpose. The recent history is all *splits*;
   a new 2000-line file is a regression, not a feature.
+- No `.rs` source file should exceed **1500 lines**. When a file grows past
+  that, split it by responsibility (extract tests into a sibling `tests.rs`, or
+  move a cohesive sub-area into a focused module) while preserving module
+  boundaries and the hexagonal dependency direction.
 - **The user's name never appears in this repository** — source, tests, fixtures,
   comments, commit messages. Fixtures use synthetic placeholders.
 
