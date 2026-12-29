@@ -1064,6 +1064,5 @@ fn journal_record(dir: &Path, record: Value) -> anyhow::Result<()> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests;

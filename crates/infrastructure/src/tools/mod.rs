@@ -1109,6 +1109,5 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
     (ToolContext::new(config), dir)
 }
 
-
 #[cfg(test)]
 mod tests;
