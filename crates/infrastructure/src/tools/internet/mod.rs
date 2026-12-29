@@ -172,6 +172,7 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
         _ => String::new(),
     };
     note_request(action, &target);
+    let started = std::time::Instant::now();
     let client = match ctx.tor_client() {
         Ok(c) => c,
         Err(e) => {
@@ -181,7 +182,17 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
     };
     let result = run_on_fresh_circuits(&client, action, ctx, call).await;
     note_result(&result);
-    result
+    // `seek` reports `elapsed_ms` on every call; the network tools reported
+    // none, which left Tor latency invisible and therefore unoptimizable
+    // (ToDo P1-3). Injected here rather than inside each handler so one clock
+    // times all three actions and they cannot drift apart.
+    match result {
+        Ok(Value::Object(mut map)) => {
+            map.insert("elapsed_ms".to_string(), json!(started.elapsed().as_millis()));
+            Ok(Value::Object(map))
+        }
+        other => other,
+    }
 }
 
 /// How many extra circuits one `internet` call may try before giving up.

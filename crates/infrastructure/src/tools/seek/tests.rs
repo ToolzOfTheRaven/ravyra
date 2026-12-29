@@ -39,6 +39,34 @@ fn a_middle_double_star_matches_no_intermediate_directory() {
     assert!(!re.is_match("docs/lib.rs"));
 }
 
+/// A glob that selected nothing must not read as "no matches" (ToDo P1-2).
+/// Each of the three ways a pattern goes wrong gets its own remedy, because
+/// "try a different glob" is not one answer.
+#[test]
+fn an_empty_glob_result_names_its_own_cause() {
+    let plain = glob_remedy("*.rs");
+    assert!(
+        plain.contains("**/*.rs"),
+        "a segment-bound star must suggest the crossing form: {plain}"
+    );
+
+    let brace = glob_remedy("{read,write}.rs");
+    assert!(
+        brace.contains("Brace lists"),
+        "a brace list must say it is not expanded: {brace}"
+    );
+    assert!(
+        !brace.contains("did you mean"),
+        "prefixing a brace list with **/ fixes nothing: {brace}"
+    );
+
+    let crossing = glob_remedy("**/*.rs");
+    assert!(
+        !crossing.contains("did you mean"),
+        "already crossing segments, so no prefix to suggest: {crossing}"
+    );
+}
+
 #[test]
 fn rust_definitions_are_found_and_classified() {
     let source = "pub async fn run_tool() -> Result<()> {}\nstruct Registry { }\ntrait Port {}\nimpl Port for Registry {}\nconst MAX: usize = 1;";
