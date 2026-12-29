@@ -177,7 +177,7 @@ pub fn schema() -> Value {
     add("density", "number 0-1, for dither/noise/spray");
     add(
         "falloff",
-        "number 0-1, for spray — 0 = hard grain, 1 = soft airbrush rim",
+        "number 0-1, for spray — 0 = flat speckle, >0 thins the rim toward a soft airbrush edge",
     );
     add("seed", "integer, for noise/spray — repeatable random seed");
     add(
