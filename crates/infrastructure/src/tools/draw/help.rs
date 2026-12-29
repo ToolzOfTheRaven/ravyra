@@ -231,7 +231,7 @@ pub const ENTRIES: &[Entry] = &[
         summary: "Airbrush dots around a brush centre",
         params: "cx, cy (or x, y) = brush CENTER, radius (default 8), color (required), density (0-1), falloff (0-1), seed",
         example: r##"{"action":"spray","cx":128,"cy":80,"radius":40,"color":"#ffddaa","density":0.35,"falloff":0.9}"##,
-        notes: "falloff 0 = hard-edged grain, 0.8-1.0 = soft glow/haze. w/h are ignored.",
+        notes: "falloff 0 = flat speckle; anything above 0 thins the rim on a smoothstep, so 0.3-1.0 all read as a soft edge (glow/haze). w/h are ignored.",
     },
     Entry {
         name: "sprite",
@@ -474,6 +474,21 @@ pub fn render(about: Option<&str>) -> Result<String> {
     }
 }
 
+/// Structural constraints no single action card would surface.
+///
+/// Both were discovered the hard way — by wasting a turn on a composition the
+/// tool cannot express — so they are stated in the catalogue header rather than
+/// left implied by the absence of a `z_order` or `clip` parameter.
+const CONSTRAINTS: &str = "Structural constraints (the tool cannot do these — plan around them):\
+  - Paint order IS the only z-order. No layer stack, no reordering, no\
+    move-to-front/back. Anything drawn later lands on top, unconditionally, so\
+    author back-to-front: background, solids, values, detail. To fix an overlap\
+    you repaint; you cannot reorder.\
+  - There is no clipping. No op confines later paint to a shape, so form shading\
+    must be authored as geometry that fits inside the form (a shadow polygon\
+    inside a sphere), not painted freely and clipped to it.\
+  - Regions clamp to the canvas edge and the receipt says so when it happens.";
+
 fn catalogue() -> String {
     let mut lines = vec![
         "draw actions by family — call help with about=<action> for exact parameters and an example."
@@ -495,6 +510,8 @@ fn catalogue() -> String {
             lines.push(format!("  {:<16} {}", entry.name, entry.summary));
         }
     }
+    lines.push(String::new());
+    lines.push(CONSTRAINTS.to_string());
     lines.join("\n")
 }
 

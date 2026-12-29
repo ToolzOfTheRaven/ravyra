@@ -939,3 +939,235 @@ fn view_returns_ascii_preview_for_text_only_models() {
     assert!(vision.image.is_some());
     assert_eq!(vision.details["mode"], "png");
 }
+
+/// `circle` positions itself with `x`/`y`/`radius`, so reading `x`/`y`/`w`/`h`
+/// for the backdrop gate fell through to whole-canvas defaults. The shape was
+/// promoted into the backdrop, and `erase` then restored the very circle it was
+/// meant to remove — reporting `ok` and a real pixel count while changing
+/// nothing visible.
+#[test]
+fn a_curved_shape_does_not_become_the_backdrop() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 64, "height": 64, "background": "#101020"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "circle", "x": 32, "y": 32, "radius": 14,
+            "filled": true, "color": "red"
+        }))
+        .unwrap();
+    let background = [0x10u8, 0x10, 0x20, 0xff];
+    let painted = store.canvas.as_ref().unwrap().get_pixel(32, 32).unwrap();
+    assert_ne!(painted, background, "the circle must be painted first");
+    let out = store
+        .run(&json!({"action": "erase", "x": 24, "y": 24, "w": 16, "h": 16}))
+        .unwrap();
+    assert_eq!(
+        store.canvas.as_ref().unwrap().get_pixel(32, 32),
+        Some([0x10u8, 0x10, 0x20, 0xff]),
+        "erase must remove the circle, not restore it: {}",
+        out.text
+    );
+    assert_eq!(out.details["unchanged"], false, "{}", out.text);
+}
+
+/// The same gate reached every op that does not declare `x`/`y`/`w`/`h`.
+#[test]
+fn every_shape_without_a_region_stays_out_of_the_backdrop() {
+    for (label, op) in [
+        (
+            "ellipse",
+            json!({
+                "action": "ellipse", "x": 32, "y": 32, "rx": 16, "ry": 10,
+                "filled": true, "color": "red"
+            }),
+        ),
+        (
+            "polygon",
+            json!({
+                "action": "polygon", "points": [[24, 24], [40, 24], [40, 40], [24, 40]],
+                "filled": true, "color": "red"
+            }),
+        ),
+    ] {
+        let mut store = store();
+        store
+            .run(&json!({"action": "new", "width": 64, "height": 64, "background": "#101020"}))
+            .unwrap();
+        store.run(&op).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let out = store
+            .run(&json!({"action": "erase", "x": 24, "y": 24, "w": 16, "h": 16}))
+            .unwrap();
+        assert_eq!(
+            store.canvas.as_ref().unwrap().get_pixel(32, 32),
+            Some([0x10u8, 0x10, 0x20, 0xff]),
+            "{label} erase left the shape behind: {}",
+            out.text
+        );
+    }
+}
+
+/// The gate must not over-narrow: a full-canvas opaque rect is still the
+/// backdrop, which is what lets `erase` restore real artwork.
+#[test]
+fn a_full_canvas_rect_still_establishes_the_backdrop() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "rect", "x": 0, "y": 0, "w": 32, "h": 32,
+            "filled": true, "color": "#2b2050"
+        }))
+        .unwrap();
+    store
+        .run(&json!({"action": "rect", "x": 8, "y": 8, "w": 8, "h": 8, "color": "red"}))
+        .unwrap();
+    let out = store
+        .run(&json!({"action": "erase", "x": 8, "y": 8, "w": 8, "h": 8}))
+        .unwrap();
+    assert!(out.text.contains("backdrop"), "{}", out.text);
+    assert_eq!(
+        store.canvas.as_ref().unwrap().get_pixel(12, 12),
+        Some([0x2bu8, 0x20, 0x50, 0xff])
+    );
+    assert_eq!(out.details["unchanged"], false, "{}", out.text);
+}
+
+/// A region truncated at the canvas edge used to report only the clamped size,
+/// so a 120-wide gradient asked for at x=160 on a 256-wide canvas read as if 96
+/// had been requested. The receipt has to name the trim.
+#[test]
+fn a_clamped_region_names_the_trim() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 256, "height": 256}))
+        .unwrap();
+    let out = store
+        .run(&json!({
+            "action": "gradient", "direction": "horizontal",
+            "x": 160, "y": 0, "w": 120, "h": 64,
+            "color": "#ff0000", "color2": "#0000ff"
+        }))
+        .unwrap();
+    assert!(out.text.contains("WARNING"), "{}", out.text);
+    assert!(out.text.contains("clamped"), "{}", out.text);
+    // The trim is reported against the request, not silently absorbed.
+    assert!(out.text.contains("160"), "{}", out.text);
+    assert!(out.text.contains("120"), "{}", out.text);
+
+    // A region that fits is not flagged.
+    let fits = store
+        .run(&json!({
+            "action": "gradient", "direction": "horizontal",
+            "x": 8, "y": 8, "w": 32, "h": 32,
+            "color": "#ff0000", "color2": "#0000ff"
+        }))
+        .unwrap();
+    assert!(!fits.text.contains("WARNING"), "{}", fits.text);
+}
+
+/// `falloff` rejection at the rim equalled `falloff` exactly, so 0.15 kept 85%
+/// of its rim dots: no gradient, just grain that read as dirt on the lens.
+/// The low end is amplified now, so even a gentle falloff thins visibly.
+#[test]
+fn a_low_falloff_thins_the_rim_instead_of_reading_as_grain() {
+    let ring_pixels = |falloff: f64| -> i32 {
+        let mut store = store();
+        store
+            .run(&json!({
+                "action": "new", "width": 64, "height": 64, "background": "#000000"
+            }))
+            .unwrap();
+        store
+            .run(&json!({
+                "action": "spray", "x": 32, "y": 32, "radius": 24,
+                "density": 0.5, "falloff": falloff, "seed": 11, "color": "red"
+            }))
+            .unwrap();
+        let canvas = store.canvas.as_ref().unwrap();
+        let mut ring = 0;
+        for y in 0..64 {
+            for x in 0..64 {
+                let dx = x as f64 - 32.0;
+                let dy = y as f64 - 32.0;
+                let d = (dx * dx + dy * dy).sqrt();
+                if (22.0..=24.0).contains(&d) && canvas.get_pixel(x, y).unwrap()[0] > 0 {
+                    ring += 1;
+                }
+            }
+        }
+        ring
+    };
+    let flat = ring_pixels(0.0);
+    let gentle = ring_pixels(0.15);
+    let mid = ring_pixels(0.5);
+    let soft = ring_pixels(1.0);
+    assert!(flat > 0, "the flat brush painted nothing at all");
+    // The property D5 is about: each value thins further than the one before.
+    // A fixed "half the rim" threshold cannot hold, because `spray`'s
+    // oversample deliberately cancels thinning so overall density stays put.
+    assert!(gentle < flat, "0.15 must thin vs flat: {gentle} vs {flat}");
+    assert!(mid < gentle, "0.5 must thin past 0.15: {mid} vs {gentle}");
+    assert!(soft < mid, "1.0 must thin furthest: {soft} vs {mid}");
+}
+
+/// A no-op erase must say so rather than report success over unchanged pixels.
+#[test]
+fn an_erase_that_changes_nothing_says_so() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101020"}))
+        .unwrap();
+    // Nothing painted here, so restoring the backdrop cannot change a pixel.
+    let out = store
+        .run(&json!({"action": "erase", "x": 4, "y": 4, "w": 8, "h": 8}))
+        .unwrap();
+    assert_eq!(out.details["unchanged"], true, "{}", out.text);
+    assert!(out.text.contains("WARNING"), "{}", out.text);
+}
+
+/// The audit's exact D1 repro: one batch, circle then round_rect, each erased.
+/// Both must now punch a hole. The circle used to survive because it declares no
+/// `x`/`y`/`w`/`h`, so the backdrop coverage gate defaulted to "whole canvas"
+/// and baked the circle into the very backdrop erase restores from.
+#[test]
+fn the_audit_repro_erases_a_circle_and_a_round_rect_alike() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 256, "height": 256, "background": "#000000"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "batch",
+            "ops": [
+                {"action": "circle", "cx": 70, "cy": 70, "radius": 50,
+                 "color": "#ffffff", "filled": true},
+                {"action": "erase", "x": 55, "y": 55, "w": 30, "h": 30},
+                {"action": "round_rect", "x": 20, "y": 150, "w": 80, "h": 80,
+                 "radius": 20, "color": "#ffffff", "filled": true},
+                {"action": "erase", "x": 45, "y": 175, "w": 30, "h": 30}
+            ]
+        }))
+        .unwrap();
+    let background = [0u8, 0, 0, 255];
+    let canvas = store.canvas.as_ref().unwrap();
+    // (70,70) is the circle centre, inside the erased 30x30 window.
+    assert_eq!(
+        canvas.get_pixel(70, 70),
+        Some(background),
+        "the circle must be erased, not restored from a backdrop holding it"
+    );
+    // (60,190) is inside the round_rect's erased window.
+    assert_eq!(
+        canvas.get_pixel(60, 190),
+        Some(background),
+        "the round_rect must still erase cleanly"
+    );
+    // The subjects survive outside the holes: erase cut a hole, it did not
+    // delete the whole shape.
+    assert_ne!(canvas.get_pixel(70, 30), Some(background));
+    assert_ne!(canvas.get_pixel(30, 160), Some(background));
+}

@@ -3,7 +3,7 @@
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-use super::super::color::{BlendMode, clamp, format_color_full, parse_color};
+use super::super::color::{BlendMode, Rect, clamp, format_color_full, parse_color};
 use super::super::raster::{
     Canvas, DEFAULT_BACKGROUND, MAX_DIMENSION, MIN_DIMENSION, draw_text, paint_dither,
     paint_gradient, paint_noise,
@@ -160,11 +160,16 @@ impl DrawingStore {
     /// was ever recorded (a canvas loaded from an older state file), and says
     /// so in the receipt rather than implying a restoration that did not happen.
     pub(super) fn act_erase(&mut self, params: &Value) -> Result<DrawOutput> {
-        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let (rect, clamped) = Self::rect_or_canvas_noted(self.ensure_canvas()?, params)?;
         // Snapshot before `begin_paint` takes the mutable borrow of `self`.
         let backdrop = self.backdrop.clone();
         let canvas = self.begin_paint(params)?;
         let background = canvas.background;
+        // Copy the region as it is *now*, so the receipt can tell "restored the
+        // backdrop" apart from "copied pixels that were already there". A
+        // backdrop holding the shape being erased restores faithfully and
+        // changes nothing visible, which used to read as a clean success.
+        let before = region_bytes(canvas, rect);
         let (painted, source) = match backdrop.as_deref() {
             Some(data) if data.len() == canvas.data.len() => {
                 (canvas.restore_from(rect, data), "backdrop")
@@ -190,12 +195,25 @@ impl DrawingStore {
                 (painted, "background")
             }
         };
+        // D1's honesty half: a restore that changed no pixel did no visible
+        // work, and saying so beats reporting `ok` over a no-op. The usual cause
+        // is a backdrop that already holds the shape being erased.
+        let unchanged = painted > 0 && region_bytes(canvas, rect) == before;
+        let no_op = if unchanged {
+            " WARNING: the region already matched the backdrop, so this changed no \
+             visible pixel. If the shape is still there, the backdrop holds it too — \
+             repaint the area instead of erasing it."
+        } else {
+            ""
+        };
+        let note = format!("{}{no_op}", clamped.unwrap_or_default());
         Ok(DrawOutput::text(
             format!(
-                "erased ({},{}) {}x{} back to the {source}, {painted}px",
+                "erased ({},{}) {}x{} back to the {source}, {painted}px{note}",
                 rect.x, rect.y, rect.w, rect.h
             ),
-            json!({"action": "erase", "painted": painted, "source": source}),
+            json!({"action": "erase", "painted": painted, "source": source,
+                   "unchanged": unchanged}),
         ))
     }
 
@@ -420,7 +438,7 @@ impl DrawingStore {
     }
 
     pub(super) fn act_gradient(&mut self, params: &Value) -> Result<DrawOutput> {
-        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let (rect, clamped) = Self::rect_or_canvas_noted(self.ensure_canvas()?, params)?;
         let canvas = self.begin_paint(params)?;
         let from = Self::color_or_alias(canvas, params, "color", "from")?;
         let to = Self::color_or_alias(canvas, params, "color2", "to")?;
@@ -436,9 +454,10 @@ impl DrawingStore {
             None
         };
         let painted = paint_gradient(canvas, rect, from, to, direction, angle);
+        let note = clamped.unwrap_or_default();
         Ok(DrawOutput::text(
             format!(
-                "{direction} gradient ({},{}) {}x{} {}->{}, {painted}px",
+                "{direction} gradient ({},{}) {}x{} {}->{}, {painted}px{note}",
                 rect.x,
                 rect.y,
                 rect.w,
@@ -446,12 +465,12 @@ impl DrawingStore {
                 format_color_full(from),
                 format_color_full(to)
             ),
-            json!({"action": "gradient", "painted": painted}),
+            json!({"action": "gradient", "painted": painted, "clamped": note}),
         ))
     }
 
     pub(super) fn act_dither(&mut self, params: &Value) -> Result<DrawOutput> {
-        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let (rect, clamped) = Self::rect_or_canvas_noted(self.ensure_canvas()?, params)?;
         let canvas = self.begin_paint(params)?;
         let color_a = Self::color_or_fail(canvas, params, "color", None)?;
         // `color2` defaults to the destination color the dither sits on, so a
@@ -469,9 +488,10 @@ impl DrawingStore {
         }
         let density = clamp(optional_number(params, "density", 0.5)?, 0.0, 1.0);
         let painted = paint_dither(canvas, rect, color_a, color_b, pattern, density);
+        let note = clamped.unwrap_or_default();
         Ok(DrawOutput::text(
             format!(
-                "{pattern} dither ({},{}) {}x{} density={density} {}/{}, {painted}px",
+                "{pattern} dither ({},{}) {}x{} density={density} {}/{}, {painted}px{note}",
                 rect.x,
                 rect.y,
                 rect.w,
@@ -479,12 +499,12 @@ impl DrawingStore {
                 format_color_full(color_a),
                 format_color_full(color_b)
             ),
-            json!({"action": "dither", "painted": painted}),
+            json!({"action": "dither", "painted": painted, "clamped": note}),
         ))
     }
 
     pub(super) fn act_noise(&mut self, params: &Value) -> Result<DrawOutput> {
-        let rect = Self::rect_or_canvas(self.ensure_canvas()?, params)?;
+        let (rect, clamped) = Self::rect_or_canvas_noted(self.ensure_canvas()?, params)?;
         let canvas = self.begin_paint(params)?;
         let color = Self::color_or_fail(canvas, params, "color", None)?;
         let color2 = Self::optional_color(canvas, params, "color2")?;
@@ -497,12 +517,13 @@ impl DrawingStore {
                 .unwrap_or(1),
         };
         let painted = paint_noise(canvas, rect, color, density, seed, color2);
+        let note = clamped.unwrap_or_default();
         Ok(DrawOutput::text(
             format!(
-                "noise ({},{}) {}x{} density={density} seed={seed}, {painted}px",
+                "noise ({},{}) {}x{} density={density} seed={seed}, {painted}px{note}",
                 rect.x, rect.y, rect.w, rect.h
             ),
-            json!({"action": "noise", "painted": painted, "seed": seed}),
+            json!({"action": "noise", "painted": painted, "seed": seed, "clamped": note}),
         ))
     }
 
@@ -592,4 +613,25 @@ impl DrawingStore {
     }
 
     // --- effects ------------------------------------------------------------
+}
+
+/// Raw bytes of a region, row-major, for before/after comparison.
+///
+/// `erase` needs to know whether restoring the backdrop actually changed a
+/// pixel; a row-contiguous slice compares faster than walking `get_pixel`.
+fn region_bytes(canvas: &Canvas, rect: Rect) -> Vec<u8> {
+    let x0 = rect.x.max(0) as usize;
+    let y0 = rect.y.max(0) as usize;
+    let x1 = (rect.x + rect.w).max(0).min(canvas.width as i32) as usize;
+    let y1 = (rect.y + rect.h).max(0).min(canvas.height as i32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((y1 - y0) * (x1 - x0) * 4);
+    for row in y0..y1 {
+        let from = (row * canvas.width + x0) * 4;
+        let to = (row * canvas.width + x1) * 4;
+        out.extend_from_slice(&canvas.data[from..to]);
+    }
+    out
 }
