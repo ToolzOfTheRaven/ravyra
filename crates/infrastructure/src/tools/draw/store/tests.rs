@@ -657,6 +657,35 @@ fn a_region_grade_fades_in_instead_of_showing_a_seam() {
     );
 }
 
+/// An op that cannot change a pixel must fail rather than report success
+/// (ToDo P2-1). `opacity: 0` skips every pixel in `composite_at`, so the old
+/// behavior burned an op slot and told the caller the picture had changed.
+#[test]
+fn an_op_that_cannot_paint_a_pixel_fails_instead_of_reporting_success() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16, "background": "#ffffff"}))
+        .unwrap();
+
+    let err = store
+        .run(&json!({
+            "action": "rect", "x": 0, "y": 0, "w": 8, "h": 8, "color": "red", "opacity": 0
+        }))
+        .expect_err("zero opacity paints nothing and must not succeed");
+    assert!(
+        err.to_string().contains("paints nothing"),
+        "the error must name the cause: {err}"
+    );
+
+    // The same canvas still paints once the opacity is real, so the guard is
+    // about the op, not about the canvas being wedged.
+    store
+        .run(&json!({
+            "action": "rect", "x": 0, "y": 0, "w": 8, "h": 8, "color": "red", "opacity": 0.5
+        }))
+        .expect("a real opacity still paints");
+}
+
 /// `vignette softness` is a pixel radius. Clamping it to 0..1 silently
 /// turned `softness: 40` into a hard-edged vignette.
 #[test]

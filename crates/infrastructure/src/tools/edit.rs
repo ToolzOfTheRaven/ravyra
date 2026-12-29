@@ -138,6 +138,10 @@ fn edit_under_lock(ctx: &ToolContext, path: &Path, ops: Vec<EditOp>) -> Result<V
 
     Ok(json!({
         "ok": true,
+        // Where the edit actually landed (ToDo P0-2): a drifted bash cwd can
+        // resolve a relative path somewhere unintended, and a receipt that
+        // names the file makes that visible instead of silent.
+        "file_path": path.display().to_string(),
         "edits_applied": applied,
         "region": verify_region(&content, ops.first().expect("parse_ops guarantees >= 1")),
     }))

@@ -39,7 +39,11 @@ pub fn read_file(ctx: &ToolContext, call: &Value) -> Result<Value> {
     // The whole file, not the window above: a paginated read still has to
     // invalidate an edit to the part it never showed.
     ctx.mark_read(&path, content.as_bytes());
-    Ok(json!({"ok": true, "content": rendered}))
+    // The resolved absolute path, echoed on success and not only on failure
+    // (ToDo P0-2). A drifted bash cwd makes a relative path resolve somewhere
+    // the caller did not mean; printing where it actually landed turns that
+    // from a silent wrong file into a visible one.
+    Ok(json!({"ok": true, "path": path.display().to_string(), "content": rendered}))
 }
 
 /// Read a file as text, failing with remedies for missing files, directories
