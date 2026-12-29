@@ -861,6 +861,12 @@ pub fn draw_arc(
 /// `falloff` thins the dots toward the rim (0 = flat speckle, 1 = soft-edged
 /// airbrush). Without it the brush is a hard-edged fuzz disc that eats whatever
 /// it lands on, which made it useless for glows and haze.
+///
+/// The ramp is a smoothstep in `t` with `falloff` amplified by a square root.
+/// Rejection at the rim equals `falloff` exactly, so a linear curve left 0.15
+/// keeping 85% of its rim dots - no visible gradient, just grain that read as
+/// dirt on the lens. Amplifying the low end makes the whole 0-1 range usable as
+/// a soft edge instead of reserving it for `falloff >= 0.8`.
 #[allow(clippy::too_many_arguments)] // canvas + geometry + paint; see fill_rect rationale.
 pub fn spray(
     canvas: &mut Canvas,
@@ -873,20 +879,23 @@ pub fn spray(
     falloff: f64,
 ) -> i32 {
     let r = radius.max(1.0);
-    let falloff = falloff.clamp(0.0, 1.0);
+    let strength = falloff.clamp(0.0, 1.0).sqrt();
     let mut random = mulberry32(seed);
     let area = std::f64::consts::PI * r * r;
     // Oversample by the mean acceptance rate so a soft rim still delivers
     // roughly `density` dots per pixel instead of thinning the whole brush.
-    let mean_keep = 1.0 - falloff * 0.5;
+    // Dots are placed with `dist = sqrt(u) * r`, so `t` is uniform on [0, 1]
+    // and the mean of the smoothstep ramp is exactly 0.5.
+    let mean_keep = 1.0 - strength * 0.5;
     let count = ((area * density.clamp(0.0, 1.0) / mean_keep.max(0.25)) as i32).clamp(1, 40000);
     let mut painted = 0;
     for _ in 0..count {
         let angle = random() * std::f64::consts::PI * 2.0;
         let dist = random().sqrt() * r;
-        if falloff > 0.0 {
+        if strength > 0.0 {
             let t = dist / r;
-            if random() > 1.0 - falloff * t * t {
+            let ramp = t * t * (3.0 - 2.0 * t);
+            if random() > 1.0 - strength * ramp {
                 continue;
             }
         }
