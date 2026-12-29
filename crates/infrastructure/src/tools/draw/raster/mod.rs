@@ -1,4 +1,4 @@
-//! The RGBA raster engine behind `draw_picture`.
+//! The RGBA raster engine behind `draw`.
 //!
 //! Every paint operation funnels through [`Canvas::set_pixel`], so blending,
 //! opacity, antialias coverage and symmetry apply uniformly to primitives,

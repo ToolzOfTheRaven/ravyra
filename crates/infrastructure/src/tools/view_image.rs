@@ -3,7 +3,7 @@
 //! `read` refuses binaries, so an image on disk is invisible to the agent
 //! unless the user pastes it into the chat. This closes that gap: it decodes a
 //! PNG/JPEG/GIF/WebP from the workdir, normalizes it to RGBA PNG, and returns
-//! it through the same `image` payload channel `draw_picture::view` uses —
+//! it through the same `image` payload channel `draw::view` uses —
 //! which `agent::tool_result_message` turns into an `image_url` part.
 //!
 //! The tool is only *advertised* when the configured model is image-capable
@@ -162,7 +162,7 @@ struct DecodedImage {
 fn load_image(path: &Path) -> Result<DecodedImage> {
     let meta = std::fs::metadata(path).map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => anyhow::anyhow!(
-            "{} does not exist. Find the real path with bash (`ls` or `find . -name '*.png'`), or create the image with `draw_picture`.",
+            "{} does not exist. Find the real path with bash (`ls` or `find . -name '*.png'`), or create the image with `draw`.",
             path.display()
         ),
         _ => anyhow::anyhow!("reading {}: {err}", path.display()),
@@ -351,7 +351,7 @@ fn fit_inside(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
 
 /// Encode RGBA pixels as a plain 8-bit PNG, reusing the studio's encoder.
 fn encode_rgba(width: u32, height: u32, rgba: &image::RgbaImage) -> Result<Vec<u8>> {
-    crate::tools::draw_picture::raster::encode_png(width as usize, height as usize, rgba.as_raw())
+    crate::tools::draw::raster::encode_png(width as usize, height as usize, rgba.as_raw())
         .map_err(|err| anyhow::anyhow!("encoding PNG: {err}"))
 }
 
@@ -360,7 +360,7 @@ fn encode_rgba(width: u32, height: u32, rgba: &image::RgbaImage) -> Result<Vec<u
 pub fn schema() -> Value {
     json!({
         "tool": "view_image",
-        "description": "Show an image file to yourself as a vision input — PNG, JPEG, GIF or WebP inside the working directory. Use it to actually look at a screenshot, a rendered UI, a sprite sheet, a generated PNG from `draw_picture` action=save, or any image the user points at. `read` refuses binaries, so this is the only way to see image bytes. The image is decoded, downscaled to a max edge of 1568px (override with max_edge, 64-1568) and attached; the reply carries format, dimensions and byte size. Paths are confined to the working directory and files above 8MB are refused with a downscale remedy. This tool only appears when the configured model is image-capable; if a call still fails that way, the vision setting is off. Example: {\"tool\": \"view_image\", \"file_path\": \"drawing.png\"}",
+        "description": "Show an image file to yourself as a vision input — PNG, JPEG, GIF or WebP inside the working directory. Use it to actually look at a screenshot, a rendered UI, a sprite sheet, a generated PNG from `draw` action=save, or any image the user points at. `read` refuses binaries, so this is the only way to see image bytes. The image is decoded, downscaled to a max edge of 1568px (override with max_edge, 64-1568) and attached; the reply carries format, dimensions and byte size. Paths are confined to the working directory and files above 8MB are refused with a downscale remedy. This tool only appears when the configured model is image-capable; if a call still fails that way, the vision setting is off. Example: {\"tool\": \"view_image\", \"file_path\": \"drawing.png\"}",
         "parameters": {
             "file_path": "string, required — image to show (relative paths resolve against the working directory)",
             "max_edge": "integer 64-1568, default 1568 — longest edge after downscaling; smaller saves vision tokens, larger is rejected"
@@ -376,7 +376,7 @@ mod tests {
     /// A tiny valid 2x1 RGBA PNG (red, blue), built by the studio encoder.
     fn sample_png() -> Vec<u8> {
         let rgba = vec![255, 0, 0, 255, 0, 0, 255, 255];
-        crate::tools::draw_picture::raster::encode_png(2, 1, &rgba).unwrap()
+        crate::tools::draw::raster::encode_png(2, 1, &rgba).unwrap()
     }
 
     /// A wide image the vision bound must shrink: 3000x500 RGBA.
@@ -389,7 +389,7 @@ mod tests {
             .take((w * h) as usize * 4)
             .copied()
             .collect();
-        crate::tools::draw_picture::raster::encode_png(w as usize, h as usize, &rgba).unwrap()
+        crate::tools::draw::raster::encode_png(w as usize, h as usize, &rgba).unwrap()
     }
 
     /// Review m5: an oversized attachment must arrive at the shared vision
@@ -484,7 +484,7 @@ mod tests {
 
         let err = load_image(&dir.join("nope.png")).unwrap_err().to_string();
         assert!(err.contains("does not exist"), "{err}");
-        assert!(err.contains("draw_picture"), "names a remedy: {err}");
+        assert!(err.contains("draw"), "names a remedy: {err}");
 
         std::fs::create_dir_all(dir.join("sub.png")).unwrap();
         let err = load_image(&dir.join("sub.png")).unwrap_err().to_string();
@@ -535,7 +535,7 @@ mod tests {
         let (mut ctx, dir) = test_tool_context();
         ctx.config.model_supports_images = true;
         let rgba = vec![10u8; (1600 * 1600 * 4) as usize];
-        let png = crate::tools::draw_picture::raster::encode_png(1600, 1600, &rgba).unwrap();
+        let png = crate::tools::draw::raster::encode_png(1600, 1600, &rgba).unwrap();
         std::fs::write(dir.join("big.png"), &png).unwrap();
         let result = run(&ctx, &json!({"file_path": "big.png"})).unwrap();
         assert_eq!(result["details"]["width"], json!(1568));
@@ -672,7 +672,7 @@ mod tests {
         let (mut ctx, dir) = test_tool_context();
         ctx.config.model_supports_images = true;
         let rgba = vec![10u8; (1600 * 1600 * 4) as usize];
-        let png = crate::tools::draw_picture::raster::encode_png(1600, 1600, &rgba).unwrap();
+        let png = crate::tools::draw::raster::encode_png(1600, 1600, &rgba).unwrap();
         std::fs::write(dir.join("big.png"), &png).unwrap();
         let result = run(&ctx, &json!({"file_path": "big.png"})).unwrap();
         assert_eq!(
@@ -683,7 +683,7 @@ mod tests {
 
         // A small image is attached untouched, so the field stays null.
         let small = vec![5u8; (8 * 4 * 4) as usize];
-        let png = crate::tools::draw_picture::raster::encode_png(8, 4, &small).unwrap();
+        let png = crate::tools::draw::raster::encode_png(8, 4, &small).unwrap();
         std::fs::write(dir.join("small.png"), &png).unwrap();
         let result = run(&ctx, &json!({"file_path": "small.png"})).unwrap();
         assert!(

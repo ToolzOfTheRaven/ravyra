@@ -163,7 +163,7 @@ pub struct ToolCard {
     pub status: ToolStatus,
     pub output: String,
     pub diff: Option<ToolDiff>,
-    /// Inline image for image-attaching tools (view_image, draw_picture view).
+    /// Inline image for image-attaching tools (view_image, draw view).
     /// Boxed: the PNG payload is heavy and most cards carry no image.
     pub image: Option<Box<ToolImage>>,
     pub expanded: bool,

@@ -170,6 +170,10 @@ impl DrawingStore {
                 (canvas.restore_from(rect, data), "backdrop")
             }
             _ => {
+                // Force a flat replacement for this op only; with `settings`
+                // now inherited, leaving these on the canvas would silently
+                // change every following paint.
+                let (blend, opacity) = (canvas.blend, canvas.opacity);
                 canvas.blend = BlendMode::Replace;
                 canvas.opacity = 1.0;
                 let painted = canvas.fill_rect(
@@ -181,6 +185,8 @@ impl DrawingStore {
                     true,
                     1.0,
                 );
+                canvas.blend = blend;
+                canvas.opacity = opacity;
                 (painted, "background")
             }
         };
@@ -262,8 +268,9 @@ impl DrawingStore {
 
     pub(super) fn act_circle(&mut self, params: &Value) -> Result<DrawOutput> {
         let canvas = self.begin_paint(params)?;
-        let x = Self::number_or_fail(params, "x", "circle", None, None)?;
-        let y = Self::number_or_fail(params, "y", "circle", None, None)?;
+        let (x, y) = Self::center_xy(params, "circle")?;
+        let x = x as i32;
+        let y = y as i32;
         // `rx`/`ry` are accepted so circle and ellipse share one parameter
         // surface: reaching for them on a circle should give a shape, not a
         // rollback. Unequal radii make it an oval, which is what was asked.
@@ -286,7 +293,9 @@ impl DrawingStore {
             );
         }
         let color = Self::color_or_fail(canvas, params, "color", None)?;
-        let filled = params["filled"].as_bool().unwrap_or(false);
+        // Filled by default, matching rect/round_rect/polygon: an unqualified
+        // `circle` with a color means a disc, not a thin ring.
+        let filled = params["filled"].as_bool().unwrap_or(true);
         let angle = optional_number(params, "angle", 0.0)?;
         let painted = canvas.draw_ellipse(
             x as f64,
@@ -315,8 +324,9 @@ impl DrawingStore {
 
     pub(super) fn act_ellipse(&mut self, params: &Value) -> Result<DrawOutput> {
         let canvas = self.begin_paint(params)?;
-        let x = Self::number_or_fail(params, "x", "ellipse", None, None)?;
-        let y = Self::number_or_fail(params, "y", "ellipse", None, None)?;
+        let (x, y) = Self::center_xy(params, "ellipse")?;
+        let x = x as i32;
+        let y = y as i32;
         let fallback = match params.get("radius") {
             None => 1.0,
             Some(_) => Self::number_or_fail(params, "radius", "ellipse", Some(1.0), None)? as f64,
@@ -327,7 +337,7 @@ impl DrawingStore {
             anyhow::bail!("ellipse radii rx/ry must be positive");
         }
         let color = Self::color_or_fail(canvas, params, "color", None)?;
-        let filled = params["filled"].as_bool().unwrap_or(false);
+        let filled = params["filled"].as_bool().unwrap_or(true);
         let angle = optional_number(params, "angle", 0.0)?;
         let painted = canvas.draw_ellipse(
             x as f64,

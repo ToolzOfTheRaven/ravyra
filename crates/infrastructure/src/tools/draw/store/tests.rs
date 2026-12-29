@@ -151,7 +151,9 @@ fn pick_reports_exact_and_average_colors() {
 #[test]
 fn needs_new_before_painting() {
     let mut store = store();
-    let error = store.run(&json!({"tool": "draw_picture", "action": "rect", "x": 1, "y": 1, "w": 2, "h": 2, "color": "red"}));
+    let error = store.run(
+        &json!({"tool": "draw", "action": "rect", "x": 1, "y": 1, "w": 2, "h": 2, "color": "red"}),
+    );
     let message = error.unwrap_err().to_string();
     assert!(message.contains("action 'new'"), "{message}");
 }
@@ -179,7 +181,7 @@ fn batch_builds_a_picture_in_one_undo_step() {
     assert!(store.canvas.as_ref().unwrap().get_pixel(16, 16).is_some());
 
     let undone = store.run(&json!({"action": "undo"})).unwrap();
-    assert!(undone.text.contains("undid last edit"));
+    assert!(undone.text.contains("undid 1 edit"));
     assert!(store.undo.is_empty());
 }
 
@@ -861,4 +863,79 @@ fn original_probing_session_geometry() {
         .filter(|p| p[1] > 200 && p[0] < 50)
         .count();
     assert_eq!(green, 32000, "expected 4 rects x 8000px, got {green}");
+}
+
+#[test]
+fn help_action_serves_catalogue_and_single_entry() {
+    let mut store = store();
+    let all = store.run(&json!({"action": "help"})).unwrap();
+    assert!(all.text.contains("gradient"));
+    assert!(all.text.contains("batch"));
+
+    let one = store
+        .run(&json!({"action": "help", "about": "gradient"}))
+        .unwrap();
+    assert!(one.text.contains("gradient"));
+
+    assert!(
+        store
+            .run(&json!({"action": "help", "about": "nope"}))
+            .is_err()
+    );
+}
+
+#[test]
+fn undo_and_redo_honour_the_steps_parameter() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 16, "height": 16}))
+        .unwrap();
+    for color in ["red", "green", "blue"] {
+        store
+            .run(&json!({"action": "rect", "x": 0, "y": 0, "w": 4, "h": 4, "filled": true, "color": color}))
+            .unwrap();
+    }
+    assert_eq!(store.undo.len(), 3);
+
+    let undone = store.run(&json!({"action": "undo", "steps": 2})).unwrap();
+    assert!(undone.text.contains("undid 2 edit(s)"));
+    assert_eq!(store.undo.len(), 1);
+    assert_eq!(store.redo.len(), 2);
+
+    let redone = store.run(&json!({"action": "redo", "steps": 1})).unwrap();
+    assert!(redone.text.contains("redid 1 edit(s)"));
+    assert_eq!(store.redo.len(), 1);
+    assert_eq!(store.undo.len(), 2);
+
+    // Asking for more than the stack holds steps back what exists and says so.
+    let capped = store.run(&json!({"action": "undo", "steps": 5})).unwrap();
+    assert!(capped.text.contains("only 2 available"));
+    assert_eq!(store.undo.len(), 0);
+
+    assert!(store.run(&json!({"action": "undo", "steps": 0})).is_err());
+    assert!(store.run(&json!({"action": "undo", "steps": 1.5})).is_err());
+}
+
+#[test]
+fn view_returns_ascii_preview_for_text_only_models() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32, "background": "#101018"}))
+        .unwrap();
+    store
+        .run(&json!({"action": "circle", "x": 16, "y": 16, "radius": 8, "filled": true, "color": "red"}))
+        .unwrap();
+
+    let text_only = store
+        .run_for_model(&json!({"action": "view"}), false)
+        .unwrap();
+    assert!(text_only.text.contains("ASCII preview"));
+    assert_eq!(text_only.details["mode"], "ascii");
+    assert!(text_only.image.is_none());
+
+    let vision = store
+        .run_for_model(&json!({"action": "view"}), true)
+        .unwrap();
+    assert!(vision.image.is_some());
+    assert_eq!(vision.details["mode"], "png");
 }

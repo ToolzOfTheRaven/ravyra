@@ -1,10 +1,11 @@
-//! Action dispatcher and persistent state for `draw_picture`.
+//! Action dispatcher and persistent state for `draw`.
 //!
 //! One [`DrawingStore`] is owned by `ToolContext` and loaded from
-//! `~/.ravyra/draw-picture-state.json` on first use, so the painting survives
-//! sessions exactly like the original pi extension. Every mutating action is
-//! one undo step; `batch` collapses many actions into a single step so the
-//! model can build a detailed picture in a few tool calls.
+//! `~/.ravyra/draw-state.json` on first use (falling back once to the legacy
+//! `draw-picture-state.json`), so the painting survives sessions exactly like
+//! the original pi extension. Every mutating action is one undo step; `batch`
+//! collapses many actions into a single step so the model can build a detailed
+//! picture in a few tool calls.
 
 use std::path::PathBuf;
 
@@ -43,7 +44,11 @@ const UNDO_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const PREVIEW_COLS: usize = 72;
 const MAX_BATCH_OPS: usize = 500;
 
-const ACTIONS: &[&str] = &[
+/// Every action the dispatcher accepts, in catalogue order.
+///
+/// `pub(crate)` because `help.rs` keeps a per-action reference catalogue that
+/// a test checks stays in sync with this list.
+pub(crate) const ACTIONS: &[&str] = &[
     "new",
     "pixel",
     "pixels",
@@ -86,6 +91,7 @@ const ACTIONS: &[&str] = &[
     "inspect",
     "status",
     "view",
+    "help",
     "save",
     "clear",
     "undo",
@@ -145,6 +151,7 @@ const BATCH_FORBIDDEN: &[&str] = &[
     "status",
     "inspect",
     "palette_show",
+    "help",
 ];
 
 /// Persistent painting studio.
@@ -241,6 +248,16 @@ impl DrawingStore {
     /// Validate and run one action, returning an error result instead of
     /// aborting the agent loop (P3: errors are prompts for the next call).
     pub fn run(&mut self, params: &Value) -> Result<DrawOutput> {
+        self.run_for_model(params, true)
+    }
+
+    /// Run one action with the caller's vision capability, so `view` can return
+    /// an ASCII preview to a model that cannot receive images.
+    pub fn run_for_model(
+        &mut self,
+        params: &Value,
+        model_supports_images: bool,
+    ) -> Result<DrawOutput> {
         let action = params["action"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -265,7 +282,7 @@ impl DrawingStore {
         let before_canvas = self.canvas.as_ref().map(Canvas::clone_with_settings);
         let before_background = self.background;
 
-        match self.dispatch(params) {
+        match self.dispatch(params, model_supports_images) {
             Ok(output) => {
                 if mutating {
                     self.operations += 1;
@@ -293,7 +310,7 @@ impl DrawingStore {
         }
     }
 
-    fn dispatch(&mut self, params: &Value) -> Result<DrawOutput> {
+    fn dispatch(&mut self, params: &Value, model_supports_images: bool) -> Result<DrawOutput> {
         match action_str(params)? {
             "new" => self.act_new(params),
             "pixel" => self.act_pixel(params),
@@ -336,11 +353,12 @@ impl DrawingStore {
             "palette_clear" => self.act_palette_clear(params),
             "inspect" => self.act_inspect(params),
             "status" => self.act_status(),
-            "view" => self.act_view(params),
+            "view" => self.act_view(params, model_supports_images),
+            "help" => self.act_help(params),
             "save" => self.act_save(params),
             "clear" => self.act_clear(),
-            "undo" => self.act_undo(),
-            "redo" => self.act_redo(),
+            "undo" => self.act_undo(params),
+            "redo" => self.act_redo(params),
             "batch" => anyhow::bail!("batch cannot contain another batch"),
             other => anyhow::bail!("unknown action '{other}'"),
         }
@@ -394,8 +412,9 @@ impl DrawingStore {
             }
             if BATCH_FORBIDDEN.contains(&name) {
                 anyhow::bail!(
-                    "batch op {}: '{name}' cannot run inside a batch (batch/undo/redo/view/save/status/inspect/palette_show are not paintable)",
-                    index + 1
+                    "batch op {}: '{name}' cannot run inside a batch ({})",
+                    index + 1,
+                    BATCH_FORBIDDEN.join("/")
                 );
             }
         }
@@ -409,7 +428,7 @@ impl DrawingStore {
         let mut completed = 0usize;
         self.in_batch = true;
         for op in ops {
-            let output = self.dispatch(op).map_err(|error| {
+            let output = self.dispatch(op, true).map_err(|error| {
                 // Restore the pre-batch state on any failure: a batch is one
                 // atomic undo step, never a half-applied picture.
                 self.canvas = before.clone();
@@ -418,8 +437,16 @@ impl DrawingStore {
                 self.undo = before_undo.clone();
                 self.redo = before_redo.clone();
                 self.in_batch = false;
+                // Name the offending op so a 500-op batch does not cost the
+                // model a turn guessing which call failed.
+                let raw = serde_json::to_string(op).unwrap_or_else(|_| "<unprintable>".into());
+                let shown = if raw.len() > 300 {
+                    format!("{}…", &raw[..300])
+                } else {
+                    raw
+                };
                 anyhow!(
-                    "batch rolled back at op {}/{} ({}): {error}",
+                    "batch rolled back at op {}/{} ({}): {error}\nfailing op: {shown}",
                     completed + 1,
                     ops.len(),
                     action_str(op).unwrap_or("?")
@@ -474,25 +501,60 @@ impl DrawingStore {
         })
     }
 
-    /// Apply per-call paint settings, then hand out the canvas.
+    /// Normalize `opacity` (0-1 or 0-100) to 0-1.
+    pub(super) fn normalize_opacity(raw: f64) -> f64 {
+        clamp(if raw > 1.0 { raw / 100.0 } else { raw }, 0.0, 1.0)
+    }
+
+    /// Apply any per-call paint settings, then hand out the canvas.
+    ///
+    /// Parameters omitted from an op inherit the canvas defaults set by
+    /// `settings` instead of resetting them, so `settings` actually governs
+    /// following strokes. A brand-new canvas still starts at normal/1/true.
     pub(super) fn begin_paint(&mut self, params: &Value) -> Result<&mut Canvas> {
-        let blend = BlendMode::parse(params.get("blend"))?;
-        let raw_opacity = optional_number(params, "opacity", 1.0)?;
-        let opacity = clamp(
-            if raw_opacity > 1.0 {
-                raw_opacity / 100.0
-            } else {
-                raw_opacity
-            },
-            0.0,
-            1.0,
-        );
-        let antialias = params["antialias"].as_bool().unwrap_or(true);
+        let blend = match params.get("blend") {
+            Some(value) => Some(BlendMode::parse(Some(value))?),
+            None => None,
+        };
+        let opacity = match params.get("opacity") {
+            Some(_) => Some(Self::normalize_opacity(optional_number(
+                params, "opacity", 1.0,
+            )?)),
+            None => None,
+        };
+        let antialias = params
+            .get("antialias")
+            .map(|value| value.as_bool().unwrap_or(true));
         let canvas = self.ensure_canvas_mut()?;
-        canvas.blend = blend;
-        canvas.opacity = opacity;
-        canvas.antialias = antialias;
+        if let Some(blend) = blend {
+            canvas.blend = blend;
+        }
+        if let Some(opacity) = opacity {
+            canvas.opacity = opacity;
+        }
+        if let Some(antialias) = antialias {
+            canvas.antialias = antialias;
+        }
         Ok(canvas)
+    }
+
+    /// Center coordinates for `circle`/`ellipse`/`arc`/`spray`.
+    ///
+    /// `cx`/`cy` make the anchor explicit; `x`/`y` remain accepted as aliases
+    /// for callers following the older schema.
+    pub(super) fn center_xy(params: &Value, action: &str) -> Result<(f64, f64)> {
+        let read = |primary: &str, alias: &str| -> Result<f64> {
+            let key = if params.get(primary).is_some() {
+                primary
+            } else {
+                alias
+            };
+            let value = coerce_number(&params[key]).ok_or_else(|| {
+                anyhow!("action '{action}' needs '{primary}' (or '{alias}') for its center")
+            })?;
+            Ok(value.round())
+        };
+        Ok((read("cx", "x")?, read("cy", "y")?))
     }
 
     /// Parameter helpers are free functions so they can be called while the
