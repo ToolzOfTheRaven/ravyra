@@ -34,14 +34,23 @@ struct EditOp {
 /// Accepts either a single `old_string`/`new_string` pair or an `edits`
 /// array of `{old_string, new_string, replace_all?}` objects applied in
 /// order against the evolving content.
-pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+///
+/// Takes `&ToolContext`: the read-state guard and its stamp are both
+/// interior-mutable, and the per-path lock serializes same-file edits without
+/// making the whole context exclusive.
+pub fn edit_file(ctx: &ToolContext, call: &Value) -> Result<Value> {
     let path = ctx.resolve_path(call)?;
     let ops = parse_ops(call)?;
+    // Guard and mutation under one lock, so `old_string` is matched against
+    // bytes that cannot change underneath the replacement.
+    ctx.with_path_lock(&path, || edit_under_lock(ctx, &path, ops))
+}
 
+fn edit_under_lock(ctx: &ToolContext, path: &Path, ops: Vec<EditOp>) -> Result<Value> {
     // Read first, then judge the bytes actually on disk: checking the guard
     // before the read would leave a window in which the file changes between
     // the check and the mutation.
-    let mut content = std::fs::read_to_string(&path).map_err(|err| {
+    let mut content = std::fs::read_to_string(path).map_err(|err| {
         anyhow::anyhow!(
             "reading {}: {err} — the file vanished or is unreadable. \
              Re-read it to confirm, or use `write` to (re)create it.{cwd_hint}",
@@ -52,7 +61,7 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
 
     // The old strings are only trustworthy copied from current content — a
     // stale or hallucinated match can land somewhere invisible (P4).
-    match ctx.read_state(&path, content.as_bytes()) {
+    match ctx.read_state(path, content.as_bytes()) {
         ReadState::Unread => anyhow::bail!(
             "{} has not been read this session. Read it first: old_string must be copied verbatim from the read output.",
             path.display()
@@ -88,7 +97,7 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         }
         let matches = content.matches(op.old.as_str()).count();
         if matches == 0 {
-            anyhow::bail!(miss_error(&path, &label, &op.old, &content));
+            anyhow::bail!(miss_error(path, &label, &op.old, &content));
         }
         if matches > 1 && !op.replace_all {
             anyhow::bail!(
@@ -118,14 +127,14 @@ pub fn edit_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         applied += matches;
     }
 
-    atomic_write(&path, content.as_bytes())
+    atomic_write(path, content.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
 
     // The edit just produced these exact bytes, so the model's copy and disk
     // agree again. Without this the stamp keeps the *pre-edit* content and the
     // next edit reports "changed on disk since you read it" about a change the
     // agent itself made — a false alarm on the most common sequence there is.
-    ctx.mark_read(&path, content.as_bytes());
+    ctx.mark_read(path, content.as_bytes());
 
     Ok(json!({
         "ok": true,
@@ -324,7 +333,7 @@ mod tests {
     use crate::tools::test_tool_context;
 
     /// Write `content` into the temp dir and mark it read, so guards pass.
-    fn prep(ctx: &mut ToolContext, dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
+    fn prep(ctx: &ToolContext, dir: &Path, name: &str, content: &str) -> std::path::PathBuf {
         let file = dir.join(name);
         std::fs::write(&file, content).unwrap();
         ctx.mark_read(&file, content.as_bytes());
@@ -336,7 +345,7 @@ mod tests {
     /// while a change on disk after that read is still caught.
     #[test]
     fn paginated_read_stamps_the_whole_file() {
-        let (mut ctx, dir) = test_tool_context();
+        let (ctx, dir) = test_tool_context();
         let content: String = (1..=100).map(|n| format!("line {n}\n")).collect();
         let file = dir.join("big.txt");
         std::fs::write(&file, &content).unwrap();
@@ -348,7 +357,7 @@ mod tests {
         assert!(!shown.contains("line 100"), "the window really was partial");
 
         edit_file(
-            &mut ctx,
+            &ctx,
             &json!({
                 "file_path": "big.txt",
                 "old_string": "line 100",
@@ -369,12 +378,12 @@ mod tests {
     /// somewhere invisible. The guard fails the call closed instead.
     #[test]
     fn edit_after_the_file_changed_on_disk_is_refused() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "d.txt", "original\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "d.txt", "original\n");
         std::fs::write(&file, "rewritten by someone else\n").unwrap();
 
         let err = edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "d.txt", "old_string": "original", "new_string": "mine"}),
         )
         .unwrap_err()
@@ -391,12 +400,12 @@ mod tests {
 
     #[test]
     fn edit_of_an_unread_file_is_refused() {
-        let (mut ctx, dir) = test_tool_context();
+        let (ctx, dir) = test_tool_context();
         let file = dir.join("e.txt");
         std::fs::write(&file, "never read\n").unwrap();
 
         let err = edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "e.txt", "old_string": "never", "new_string": "always"}),
         )
         .unwrap_err()
@@ -416,10 +425,10 @@ mod tests {
 
     #[test]
     fn successful_edit_leaves_no_temp_files_next_to_the_target() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "b.txt", "hello world\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "b.txt", "hello world\n");
         edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "b.txt", "old_string": "hello", "new_string": "bye"}),
         )
         .unwrap();
@@ -435,10 +444,10 @@ mod tests {
 
     #[test]
     fn empty_old_string_is_rejected_with_insert_remedy() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "a.txt", "hello world\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "a.txt", "hello world\n");
         let err = edit_file(
-            &mut ctx,
+            &ctx,
             &json!({
                 "file_path": "a.txt", "old_string": "", "new_string": "x"
             }),
@@ -458,10 +467,10 @@ mod tests {
 
     #[test]
     fn unchanged_edit_is_rejected() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "b.txt", "same\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "b.txt", "same\n");
         let err = edit_file(
-            &mut ctx,
+            &ctx,
             &json!({
                 "file_path": "b.txt", "old_string": "same", "new_string": "same"
             }),
@@ -478,11 +487,11 @@ mod tests {
 
     #[test]
     fn vanished_file_error_offers_reread_remedy() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "c.txt", "gone soon\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "c.txt", "gone soon\n");
         std::fs::remove_file(&file).unwrap();
         let err = edit_file(
-            &mut ctx,
+            &ctx,
             &json!({
                 "file_path": "c.txt", "old_string": "gone", "new_string": "here"
             }),
@@ -571,10 +580,10 @@ mod tests {
     /// The guard fails the call closed and names the tokens it protected.
     #[test]
     fn edit_inside_a_longer_word_fails_with_the_token_names() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "ids.rs", "let concat = 1;\nlet dogs = 2;\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "ids.rs", "let concat = 1;\nlet dogs = 2;\n");
         let err = edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "ids.rs", "old_string": "cat", "new_string": "CAT"}),
         )
         .unwrap_err()
@@ -600,10 +609,10 @@ mod tests {
     /// blanket ban on short strings.
     #[test]
     fn whole_word_anchor_still_edits() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "w.txt", "a cat sits\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "w.txt", "a cat sits\n");
         edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "w.txt", "old_string": "cat", "new_string": "dog"}),
         )
         .unwrap();
@@ -629,16 +638,16 @@ mod tests {
     /// read it" — a false alarm about a change the agent itself had just made.
     #[test]
     fn consecutive_edits_do_not_report_a_false_staleness() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "seq.txt", "one\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "seq.txt", "one\n");
         edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "seq.txt", "old_string": "one", "new_string": "two"}),
         )
         .unwrap();
         // The second edit must pass the guard with no re-read in between.
         edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "seq.txt", "old_string": "two", "new_string": "three"}),
         )
         .unwrap();
@@ -650,16 +659,16 @@ mod tests {
     /// the agent's back still has to be caught.
     #[test]
     fn an_external_change_still_reports_staleness() {
-        let (mut ctx, dir) = test_tool_context();
-        let file = prep(&mut ctx, &dir, "ext.txt", "mine\n");
+        let (ctx, dir) = test_tool_context();
+        let file = prep(&ctx, &dir, "ext.txt", "mine\n");
         edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "ext.txt", "old_string": "mine", "new_string": "ours"}),
         )
         .unwrap();
         std::fs::write(&file, "theirs\n").unwrap();
         let err = edit_file(
-            &mut ctx,
+            &ctx,
             &json!({"file_path": "ext.txt", "old_string": "ours", "new_string": "x"}),
         )
         .unwrap_err()

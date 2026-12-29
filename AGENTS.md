@@ -52,9 +52,10 @@ so in the PR.
 plain text — a fenced JSON block tagged `tool`. `llm.rs` extracts every one,
 `agent/` strips them from visible text, results come back as `role: "user"` prefixed
 `TOOL_RESULT:`. Independent calls run concurrently through `tools::fanout`
-(whitelist: `read`, `seek`, `view_image`), but results are always pushed back **in
-issue order** — an out-of-order set makes the model lose the thread. A failed
-tool becomes `{"ok": false, "error": "..."}`; the loop never aborts on one.
+(whitelist: `read`, `seek`, `view_image`, `write`, `edit` — the last two only
+across *different* paths), but results are always pushed back **in issue order**
+— an out-of-order set makes the model lose the thread. A failed tool becomes
+`{"ok": false, "error": "..."}`; the loop never aborts on one.
 
 Adding a tool: implementation in `crates/infrastructure/src/tools/<name>.rs` +
 a `dispatch` arm + an entry in `tool_schemas` + a `prompt.rs` rule if the behavior
