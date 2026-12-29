@@ -23,12 +23,22 @@ use std::path::Path;
 use super::{ReadState, ToolContext, atomic_write};
 
 /// Create or overwrite a file with full content.
-pub fn write_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
+///
+/// Takes `&ToolContext`, not `&mut`: every method it calls borrows, and the
+/// per-path lock is interior-mutable. That is what lets `write` join a batch
+/// instead of forcing the whole turn to run alone.
+pub fn write_file(ctx: &ToolContext, call: &Value) -> Result<Value> {
     let path = ctx.resolve_path(call)?;
     let content = call["content"]
         .as_str()
         .context("write missing 'content'")?;
+    // Guard and mutation under one lock: judging the bytes and replacing them
+    // has to be a single indivisible step, or the verdict can go stale between
+    // the check and the write.
+    ctx.with_path_lock(&path, || write_under_lock(ctx, &path, content))
+}
 
+fn write_under_lock(ctx: &ToolContext, path: &Path, content: &str) -> Result<Value> {
     if content.contains('\0') {
         bail!(
             "content contains NUL bytes — `write` stores text only. Use the bash tool for \
@@ -45,7 +55,7 @@ pub fn write_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     // in which the file changes between the check and the mutation.
     let existed = path.exists();
     let on_disk = if existed {
-        Some(std::fs::read(&path).map_err(|err| {
+        Some(std::fs::read(path).map_err(|err| {
             anyhow::anyhow!(
                 "reading {}: {err} — the file vanished or is unreadable. \
                  Check it with bash (`ls -l {}`), or remove it and `write` again.",
@@ -58,7 +68,7 @@ pub fn write_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     };
 
     if let Some(current) = on_disk.as_deref() {
-        match ctx.read_state(&path, current) {
+        match ctx.read_state(path, current) {
             ReadState::Unread => bail!(
                 "{} already exists and has not been read this session. Read it first before \
                  overwriting it.",
@@ -83,13 +93,13 @@ pub fn write_file(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         }));
     }
 
-    let created_dirs = ensure_parent_dir(&path)?;
-    atomic_write(&path, content.as_bytes())
+    let created_dirs = ensure_parent_dir(path)?;
+    atomic_write(path, content.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
 
     // The agent just emitted the full content — treat it as read so a follow-up
     // write/edit needs no extra read round-trip (P8: cheapest next action).
-    ctx.mark_read(&path, content.as_bytes());
+    ctx.mark_read(path, content.as_bytes());
 
     Ok(json!({
         "ok": true,
@@ -119,6 +129,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::settings::Settings;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -158,8 +169,8 @@ mod tests {
 
     #[test]
     fn creates_new_file_with_parent_dirs_and_receipt() {
-        let (mut ctx, dir) = ctx();
-        let out = write_file(&mut ctx, &call("a/b/c.txt", "hello\nworld\n")).unwrap();
+        let (ctx, dir) = ctx();
+        let out = write_file(&ctx, &call("a/b/c.txt", "hello\nworld\n")).unwrap();
         assert_eq!(out["created"], true);
         assert_eq!(out["created_dirs"], true);
         assert_eq!(out["written_bytes"], 12);
@@ -173,12 +184,12 @@ mod tests {
 
     #[test]
     fn identical_content_is_a_no_op() {
-        let (mut ctx, dir) = ctx();
+        let (ctx, dir) = ctx();
         let file = dir.join("same.txt");
         std::fs::write(&file, "unchanged me\n").unwrap();
         ctx.mark_read(&file, b"unchanged me\n");
 
-        let out = write_file(&mut ctx, &call("same.txt", "unchanged me\n")).unwrap();
+        let out = write_file(&ctx, &call("same.txt", "unchanged me\n")).unwrap();
         assert_eq!(out["unchanged"], true);
         assert!(out.get("created").is_none());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "unchanged me\n");
@@ -187,8 +198,8 @@ mod tests {
 
     #[test]
     fn nul_content_fails_with_bash_remedy() {
-        let (mut ctx, dir) = ctx();
-        let err = write_file(&mut ctx, &call("bin.dat", "a\u{0}b")).unwrap_err();
+        let (ctx, dir) = ctx();
+        let err = write_file(&ctx, &call("bin.dat", "a\u{0}b")).unwrap_err();
         assert!(
             err.to_string().contains("base64"),
             "error lacks remedy: {err}"
@@ -199,9 +210,9 @@ mod tests {
 
     #[test]
     fn overwrite_without_read_fails_closed() {
-        let (mut ctx, dir) = ctx();
+        let (ctx, dir) = ctx();
         std::fs::write(dir.join("guard.txt"), "old").unwrap();
-        let err = write_file(&mut ctx, &call("guard.txt", "new")).unwrap_err();
+        let err = write_file(&ctx, &call("guard.txt", "new")).unwrap_err();
         assert!(
             err.to_string().contains("Read it first"),
             "error lacks remedy: {err}"
@@ -215,11 +226,11 @@ mod tests {
 
     #[test]
     fn overwrite_after_read_marks_not_created_and_leaves_no_temp_files() {
-        let (mut ctx, dir) = ctx();
+        let (ctx, dir) = ctx();
         std::fs::write(dir.join("g.txt"), "old").unwrap();
         ctx.mark_read(&dir.join("g.txt"), b"old");
 
-        let out = write_file(&mut ctx, &call("g.txt", "new content\n")).unwrap();
+        let out = write_file(&ctx, &call("g.txt", "new content\n")).unwrap();
         assert_eq!(out["created"], false);
         assert_eq!(
             std::fs::read_to_string(dir.join("g.txt")).unwrap(),
@@ -243,12 +254,12 @@ mod tests {
     /// silently discard someone else's work. It must fail closed instead.
     #[test]
     fn overwrite_after_the_file_changed_on_disk_is_refused() {
-        let (mut ctx, dir) = ctx();
+        let (ctx, dir) = ctx();
         std::fs::write(dir.join("stale.txt"), "mine").unwrap();
         ctx.mark_read(&dir.join("stale.txt"), b"mine");
         std::fs::write(dir.join("stale.txt"), "theirs").unwrap();
 
-        let err = write_file(&mut ctx, &call("stale.txt", "clobbered"))
+        let err = write_file(&ctx, &call("stale.txt", "clobbered"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("changed on disk"), "names the problem: {err}");
@@ -263,9 +274,55 @@ mod tests {
 
     #[test]
     fn write_marks_file_read_for_follow_up_edits() {
-        let (mut ctx, dir) = ctx();
-        write_file(&mut ctx, &call("fresh.txt", "line\n")).unwrap();
+        let (ctx, dir) = ctx();
+        write_file(&ctx, &call("fresh.txt", "line\n")).unwrap();
         assert!(ctx.has_read(&dir.join("fresh.txt")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The lock is **per path** — that is the whole reason a batch of writes to
+    /// different files can run at once instead of queueing behind one another.
+    ///
+    /// Asserted on lock identity rather than by racing two threads, because the
+    /// identity *is* the invariant: two distinct locks means two calls cannot
+    /// possibly contend, whatever the scheduler does. A racing test would only
+    /// show that two threads happened to overlap once.
+    #[test]
+    fn each_path_gets_its_own_lock() {
+        let (ctx, dir) = ctx();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+
+        let a_first = ctx.lock_for(&a);
+        let a_again = ctx.lock_for(&a);
+        let b_lock = ctx.lock_for(&b);
+
+        assert!(Arc::ptr_eq(&a_first, &a_again), "one path, one lock");
+        assert!(
+            !Arc::ptr_eq(&a_first, &b_lock),
+            "two paths must not share a lock"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Two writes to different files both land, and the second is not held up by
+    /// the first having taken a lock. `edit` behaves the same way, so the pair is
+    /// what a multi-file refactor actually exercises.
+    #[test]
+    fn writes_to_different_files_do_not_contend() {
+        let (ctx, dir) = ctx();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "old a").unwrap();
+        std::fs::write(&b, "old b").unwrap();
+        ctx.mark_read(&a, b"old a");
+        ctx.mark_read(&b, b"old b");
+
+        let left = write_file(&ctx, &call("a.txt", "new a\n"));
+        let right = write_file(&ctx, &call("b.txt", "new b\n"));
+        assert!(left.is_ok() && right.is_ok(), "{left:?} {right:?}");
+        assert_eq!(std::fs::read_to_string(a).unwrap(), "new a\n");
+        assert_eq!(std::fs::read_to_string(b).unwrap(), "new b\n");
         std::fs::remove_dir_all(dir).ok();
     }
 }
