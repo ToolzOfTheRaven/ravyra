@@ -1000,6 +1000,5 @@ fn output_cap(estimated_prompt_tokens: usize, policy: &CompactionPolicy) -> Opti
     (room >= MIN_REPLY_HEADROOM).then_some(room)
 }
 
-
 #[cfg(test)]
 mod tests;

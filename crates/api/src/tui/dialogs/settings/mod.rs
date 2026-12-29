@@ -1057,6 +1057,5 @@ fn char_byte_offset(s: &str, idx: usize) -> usize {
     s.char_indices().nth(idx).map_or(s.len(), |(i, _)| i)
 }
 
-
 #[cfg(test)]
 mod tests;
