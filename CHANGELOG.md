@@ -45,6 +45,31 @@ All notable changes to ravyra. The format follows
 - **Schema honesty.** The duplicate `smooth` entry is gone, the `filled`
   defaults say what they mean, and the action count in the docs matches the
   dispatcher.
+- **A glob that selects nothing no longer reads as "no matches."** Those are
+  different facts, and reporting them alike is how a wrong pattern becomes a
+  confident wrong conclusion about the code. `seek` now says how many files it
+  walked and names the likely cause: a `*` that cannot cross a segment gets the
+  `**/` form suggested, a brace list says it is not expanded here (prefixing
+  `**/` would fix nothing), and an already-crossing pattern gets no suggestion.
+- **`read` and `edit` echo the path they touched.** `write` and `view_image`
+  already returned the resolved absolute path; these two returned only content.
+  A `bash cd` persists, so a relative path can resolve somewhere the caller did
+  not mean — and a receipt that names the file turns that from a silent wrong
+  file into a visible one. The fail-closed escape check is unchanged.
+- **`seek grep` reports `files_passed_filter` next to `files_scanned`.** A
+  widening scope was inferable only from a clock; it is now in the receipt.
+- **`internet` reports `elapsed_ms` on all three actions.** `seek` always did;
+  the network tools reported nothing, which left Tor latency invisible and
+  therefore unoptimizable. Timed once in `run_internet` rather than per handler,
+  so fetch and download cannot drift apart.
+- **`draw` rejects an op that cannot paint a pixel.** `opacity: 0` skips every
+  pixel in `composite_at`, so the op consumed a slot, counted toward `batch`'s
+  500, and reported success while the picture stayed exactly as it was.
+- **The batching instruction names which tools actually overlap.** "They all
+  run" read as concurrency for every tool. `read`, `seek`, `view_image`,
+  `write` and `edit` do run concurrently; `bash`, `draw` and `internet` always
+  run alone, and the line now says so and points at `run_in_background` for
+  real wall-clock concurrency.
 
 ## [0.3.2] — 2026-12-28
 

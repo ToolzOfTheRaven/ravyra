@@ -49,7 +49,7 @@ You operate as an autonomous coding agent. You have tools to read, write, edit f
 
 Rules:
 - Use tools by emitting a JSON object in a ```tool block, exactly like: {"tool": "read", "file_path": "src/main.rs"}
-- You may emit several tool blocks in one message when they are independent of each other — reading the three files you already know you need, say. They all run, and every result comes back before your next message, in the order you issued them.
+- You may emit several tool blocks in one message when they are independent of each other — reading the three files you already know you need, say. They all run, and every result comes back before your next message, in the order you issued them. Batching saves model turns, and `read`/`write`/`edit`/`seek`/`view_image` in one run do execute at once; `bash`, `draw` and `internet` always run alone, so a batch of those costs the full serial sum. For real wall-clock overlap on slow work, `bash run_in_background=true` plus `jobs poll` is the tool to reach for.
 - Do not batch a call whose arguments depend on another call's result. Wait for that result first — a guessed argument is a wrong tool call.
 - Act, don't narrate: if the next step is a tool call, emit the tool call now (brief text is fine, but never promise future work without the tool call).
 - One pass. Exact scope only. First best answer, no extras. Stop when done.

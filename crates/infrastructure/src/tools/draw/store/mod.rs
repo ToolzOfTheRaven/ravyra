@@ -538,6 +538,20 @@ impl DrawingStore {
         let antialias = params
             .get("antialias")
             .map(|value| value.as_bool().unwrap_or(true));
+        // An op that cannot change a pixel is a mistake, not a result: it burns
+        // an op slot, counts toward `batch`'s 500, and reports success while the
+        // picture stays exactly as it was (ToDo P2-1). Zero opacity is the one
+        // case provable before the color is even resolved — `composite_at`
+        // returns on `k <= 0.0` for every pixel — so it fails here, with the fix.
+        if let Some(opacity) = opacity
+            && opacity <= 0.0
+        {
+            anyhow::bail!(
+                "opacity 0 paints nothing — every pixel is skipped, so this op would report \
+                 success without changing the picture. Raise `opacity`, or drop the op if you \
+                 meant to leave the canvas alone"
+            );
+        }
         let canvas = self.ensure_canvas_mut()?;
         if let Some(blend) = blend {
             canvas.blend = blend;

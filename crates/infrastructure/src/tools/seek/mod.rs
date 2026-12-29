@@ -309,6 +309,10 @@ fn grep(ctx: &ToolContext, call: &Value, started: Instant) -> Result<Value> {
         "files_matched": files.len(),
         "hits_matched": total_hits,
         "files_scanned": scanned,
+        // Over-scan is the cost nobody sees: `files_scanned` is everything
+        // walked, this is what the glob let through. Reporting both makes a
+        // widening scope visible instead of silent (ToDo P1-1).
+        "files_passed_filter": filter_passed,
         "result": body,
     }))
 }
@@ -1145,10 +1149,14 @@ fn render_grep(
     ));
     if files.is_empty() {
         match &request.glob {
+            // A glob that selected nothing is a *different* fact from "no matches",
+            // and reporting them alike is how a wrong pattern turns into a confident
+            // wrong conclusion about the code (ToDo P1-2). Name the count that did
+            // exist, and the spelling that would have reached it.
             Some(glob) if filter_passed == 0 => out.push_str(&format!(
-                "\nNo file matched the glob '{glob}', so the query never ran against anything. \
-                 '*' stays within one path segment and '**' crosses them — drop the glob, or \
-                 find the real paths with action=files."
+                "\nThe glob '{glob}' matched 0 of the {scanned} file(s) walked, so the query \
+                 never ran against anything — this is not 'no matches'.{}",
+                glob_remedy(glob)
             )),
             _ => out.push_str(
                 "\nNo matches. Try: fewer terms, a shorter substring, or hidden=true for dotfiles.",
@@ -1247,6 +1255,27 @@ fn render_grep(
         ));
     }
     out
+}
+
+/// The remedy clause for a glob that selected no file at all.
+///
+/// Three distinct mistakes look identical from the inside — a `*` that cannot
+/// cross a segment, a brace list this tool does not expand, and a path that is
+/// simply wrong. Each gets its own fix, because "try a different glob" is not one.
+fn glob_remedy(glob: &str) -> String {
+    if glob.contains('{') {
+        return " Brace lists like '{a,b}.rs' are not expanded here — pass one glob per call, \
+                or drop it and find the real paths with action=files."
+            .to_string();
+    }
+    if glob.starts_with("**/") || glob.contains("**") {
+        return " '*' stays within one path segment; use action=files to find the real paths."
+            .to_string();
+    }
+    format!(
+        " '*' stays within one path segment — did you mean '**/{glob}'? Otherwise use \
+         action=files to find the real paths."
+    )
 }
 
 /// Keep one rendered line short: a 4000-character minified line is not information.
