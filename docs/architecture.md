@@ -189,8 +189,9 @@ tools/mod.rs  dispatch() match, ToolContext, tool_schemas(), gutter and
               truncation helpers, the remember tool
               read write edit bash jobs seek view_image context
               internet/ draw/
-tools/fanout.rs  PARALLEL_SAFE, MAX_BATCH, is_parallel_safe — the single
-                 definition of what may run concurrently
+tools/fanout.rs  PARALLEL_SAFE, MAX_BATCH, is_parallel_safe, plan — the
+                 single definition of what may run concurrently, and of what
+                 splits a batch (working directory, persistent state, same file)
 
 ── TUI [api] ─────────────────────────────────────────────────────────────────
 tui/mod.rs        run_tui(): panic hook → setup → onboarding → loop → restore
@@ -247,10 +248,18 @@ Read this before changing `agent/` or `llm.rs`.
   through `tools::fanout`; results are always pushed back **in issue order**,
   because an out-of-order result set makes the model lose the thread, which costs
   more than the parallelism saves.
-- `fanout::PARALLEL_SAFE` is the whitelist (`read`, `seek`, `view_image`) — tools
-  that take `&ToolContext` and touch no persistent session state. `bash` is
-  excluded on purpose: it owns the session's working directory, so two of them
-  racing would make `pwd` a lie. A mixed batch is *split*, not guessed at.
+- `fanout::PARALLEL_SAFE` is the whitelist (`read`, `seek`, `view_image`,
+  `write`, `edit`) — tools that take `&ToolContext` and touch no persistent
+  session state. `bash` is excluded on purpose: it owns the session's working
+  directory, so two of them racing would make `pwd` a lie. A mixed batch is
+  *split*, not guessed at.
+- **`write` and `edit` fan out only across *different* paths.** Two calls naming
+  one file are split into separate runs (`Alone::SameFile`), because the second
+  one's `old_string` is judged against bytes the first one changed. `plan` splits
+  on a shallow path normalization; `ToolContext::with_path_lock` then serializes
+  any that reach the same canonical file anyway. The lock is the guarantee and
+  the split is the optimization — spellings the split misses cost latency, not
+  correctness.
 - `fanout::MAX_BATCH = 8` caps one turn. Overflow is dropped with a note rather
   than executed, so a model emitting fifty blocks costs one turn, not fifty.
 - **There is no dependency DAG, and that is a measurement, not an oversight.** A

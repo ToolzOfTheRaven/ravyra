@@ -718,10 +718,14 @@ impl Worker {
                 // KNOWN TRADE-OFF: a group's work finishes before its `ToolStart`
                 // events fire, so a batch reports as a burst rather than a trickle
                 // and the UI goes quiet while it runs. Left alone deliberately —
-                // only `read` and `view_image` can be in a group, so the quiet
-                // window is sub-second, and hoisting the announcement above
-                // `run_safe` would move the cancel check ahead of calls that may
-                // never run. That trades a cosmetic pause for wrong Esc semantics.
+                // hoisting the announcement above `run_safe` would move the cancel
+                // check ahead of calls that may never run, which trades a cosmetic
+                // pause for wrong Esc semantics.
+                //
+                // Mutations can be in a group now, so the quiet window is no longer
+                // guaranteed sub-second: a batch of writes to different files runs
+                // as one burst. Still the right trade — an Esc landing mid-batch
+                // stops at the next clean boundary either way.
                 let concurrent = group.concurrent();
                 let mut answered = if concurrent {
                     fanout::run_safe(&self.tools, &group_calls)

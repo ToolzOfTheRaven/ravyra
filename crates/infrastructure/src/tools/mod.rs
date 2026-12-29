@@ -119,6 +119,11 @@ pub struct ToolContext {
     /// Canonicalized path -> what the last successful `read` saw, so a
     /// mutation can tell "never read" from "read, but stale".
     reads: std::sync::RwLock<HashMap<PathBuf, ReadStamp>>,
+    /// One lock per mutated path, so two calls cannot interleave a
+    /// check-then-write on the same file. Distinct paths take distinct locks
+    /// and never contend — which is what lets a batch of writes to different
+    /// files run at once.
+    mutation_locks: std::sync::Mutex<HashMap<PathBuf, Arc<PathLock>>>,
     /// Persistent working directory for `bash` (paper §4.4/§5.4: session-
     /// persistent state the model can verify with one `pwd`).
     pub cwd: PathBuf,
@@ -149,6 +154,7 @@ impl ToolContext {
         Self {
             config,
             reads: std::sync::RwLock::new(HashMap::new()),
+            mutation_locks: std::sync::Mutex::new(HashMap::new()),
             cwd,
             jobs: std::collections::HashMap::new(),
             next_job_id: 1,
@@ -327,6 +333,51 @@ impl ToolContext {
         }
     }
 
+    /// Run `f` holding the lock for `path`.
+    ///
+    /// The lock covers the whole check-then-write sequence — read the bytes,
+    /// judge them against [`ToolContext::read_state`], mutate, re-stamp — not
+    /// just the write. Locking only the write would leave the guard's own
+    /// verdict open to a file changing underneath it, which is the exact window
+    /// the read-before-mutate rule exists to close.
+    ///
+    /// `plan` in `fanout` already splits same-path calls into separate runs, so
+    /// this rarely blocks. It stays because a scheduler is a convention and a
+    /// lock is a guarantee: a wrong caller should serialize, not corrupt.
+    ///
+    /// **Not re-entrant, and never call it from inside itself.** `std::sync::Mutex`
+    /// does not track owners, so taking a path's lock and then calling anything
+    /// that takes it again parks the thread forever — and a parked test thread
+    /// takes the whole binary down with it. That is why `write_file` and
+    /// `edit_file` take the lock once at the top and delegate to a private
+    /// `*_under_lock` helper: the lock is entered exactly one way, from outside.
+    pub fn with_path_lock<T>(&self, path: &Path, f: impl FnOnce() -> T) -> T {
+        let lock = self.lock_for(path);
+        // A poisoned lock must not wedge the session: the *previous* holder
+        // panicked, and the mutex still guards a consistent `()`.
+        let _guard = lock
+            .mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
+    }
+
+    /// The shared lock for one canonical path, created on first use.
+    ///
+    /// Entries are never evicted. Eviction would have to prove no lease is
+    /// outstanding before dropping a lock, and a dropped lock is two holders —
+    /// a session's worth of touched paths is far cheaper than that risk.
+    fn lock_for(&self, path: &Path) -> Arc<PathLock> {
+        let mut locks = self
+            .mutation_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(canonical_or_self(path))
+            .or_insert_with(|| Arc::new(PathLock::new()))
+            .clone()
+    }
+
     /// Terminate every background job this session started (Review 2.1).
     ///
     /// Without this the children outlive the harness: `WorkerCommand::Shutdown`
@@ -424,6 +475,20 @@ impl ReadStamp {
         Self {
             len: content.len() as u64,
             fingerprint: ravyra_domain::turn::fingerprint(content),
+        }
+    }
+}
+
+/// The mutex behind one path, kept behind an `Arc` so the map can hand out the
+/// same lock to every caller naming that path while the map itself stays free.
+struct PathLock {
+    mutex: std::sync::Mutex<()>,
+}
+
+impl PathLock {
+    fn new() -> Self {
+        Self {
+            mutex: std::sync::Mutex::new(()),
         }
     }
 }
@@ -681,6 +746,11 @@ pub async fn dispatch_shared(ctx: &ToolContext, call: &Value) -> Option<Result<V
         "read" => Some(read::read_file(ctx, call)),
         "seek" => Some(seek::run(ctx, call)),
         "view_image" => Some(view_image::run(ctx, call)),
+        // Mutations join the run too, under `plan`'s different-paths rule and
+        // `with_path_lock`'s guarantee. Both take `&ToolContext` — neither ever
+        // needed the `&mut` `dispatch` hands down.
+        "write" => Some(write::write_file(ctx, call)),
+        "edit" => Some(edit::edit_file(ctx, call)),
         _ => None,
     }
 }
