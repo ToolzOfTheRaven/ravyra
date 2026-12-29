@@ -156,8 +156,15 @@ pub struct App {
     stream_weighted: u64,
     /// Working directory shown in the status bar.
     workdir: PathBuf,
-    /// Git branch of the workdir, refreshed at turn start.
+    /// Git branch of the workdir, re-read on a throttle.
+    ///
+    /// Not a turn-start-only value: the branch moves outside the TUI — a rename
+    /// in another terminal, a checkout from a script, a tool call made here — and
+    /// none of those announce themselves. `git::refresh_git_branch` owns the
+    /// cadence, so the bar cannot freeze on a branch that no longer exists.
     git_branch: Option<String>,
+    /// When `git_branch` was last read, for the refresh throttle.
+    git_branch_checked: Instant,
     /// Journal and memory sizes for the side panel's Recall section.
     ///
     /// Cached and refreshed at turn start, not read per frame: the panel redraws
