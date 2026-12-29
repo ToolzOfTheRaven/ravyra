@@ -182,7 +182,7 @@ impl LoopGuard {
 fn loop_guard_exempt(call: &Value) -> bool {
     match call["tool"].as_str() {
         Some("jobs") => true,
-        Some("draw_picture") => call["action"].as_str() == Some("view"),
+        Some("draw") => call["action"].as_str() == Some("view"),
         _ => false,
     }
 }
@@ -458,7 +458,7 @@ mod tests {
     fn loop_guard_exempts_polling_and_canvas_view() {
         let mut guard = LoopGuard::default();
         let jobs = json!({"tool": "jobs", "action": "poll", "id": "job-1"});
-        let view = json!({"tool": "draw_picture", "action": "view"});
+        let view = json!({"tool": "draw", "action": "view"});
         for _ in 0..20 {
             assert_eq!(guard.check(&jobs, &fixed_result()), LoopVerdict::Ok);
             assert_eq!(guard.check(&view, &fixed_result()), LoopVerdict::Ok);

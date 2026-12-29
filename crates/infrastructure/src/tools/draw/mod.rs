@@ -1,12 +1,14 @@
-//! The `draw_picture` tool: a persistent raster studio the model can paint op by op.
+//! The `draw` tool: a persistent raster studio the model can paint op by op.
 //!
-//! This is a Rust port of Ravyra's pi-agent `draw_picture` extension. The raster
-//! engine lives in [`raster`], colors/palettes/font in [`color`], and the
-//! 37-action dispatcher plus undo/persistence in [`store`]. One canvas is kept
-//! per Ravyra home directory and survives restarts; `batch` is the intended way
-//! to build a detailed picture in a handful of tool calls.
+//! This is a Rust port of Ravyra's pi-agent `draw_picture` extension. The
+//! raster engine lives in [`raster`], colors/palettes/font in [`color`], the
+//! action reference in [`help`], and the dispatcher plus undo/persistence in
+//! [`store`]. One canvas is kept per Ravyra home directory and survives
+//! restarts; `batch` is the intended way to build a detailed picture in a
+//! handful of tool calls.
 
 pub mod color;
+pub mod help;
 pub mod raster;
 pub mod store;
 
@@ -18,7 +20,9 @@ use super::ToolContext;
 use store::DrawingStore;
 
 /// State file inside `Config::home` (not the pi-agent location).
-const STATE_FILE: &str = "draw-picture-state.json";
+const STATE_FILE: &str = "draw-state.json";
+/// Name used before the tool was renamed; loaded once so old canvases survive.
+const LEGACY_STATE_FILE: &str = "draw-picture-state.json";
 
 /// Artist's fundamentals appended to the tool description.
 ///
@@ -37,7 +41,8 @@ Animals: egg ribcage + box/sphere pelvis + tube neck, then refine. Anchor with t
 Plants: one master axis curve first, then grow branches along it. Plants are asymmetrical - never mirror them. Leaves alternate along the stem, grouped in clusters of 3 and overlapping so they read as masses. Vary line weight: thick stems to thin tips. Bark is short vertical broken lines. Darker and denser behind, lighter and sparser in front.
 `symmetry` is for machines only. Faces, animals and plants are not mirror-symmetric - mirroring them is the fastest way to make a picture look fake.";
 
-/// Lazily load the drawing studio and run one draw action.
+/// Load the drawing studio, migrating a legacy state file on first use, and
+/// run one draw action.
 ///
 /// The returned object follows Ravyra's tool-result contract: `output` holds the
 /// model-visible text, `details` holds compact structured facts, and `image`
@@ -47,16 +52,17 @@ Plants: one master axis curve first, then grow branches along it. Plants are asy
 pub fn run(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     if ctx.drawing.is_none() {
         let path = ctx.config.home.join(STATE_FILE);
-        ctx.drawing = Some(
-            DrawingStore::load(path.clone(), ctx.config.workdir.clone())
-                .unwrap_or_else(|| DrawingStore::new(path, ctx.config.workdir.clone())),
-        );
+        let legacy = ctx.config.home.join(LEGACY_STATE_FILE);
+        let store = DrawingStore::load(path.clone(), ctx.config.workdir.clone())
+            .or_else(|| DrawingStore::load(legacy, ctx.config.workdir.clone()))
+            .unwrap_or_else(|| DrawingStore::new(path, ctx.config.workdir.clone()));
+        ctx.drawing = Some(store);
     }
     let store = ctx
         .drawing
         .as_mut()
         .expect("drawing store initialized above");
-    let out = store.run(call)?;
+    let out = store.run_for_model(call, ctx.config.model_supports_images)?;
 
     let mut result = json!({
         "ok": true,
@@ -81,8 +87,11 @@ pub fn run(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
 /// guide tells the model what to do, when not to do it, and how to recover,
 /// with `batch` presented as the default path to a detailed image.
 ///
-/// Parameters are inserted one at a time instead of through one giant `json!`
-/// literal: a 40-key nested macro blows serde_json's default recursion limit.
+/// Parameter entries are terse on purpose and `help` carries the exact
+/// per-action reference: the always-present schema has to fit every turn, while
+/// `help` is called only for the action the model is about to use. Parameters
+/// are inserted one at a time instead of through one giant `json!` literal: a
+/// 40-key nested macro blows serde_json's default recursion limit.
 pub fn schema() -> Value {
     let mut parameters = Map::new();
     let mut add = |key: &str, description: &str| {
@@ -91,19 +100,23 @@ pub fn schema() -> Value {
 
     add(
         "action",
-        "string, required — one of: new, pixel, pixels, rect, erase, round_rect, line, polyline, curve, arc, circle, ellipse, polygon, fill, gradient, dither, noise, spray, sprite, text, outline, shadow, blur, adjust, copy, flip, rotate, replace, symmetry, resize, crop, import, pick, vignette, settings, palette, palette_preset, palette_show, palette_clear, inspect, status, view, save, clear, undo, redo, batch. Start with new; view to inspect; save to write a PNG. Shapes have no ids and cannot be deleted — use `erase` to restore a region to the backdrop instead of repainting over a mistake. The backdrop is the canvas as it stood before the current layer of paint (a fresh fill, or any full-canvas opaque paint such as a sky gradient), so `erase` puts back what was actually there rather than one flat color.",
+        &format!(
+            "string, required — one of: {}. Start with new; build detail in a few large batch calls; view to inspect; save to write a PNG. Call help with about=<action> for exact parameters, anchors and examples.",
+            store::ACTIONS.join(", ")
+        ),
     );
+    add("about", "string, for help — action name to look up");
     add(
         "ops",
-        "array, for batch — full draw-action objects, e.g. [{\"action\":\"rect\",...}]; max 500; cannot contain batch/undo/redo/view/save/status/inspect/palette_show. A failing op rolls the whole batch back.",
+        "array, for batch — up to 500 draw-action objects; atomic, one undo step",
     );
     add(
         "width",
-        "integer 8-1024, for new — canvas width; choose from the subject (256-512 scene, up to 1024 detailed)",
+        "integer 8-1024, for new/resize — canvas width; choose from the subject (256-512 scene, up to 1024 detailed)",
     );
     add(
         "height",
-        "integer 8-1024, for new — canvas height; any aspect ratio",
+        "integer 8-1024, for new/resize — canvas height; any aspect ratio",
     );
     add(
         "background",
@@ -111,63 +124,62 @@ pub fn schema() -> Value {
     );
     add(
         "x",
-        "number — ANCHOR POINT, and it differs per op: rect/round_rect/text/sprite/pixel = top-LEFT corner; circle/ellipse = CENTER; gradient/noise/dither/blur/outline/inspect/vignette = region origin (top-left); spray = brush CENTER; shadow = horizontal offset only",
+        "number — coordinate: top-left for rect/text/sprite/pixels/fill, CENTER for circle/ellipse/arc/spray (prefer cx/cy there), offset for shadow, region origin for effects; see help",
     );
     add(
         "y",
-        "number — ANCHOR POINT (grows down); same per-op meaning as x: top-left for rect/text/sprite, CENTER for circle/ellipse, region origin for the region actions, vertical offset for shadow",
+        "number — coordinate (grows down); same per-op meaning as x; see help",
     );
-    add("x2", "number, for line — end x; for copy — destination x");
-    add("y2", "number, for line — end y; for copy — destination y");
+    add(
+        "cx",
+        "number — CENTER x for circle/ellipse/arc/spray; alias for x on those actions",
+    );
+    add(
+        "cy",
+        "number — CENTER y for circle/ellipse/arc/spray; alias for y on those actions",
+    );
+    add("x2", "number — end x for line; destination x for copy");
+    add("y2", "number — end y for line; destination y for copy");
     add(
         "w",
-        "number — region width for rect and the region actions; defaults to the remaining canvas width",
+        "number — region width; defaults to the remaining canvas width",
     );
     add(
         "h",
         "number — region height; defaults to the remaining canvas height",
     );
-    add(
-        "rx",
-        "number, for circle/ellipse — horizontal radius; on circle it defaults to radius, and rx != ry makes an oval",
-    );
-    add(
-        "ry",
-        "number, for circle/ellipse — vertical radius; on circle it defaults to radius",
-    );
+    add("rx", "number — horizontal radius for circle/ellipse");
+    add("ry", "number — vertical radius for circle/ellipse");
     add(
         "radius",
-        "number >= 1, for circle (required) / ellipse (defaults rx and ry); for spray: brush radius (default 8); for blur: softness fallback",
+        "number >= 1 — circle/arc radius; brush radius for spray (default 8); blur softness fallback",
     );
     add(
         "angle",
-        "number degrees — ellipse rotation; gradient linear direction; rotate arbitrary rotation",
+        "number degrees — ellipse rotation; gradient direction; rotate arbitrary angle",
     );
     add(
         "color",
-        "string — paint color: hex, name, or palette key. Required by rect/circle/line/polygon/gradient/dither/noise/spray/text/sprite. gradient also accepts `from` as an alias.",
+        "string — paint color: hex (#rgb/#rrggbb/#rrggbbaa), name, or palette key",
     );
     add(
         "color2",
-        "string — second color: gradient end / replace destination, outline/shadow target. gradient also accepts `to` as an alias. Optional for dither (defaults to the background).",
+        "string — second color: gradient end, replace destination, outline/shadow target, dither second color",
     );
     add(
         "direction",
-        "string, for gradient — horizontal | vertical | diagonal | radial. Radial fades over the region's inscribed circle, so use a square region for a round glow.",
+        "string, for gradient — horizontal | vertical | diagonal | radial",
     );
     add(
         "pattern",
         "string, for dither — checker | dots | horizontal | vertical | bayer",
     );
-    add(
-        "density",
-        "number 0-1, for dither (default 0.5) / noise (default 0.3) / spray (default 0.25)",
-    );
+    add("density", "number 0-1, for dither/noise/spray");
     add(
         "falloff",
-        "number 0-1, for spray (default 0.5) - rim softness: 0 = flat speckle to a hard edge, 1 = airbrush thinning toward the rim. Use 0.8-1.0 for glows and haze, 0 for grain.",
+        "number 0-1, for spray — 0 = hard grain, 1 = soft airbrush rim",
     );
-    add("seed", "integer, for noise — repeatable random seed");
+    add("seed", "integer, for noise/spray — repeatable random seed");
     add(
         "rows",
         "array of strings, for sprite — character grid; '.' and ' ' are transparent",
@@ -178,7 +190,7 @@ pub fn schema() -> Value {
     );
     add(
         "text",
-        "string, for text — label in the built-in 3x5 font; '\\n' starts a new line. The font is TINY: pass scale 2-4 on any canvas larger than ~96px or the glyphs render as unreadable specks.",
+        "string, for text — label in the 3x5 font; '\\n' starts a new line; pass scale 2-4 above ~96px",
     );
     add(
         "name",
@@ -186,56 +198,53 @@ pub fn schema() -> Value {
     );
     add(
         "preset",
-        "string, for palette_preset — db16 | pico8 | gameboy (and other built-in presets via palette_show)",
+        "string, for palette_preset — db16 | pico8 | gameboy (see palette_show)",
     );
     add(
         "scale",
-        "integer 1-16 — pixel magnification for sprite/text/view/save (view auto-scales small canvases)",
+        "integer 1-16 — magnification for sprite/text/view/save",
     );
     add(
         "filled",
-        "boolean — rect/circle/ellipse/polygon: true = filled (rect and polygon default true), false = outline only. rect/circle/ellipse need this to fill.",
+        "boolean — rect/round_rect/polygon/circle/ellipse default true (arc defaults false); false = outline only",
     );
     add("thickness", "number 0.5-64 — stroke width (default 1)");
     add(
         "softness",
-        "number, for shadow (default 4) / blur (default 2) — softness radius in pixels; for vignette it is the falloff radius in pixels (default a third of the region's half-edge). Larger = a gentler, wider darkening.",
+        "number — shadow/blur softness radius in pixels; vignette falloff radius in pixels",
     );
     add(
         "feather",
-        "number, for adjust — pixels over which the grade fades in from the region border (default a tenth of the smaller edge). Larger values avoid a hard rectangular seam.",
+        "number, for adjust — pixels over which the grade fades in from the region border",
     );
     add(
         "smooth",
-        "boolean, for polyline/polygon — smooth corners with Chaikin subdivision",
+        "boolean — Chaikin corners for polyline/polygon; bilinear sampling for resize/import (default true; false = nearest)",
     );
     add(
         "diagonal",
         "boolean, for fill/outline — include diagonal neighbors",
     );
-    add(
-        "antialias",
-        "boolean, default true — false gives crisp pixel-art edges",
-    );
+    add("antialias", "boolean — false gives crisp pixel-art edges");
     add(
         "points",
-        "array — [[x,y], ...] for polyline/polygon/curve (curve takes 3 or 4); [[x,y,color], ...] for pixels; 'inspect' samples points",
+        "array — [[x,y], ...] for polyline/polygon/curve/pick/inspect; [[x,y,color], ...] for pixels",
     );
     add(
         "path",
-        "string, for save — PNG path relative to the working directory (default drawing.png); must stay inside it",
+        "string, for save/import — path relative to the working directory; must stay inside it",
     );
     add(
         "blend",
-        "string — normal | replace | multiply | screen | overlay | add | subtract | darken | lighten (default normal)",
+        "string — normal | replace | multiply | screen | overlay | add | subtract | darken | lighten",
     );
     add(
         "opacity",
-        "number 0-1 or 0-100 — per-op opacity (default 1)",
+        "number 0-1 or 0-100 — per-op opacity (default 1); vignette strength",
     );
     add(
         "mode",
-        "string, for symmetry — off | x | y | xy; mirrors all following strokes",
+        "string, for symmetry/settings — off | x | y | xy; mirrors all following strokes",
     );
     add(
         "flip",
@@ -247,7 +256,7 @@ pub fn schema() -> Value {
     );
     add(
         "tolerance",
-        "number 0-255 — per-channel tolerance for fill/replace/outline/shadow (default 0)",
+        "number 0-255 — per-channel tolerance for fill/replace/outline/shadow",
     );
     add(
         "limit",
@@ -257,28 +266,29 @@ pub fn schema() -> Value {
         "grid",
         "integer 0-64, for view/save — magenta grid every N pixels (0 = off)",
     );
+    add(
+        "cols",
+        "integer 8-128, for view — ASCII preview width for text-only models (default 72)",
+    );
+    add(
+        "steps",
+        "integer >= 1, for undo/redo — number of steps to step back/forward (default 1)",
+    );
     add("brightness", "number -100..100, for adjust");
     add("contrast", "number -100..100, for adjust");
     add("saturation", "number -100..100, for adjust");
     add("hue", "number degrees, for adjust — hue rotation");
     add(
-        "smooth",
-        "boolean — for resize/import: bilinear sampling (default true); false = nearest-neighbor for pixel art",
-    );
-    add(
         "start",
         "number degrees, for arc — start angle (0 = right; positive angles go clockwise on screen)",
     );
-    add(
-        "end",
-        "number degrees, for arc — end angle (default 360; start/end make a full ring)",
-    );
+    add("end", "number degrees, for arc — end angle (default 360)");
     drop(add);
 
     json!({
-        "tool": "draw_picture",
+        "tool": "draw",
         "description": format!(
-            "Paint a persistent RGBA raster canvas op by op — shapes (incl. round_rect/arc), gradients, textures (incl. spray), sprites, text, effects (incl. vignette), transforms (incl. resize/crop/import), color picking, undo/redo and PNG export. Use it for ANY drawing or painting request, not just pixel art. Start with action=new and choose width/height yourself to fit the subject (32-64 icon, 64-128 sprite, 256-512 scene, up to 1024 for detail). Then build the picture in a few LARGE batch calls: background/block-in → detail → view → corrective batch → save. batch applies up to 500 actions in one call with one undo step; it is the cheapest way to get high detail. Coordinates: origin top-left, x right, y down. Colors: hex (#rgb/#rrggbb/#rrggbbaa), a name (red, skin, transparent...), or a palette key. view attaches a PNG when the model supports images; otherwise use save. status/inspect report layout and colors. Errors name the violated rule and the exact fix. The canvas persists across sessions in ~/.ravyra.{ART_RULES}"
+            "Paint a persistent RGBA raster canvas op by op — shapes, gradients, textures, sprites, text, effects, transforms, color picking, undo/redo and PNG export. Use it for ANY drawing or painting request, not just pixel art. Start with action=new and choose width/height yourself to fit the subject (32-64 icon, 64-128 sprite, 256-512 scene, up to 1024 for detail). Then build the picture in a few LARGE batch calls: background/block-in → detail → view → corrective batch → save. batch applies up to 500 actions in one call with one undo step; it is the cheapest way to get high detail. Call help (optionally with about=<action>) for exact parameters, anchor points and examples. Coordinates: origin top-left, x right, y down; use cx/cy for center-anchored shapes. Colors: hex (#rgb/#rrggbb/#rrggbbaa), a name (red, skin, transparent...), or a palette key. Shapes have no ids and cannot be deleted — use `erase` to restore a region to the backdrop instead of repainting over a mistake. view attaches a PNG when the model supports images, otherwise returns an ASCII preview; save writes a PNG file. status/inspect report layout and colors. Errors name the violated rule and the exact fix. The canvas persists across sessions in ~/.ravyra.{ART_RULES}"
         ),
         "parameters": parameters,
     })
@@ -329,5 +339,29 @@ mod tests {
             !description.contains("{ART_RULES}"),
             "the format! placeholder leaked into the description"
         );
+    }
+
+    #[test]
+    fn schema_points_to_help_and_lists_every_action_once() {
+        let schema = schema();
+        assert_eq!(schema["tool"], "draw");
+        assert!(schema["description"].as_str().unwrap().contains("help"));
+        let listed = schema["parameters"]["action"]
+            .as_str()
+            .unwrap()
+            .split("one of: ")
+            .nth(1)
+            .unwrap();
+        let listed: Vec<&str> = listed.split('.').next().unwrap().split(", ").collect();
+        assert_eq!(listed, store::ACTIONS);
+        assert!(schema["parameters"].get("about").is_some());
+        assert!(schema["parameters"].get("cx").is_some());
+        assert!(schema["parameters"].get("steps").is_some());
+    }
+
+    #[test]
+    fn legacy_state_file_is_named_for_migration() {
+        assert_eq!(STATE_FILE, "draw-state.json");
+        assert_eq!(LEGACY_STATE_FILE, "draw-picture-state.json");
     }
 }
