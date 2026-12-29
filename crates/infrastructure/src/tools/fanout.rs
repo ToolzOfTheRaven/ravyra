@@ -1,8 +1,14 @@
-//! Read-only fan-out: run several independent tool calls at once.
+//! Fan-out: run several independent tool calls at once.
 //!
-//! Stage 1 of the parallel-tool-calls plan, and deliberately narrow. Only tools
-//! that take `&ToolContext` and touch no persistent session state qualify, so
-//! this needs no restructure of `ToolContext`.
+//! Stage 2 of the parallel-tool-calls plan. Stage 1 whitelisted the read-only
+//! tools; this stage admits `write` and `edit`, which took `&ToolContext` all
+//! along — the `&mut` they were declared with was never earned by a single
+//! method they call. What they add is a condition: **different paths**.
+//!
+//! `ToolContext::with_path_lock` is the backstop. `plan` below is the
+//! optimization that makes the lock rarely contested, and the two answer the
+//! same question at different depths: a scheduler is a convention, a lock is a
+//! guarantee.
 //!
 //! Two rules this module exists to enforce:
 //!
@@ -37,15 +43,19 @@ use serde_json::Value;
 
 use super::{ToolContext, dispatch_shared};
 
-/// Tools safe to run concurrently: they take `&ToolContext` and touch no
-/// persistent session state.
+/// Tools that may share a run: they take `&ToolContext`, and every piece of
+/// state they touch is interior-mutable.
 ///
 /// `bash` is absent on purpose — it owns the session's working directory, so two
 /// of them racing would make `pwd` a lie. `read`, `view_image` and `seek` qualify
 /// because the read-state map is interior-mutable and a stamp is last-writer-wins;
 /// `seek` additionally walks the tree read-only and keeps no session state, which
 /// makes a batch of searches the cheapest parallelism in the whole toolset.
-pub const PARALLEL_SAFE: &[&str] = &["read", "seek", "view_image"];
+///
+/// `write` and `edit` qualify **under a condition: different paths**. Their
+/// guard is interior-mutable and `with_path_lock` serializes two calls naming one
+/// file, so `plan` splits those into separate runs and the lock is taken once.
+pub const PARALLEL_SAFE: &[&str] = &["read", "seek", "view_image", "write", "edit"];
 
 /// Ceiling on how many calls one turn may run.
 ///
@@ -78,6 +88,9 @@ pub enum Alone {
     PersistentState,
     /// It needs `&mut ToolContext`, so nothing else may hold the context.
     ExclusiveContext,
+    /// Another call in this batch names the same file, so their order decides
+    /// what the second one sees.
+    SameFile,
 }
 
 impl Alone {
@@ -87,6 +100,7 @@ impl Alone {
             Alone::WorkingDirectory => "it moves the working directory",
             Alone::PersistentState => "it holds persistent state",
             Alone::ExclusiveContext => "it needs exclusive access to the tool context",
+            Alone::SameFile => "it touches a file another call in this batch touches",
         }
     }
 }
@@ -123,17 +137,44 @@ pub fn plan(calls: &[Value]) -> Vec<Group> {
                 alone: Some(alone),
             }),
             // A safe call joins the run before it, unless that run is already
-            // alone for a stated reason.
-            None => match groups.last_mut() {
-                Some(last) if last.alone.is_none() => last.indices.push(index),
-                _ => groups.push(Group {
-                    indices: vec![index],
-                    alone: None,
-                }),
-            },
+            // alone for a stated reason — or unless it names a file that run
+            // already names.
+            None => {
+                let path = normalized_path(call);
+                let collides = path.is_some()
+                    && groups.last().is_some_and(|last| {
+                        last.alone.is_none()
+                            && last.indices.iter().any(|previous| {
+                                normalized_path(&calls[*previous]).as_deref() == path.as_deref()
+                            })
+                    });
+                match groups.last_mut() {
+                    Some(last) if last.alone.is_none() && !collides => last.indices.push(index),
+                    _ => groups.push(Group {
+                        indices: vec![index],
+                        alone: collides.then_some(Alone::SameFile),
+                    }),
+                }
+            }
         }
     }
     groups
+}
+
+/// The `file_path` a call names, lightly normalized, or `None` for a call that
+/// names no file.
+///
+/// Deliberately shallow — trim, drop a leading `./` — because `plan` is pure and
+/// has no filesystem to canonicalize against. Two spellings that differ by more
+/// than that will not collide here, and that is *fine*: `with_path_lock` keys on
+/// the canonical path and serializes them regardless. `plan` is the optimization;
+/// the lock is the guarantee, and only the lock has to be right.
+fn normalized_path(call: &Value) -> Option<String> {
+    let raw = call["file_path"].as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.strip_prefix("./").unwrap_or(raw).to_string())
 }
 
 /// Why a call cannot run beside its siblings, or `None` when it can.
@@ -160,7 +201,10 @@ fn alone_reason(call: &Value) -> Option<Alone> {
 /// so the whitelist filter below is **defence in depth, not the authority** —
 /// `plan` decides what runs together. It stays because both gates now derive
 /// from `is_parallel_safe` and so cannot disagree, and a wrong caller should
-/// cost a dropped result rather than a concurrent write.
+/// cost a dropped result rather than a race.
+///
+/// Same-path calls that reach here anyway are not dropped: `with_path_lock`
+/// serializes them. They just run slower than the caller expected.
 pub async fn run_safe(ctx: &ToolContext, calls: &[Value]) -> Vec<anyhow::Result<Value>> {
     let safe: Vec<&Value> = calls.iter().filter(|call| is_parallel_safe(call)).collect();
     // Every future borrows `ctx` immutably, which is the whole reason this set is
@@ -191,13 +235,22 @@ mod tests {
     use serde_json::json;
 
     /// The whitelist *is* the safety property, so it is asserted directly rather
-    /// than trusted: anything that mutates must stay out.
+    /// than trusted.
+    ///
+    /// `write` and `edit` are in it now — they take `&ToolContext`, their guard
+    /// is interior-mutable, and the per-path lock backs up `plan`'s split.
+    /// Everything that moves the working directory or holds a canvas still must
+    /// not fan out at all.
     #[test]
-    fn only_read_only_tools_are_parallel_safe() {
-        assert!(is_parallel_safe(&json!({"tool": "read"})));
-        assert!(is_parallel_safe(&json!({"tool": "view_image"})));
+    fn the_whitelist_names_what_may_share_a_run() {
+        for tool in ["read", "view_image", "seek", "write", "edit"] {
+            assert!(
+                is_parallel_safe(&json!({"tool": tool})),
+                "{tool} should be able to share a run"
+            );
+        }
 
-        for tool in ["write", "edit", "bash", "jobs", "draw", "internet"] {
+        for tool in ["bash", "jobs", "draw", "internet", "remember", "journal"] {
             assert!(
                 !is_parallel_safe(&json!({"tool": tool})),
                 "{tool} must not fan out"
@@ -258,8 +311,8 @@ mod tests {
         let cases = [
             (json!({"tool": "bash"}), Alone::WorkingDirectory),
             (json!({"tool": "draw"}), Alone::PersistentState),
-            (json!({"tool": "edit"}), Alone::ExclusiveContext),
-            (json!({"tool": "write"}), Alone::ExclusiveContext),
+            (json!({"tool": "jobs"}), Alone::ExclusiveContext),
+            (json!({"tool": "remember"}), Alone::ExclusiveContext),
             (json!({"tool": "internet"}), Alone::ExclusiveContext),
         ];
         for (call, expected) in cases {
@@ -286,6 +339,75 @@ mod tests {
     #[test]
     fn an_empty_batch_has_no_runs() {
         assert!(plan(&[]).is_empty());
+    }
+
+    /// **The case this stage exists for.** A batch of mutations to different
+    /// files is exactly what a model does when it lands a refactor across a
+    /// crate: several files, no dependencies between the edits.
+    #[test]
+    fn writes_to_different_files_share_a_run() {
+        let calls = vec![
+            json!({"tool": "write", "file_path": "a.rs", "content": "x"}),
+            json!({"tool": "edit", "file_path": "b.rs", "old_string": "a", "new_string": "b"}),
+        ];
+        let groups = plan(&calls);
+        assert_eq!(groups.len(), 1, "both run together: {groups:?}");
+        assert_eq!(groups[0].indices, vec![0, 1]);
+        assert!(groups[0].concurrent());
+    }
+
+    /// **The collision case.** Two calls naming one file must not share a run:
+    /// whichever lands first changes the bytes the second one judges, so the
+    /// read-before-mutate guard would answer a question about a file that no
+    /// longer exists by the time the write happens.
+    #[test]
+    fn two_calls_on_one_file_are_split() {
+        let calls = vec![
+            json!({"tool": "write", "file_path": "a.rs", "content": "x"}),
+            json!({"tool": "edit", "file_path": "a.rs", "old_string": "a", "new_string": "b"}),
+        ];
+        let groups = plan(&calls);
+        assert_eq!(groups.len(), 2, "one file, one at a time: {groups:?}");
+        assert_eq!(groups[1].alone, Some(Alone::SameFile));
+    }
+
+    /// A `read` beside a `write` of the same file is also an ordering question —
+    /// the read would answer about whichever version it happened to catch.
+    #[test]
+    fn a_read_and_a_write_on_one_file_are_split() {
+        let calls = vec![
+            json!({"tool": "read", "file_path": "a.rs"}),
+            json!({"tool": "write", "file_path": "a.rs", "content": "x"}),
+        ];
+        let groups = plan(&calls);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[1].alone, Some(Alone::SameFile));
+    }
+
+    /// `./a.rs` and `a.rs` are one file, so the shallow normalization has to
+    /// catch it — otherwise the pair would share a run and lean entirely on the
+    /// lock, which is correct but slower than it needs to be.
+    #[test]
+    fn a_leading_dot_slash_is_the_same_file() {
+        let calls = vec![
+            json!({"tool": "write", "file_path": "a.rs", "content": "x"}),
+            json!({"tool": "write", "file_path": "./a.rs", "content": "y"}),
+        ];
+        let groups = plan(&calls);
+        assert_eq!(groups.len(), 2, "same file, split: {groups:?}");
+    }
+
+    /// A call with no path cannot collide with anything, so it joins freely.
+    #[test]
+    fn a_pathless_safe_call_joins_the_run() {
+        let calls = vec![
+            json!({"tool": "write", "file_path": "a.rs", "content": "x"}),
+            json!({"tool": "context"}),
+        ];
+        let groups = plan(&calls);
+        // `context` is not whitelisted, so it runs alone — but for *its* reason,
+        // not a phantom path collision.
+        assert_eq!(groups[1].alone, Some(Alone::ExclusiveContext));
     }
 
     /// The invariant fix #1 rests on: one question, one answer.

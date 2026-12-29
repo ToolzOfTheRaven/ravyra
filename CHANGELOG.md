@@ -8,6 +8,15 @@ All notable changes to ravyra. The format follows
 
 ### Added
 
+- **`write` and `edit` fan out — across different files.** Stage 2 of parallel
+  tool calls: a batch of mutations to distinct files now runs concurrently
+  instead of one at a time, so a refactor across four modules costs one round
+  trip rather than four. Both tools took `&ToolContext` all along — the `&mut`
+  they were declared with was never earned by a single method they call. What
+  they add is a condition, enforced twice: `fanout::plan` splits same-path calls
+  into separate runs (`Alone::SameFile`), and `ToolContext::with_path_lock`
+  serializes any that reach one file anyway. `plan` is the optimization, the
+  lock is the guarantee — only the lock has to be right.
 - **The `draw_picture` tool is now `draw`** — one verb, matching `read`,
   `write`, `edit` and `seek`. The state file becomes `~/.ravyra/draw-state.json`;
   a legacy `draw-picture-state.json` is loaded once on first use, so an existing
