@@ -23,11 +23,30 @@ pub enum LoopVerdict {
     Stop(String),
 }
 
+/// One recorded tool call, kept whole so its label never has to be re-derived.
+///
+/// The label travels *with* the entry instead of being parsed back out of the
+/// signature afterwards. Re-deriving it is how the api fork ended up labelling
+/// every cycle warning `"?"`: a stored signature is call JSON followed by a
+/// result hash, and that whole string never parses as JSON. Storing the label
+/// also keeps JSON out of this `no_std` module entirely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Recorded {
+    call: String,
+    fingerprint: u64,
+    label: String,
+}
+
+/// Two entries are the same observation when the call and its result match.
+fn same_observation(a: &Recorded, b: &Recorded) -> bool {
+    a.call == b.call && a.fingerprint == b.fingerprint
+}
+
 /// Guard against a model stuck repeating the same tool call pattern.
 #[derive(Default)]
 pub struct LoopGuard {
-    /// Recent (call, result) signatures, newest at the back.
-    recent: VecDeque<String>,
+    /// Recent calls, newest at the back.
+    recent: VecDeque<Recorded>,
 }
 
 impl LoopGuard {
@@ -62,8 +81,11 @@ impl LoopGuard {
         if exempt {
             return LoopVerdict::Ok;
         }
-        let sig = format!("{call_signature}\0{result_fingerprint}");
-        self.recent.push_back(sig);
+        self.recent.push_back(Recorded {
+            call: call_signature.to_string(),
+            fingerprint: result_fingerprint,
+            label: label.to_string(),
+        });
         while self.recent.len() > Self::WINDOW {
             self.recent.pop_front();
         }
@@ -106,14 +128,14 @@ impl LoopGuard {
         LoopVerdict::Ok
     }
 
-    /// Length of the trailing run of identical signatures.
+    /// Length of the trailing run of identical observations.
     fn trailing_run_len(&self) -> usize {
         let Some(last) = self.recent.back() else {
             return 0;
         };
         let mut n = 0usize;
-        for sig in self.recent.iter().rev() {
-            if sig == last {
+        for entry in self.recent.iter().rev() {
+            if same_observation(entry, last) {
                 n += 1;
             } else {
                 break;
@@ -128,10 +150,10 @@ impl LoopGuard {
             if self.recent.len() < needed {
                 continue;
             }
-            let tail: Vec<&String> = self.recent.iter().rev().take(needed).collect();
+            let tail: Vec<&Recorded> = self.recent.iter().rev().take(needed).collect();
             let mut ok = true;
             for i in 0..(needed - period) {
-                if tail[i] != tail[i + period] {
+                if !same_observation(tail[i], tail[i + period]) {
                     ok = false;
                     break;
                 }
@@ -141,7 +163,11 @@ impl LoopGuard {
             }
             // A constant run is handled by trailing_run_len; require actual
             // alternation here so the two detectors don't overlap.
-            if tail.iter().take(period).all(|s| *s == tail[0]) {
+            if tail
+                .iter()
+                .take(period)
+                .all(|e| same_observation(e, tail[0]))
+            {
                 continue;
             }
             return Some(period);
@@ -153,12 +179,12 @@ impl LoopGuard {
         if self.recent.len() < period {
             return 0;
         }
-        let tail: Vec<&String> = self.recent.iter().rev().collect();
+        let tail: Vec<&Recorded> = self.recent.iter().rev().collect();
         let mut repeats = 1usize;
         while tail.len() >= (repeats + 1) * period {
             let mut same = true;
             for i in 0..period {
-                if tail[repeats * period + i] != tail[i] {
+                if !same_observation(tail[repeats * period + i], tail[i]) {
                     same = false;
                     break;
                 }
@@ -172,19 +198,39 @@ impl LoopGuard {
         repeats
     }
 
+    /// The labels of the last `period` entries, joined in order.
+    ///
+    /// Reads the stored label rather than parsing a signature back apart, so the
+    /// caller decides how readable it is and this module stays free of JSON.
     fn cycle_label(&self, period: usize) -> String {
-        let mut labels: Vec<String> = Vec::new();
         let start = self.recent.len().saturating_sub(period);
-        for sig in self.recent.iter().skip(start) {
-            labels.push(sig.split('\0').next().unwrap_or("?").to_string());
-        }
-        labels.join(" -> ")
+        self.recent
+            .iter()
+            .skip(start)
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" -> ")
     }
 }
 
 /// Heuristic: model produced a visible reply after tool work, but it reads like
 /// a progress update / promise to continue rather than a completed answer.
-/// Conservative by design: only used after at least one tool round and capped.
+/// Conservative by design: only used after at least one tool round and capped
+/// by [`MAX_MID_TASK_NUDGES`].
+///
+/// # English only, and it fails open
+///
+/// Every marker below is an English substring matched after
+/// [`str::to_ascii_lowercase`], so a reply in German, Chinese or any other
+/// language matches nothing and this returns `false`. That is the *safe*
+/// direction — a missed nudge ends the turn early and the user types
+/// "continue" — but it means the guard is silently absent outside English, with
+/// no error and no log. The one language-independent trigger is a trailing
+/// `...` / `…`, which is punctuation rather than vocabulary.
+///
+/// Do not widen this by adding markers for more languages. The honest fix is a
+/// structural signal from the caller — no tool call and no file mutation this
+/// round — which needs the call history this function does not have.
 pub fn looks_incomplete_reply(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() {
@@ -213,7 +259,25 @@ pub fn looks_incomplete_reply(text: &str) -> bool {
     if done_markers.iter().any(|m| lower.contains(m)) {
         return false;
     }
-    let continue_markers = [
+    // Handing the turn back to the user is a *closing* move, not a promise of
+    // more work. "Let me know if you want the same treatment for the renderer"
+    // is a finished answer that happens to contain the continuation marker
+    // `"let me "`, so it has to be vetoed before the markers are consulted.
+    let closing_markers = [
+        "let me know",
+        "feel free to",
+        "feel free ",
+        "happy to ",
+        "just ask",
+        "don't hesitate",
+        "do not hesitate",
+        "let me know if",
+    ];
+    if closing_markers.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    // First-person forward intent: the model announcing work it is about to do.
+    let promise_markers = [
         "let me ",
         "i'll ",
         "i will ",
@@ -233,15 +297,20 @@ pub fn looks_incomplete_reply(text: &str) -> bool {
         "let us ",
         "i need to ",
         "we need to ",
-        "then i ",
         "after that",
-        "first, ",
-        "second, ",
-        "third, ",
     ];
-    let has_continue = continue_markers.iter().any(|m| lower.contains(m));
+    // Sequencing words only. These appear in a mid-task plan *and* in a
+    // completed recap — "First, I read the file. Then I ran the tests.
+    // Everything passed." contains the same markers as a plan that stopped
+    // halfway — so they never count on their own, only next to a truncation
+    // signal that shows the sentence was cut off.
+    let sequence_markers = ["first, ", "second, ", "third, ", "then i "];
+
+    let has_promise = promise_markers.iter().any(|m| lower.contains(m));
+    let has_sequence = sequence_markers.iter().any(|m| lower.contains(m));
     let ends_colon = t.ends_with(':');
     let ends_ellipsis = t.ends_with("...") || t.ends_with('…');
+    let truncated = ends_colon || ends_ellipsis;
     let short_progress = t.chars().count() < 280
         && (lower.starts_with("ok")
             || lower.starts_with("okay")
@@ -252,7 +321,8 @@ pub fn looks_incomplete_reply(text: &str) -> bool {
             || lower.starts_with("now")
             || lower.starts_with("next"));
 
-    (has_continue && (ends_colon || ends_ellipsis || short_progress || t.chars().count() < 500))
+    (has_promise && (truncated || short_progress || t.chars().count() < 500))
+        || (has_sequence && truncated)
         || (ends_colon && short_progress)
         || ends_ellipsis
 }
@@ -323,6 +393,43 @@ mod tests {
         ));
     }
 
+    /// Two false positives the marker list used to produce, both of which made
+    /// the guard nudge a *finished* answer and burn a turn on work already done.
+    #[test]
+    fn finished_answers_are_not_nudged() {
+        // A closing offer contains the continuation marker "let me ", but it
+        // hands the turn back to the user rather than promising more work.
+        assert!(
+            !looks_incomplete_reply(
+                "The parser bug was an off-by-one in the clip; it is fixed and the tests pass. \
+                 Let me know if you want the same treatment for the renderer."
+            ),
+            "a closing offer is not a promise to continue"
+        );
+        // Sequencing words appear in a completed recap too, so they cannot count
+        // on their own without a truncation signal.
+        assert!(
+            !looks_incomplete_reply(
+                "First, I read the file. Then I ran the tests. Everything passed."
+            ),
+            "a recap of finished work is not a stalled plan"
+        );
+        assert!(
+            !looks_incomplete_reply("Feel free to ask about the diff before merging."),
+            "an invitation is not a promise to continue"
+        );
+    }
+
+    /// A truncated plan still nudges: the sequence markers only lost their
+    /// standalone power, not their meaning next to a cut-off sentence.
+    #[test]
+    fn truncated_sequence_still_nudges() {
+        assert!(looks_incomplete_reply(
+            "First, I need to update the parser:"
+        ));
+        assert!(looks_incomplete_reply("Then I will run the full suite..."));
+    }
+
     #[test]
     fn loop_guard_warns_then_stops_on_unchanged_repeats() {
         let mut guard = LoopGuard::default();
@@ -371,6 +478,35 @@ mod tests {
         for period in LoopGuard::CYCLE_PERIODS {
             assert!(LoopGuard::WINDOW >= (LoopGuard::CYCLE_REPEATS + 1) * period);
         }
+    }
+
+    /// The cycle warning must name the calls the way the caller labelled them,
+    /// not echo raw signatures. The api fork re-derived labels by parsing stored
+    /// signatures and produced `"?"` for every cycle; storing the label beside
+    /// the entry removes the parse entirely.
+    #[test]
+    fn cycle_warning_names_the_calls_it_was_given() {
+        let mut guard = LoopGuard::default();
+        let mut warned = None;
+        // Interleave a and b so the trailing-run detector cannot fire; only the
+        // cycle detector can name two alternating calls.
+        'rounds: for _ in 0..8 {
+            for (call, label) in [("a", "read a.rs"), ("b", "read b.rs")] {
+                match guard.check(call, 7, label, false) {
+                    LoopVerdict::Warn(msg) | LoopVerdict::Stop(msg) => {
+                        warned = Some(msg);
+                        break 'rounds;
+                    }
+                    LoopVerdict::Ok => {}
+                }
+            }
+        }
+        let msg = warned.expect("an alternating cycle should warn");
+        assert!(
+            msg.contains("read a.rs -> read b.rs") || msg.contains("read b.rs -> read a.rs"),
+            "cycle warning should name the stored labels, got: {msg}"
+        );
+        assert!(!msg.contains('"'), "labels must not be raw JSON: {msg}");
     }
 
     #[test]
