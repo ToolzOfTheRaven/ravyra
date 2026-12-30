@@ -1,11 +1,10 @@
 <div align="center">
 
-<img src="assets/social-preview.png" alt="ravyra — a cosy agent harness in rust" width="100%">
+<img src="assets/social-preview.png" alt="ravyra, a local AI assistant" width="100%">
 
 ### your own AI assistant, running on your own computer
 
-No cloud. No account. No API key. No tracking. Your files and your conversations
-never leave your machine. 🐦‍⬛🔒
+No cloud, no account, no API key. Your files and your conversations stay on your machine. 🐦‍⬛🔒
 
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
@@ -15,64 +14,44 @@ never leave your machine. 🐦‍⬛🔒
 
 ---
 
-## what is this?
-
-You have an AI running at home — Ollama, LM Studio, llama.cpp, something like that.
-Ravyra is the friendly face on top of it. You type what you want in plain language,
-she does it: she reads your files, edits them, runs commands, remembers what you
-talked about yesterday, and can look things up on the web.
-
-Think of a helpful colleague who sits on your own machine, has hands to type with,
-and never phones home.
-
-**She is not a chatbot.** A chatbot gives you advice. Ravyra does the work and then
-tells you what she did.
-
----
-
-## what you need
-
-Just one thing: **an AI server running on your own computer.** Free, no signup.
-
-If you already run Ollama or LM Studio, you are set. If not, either of those will
-do it in a couple of minutes.
-
----
-
 ## install
 
-Copy this into your terminal and press Enter:
+You need an AI server running on your own computer. Ollama and LM Studio are the easy ones, and if you have not set one up yet either takes a couple of minutes.
+
+Then copy this into a terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ToolzOfTheRaven/ravyra/main/install.sh | sh
 ```
 
-That is the whole install. No sudo, no package manager, no compile. It drops the
-program into `~/.local/bin` and checks the download is genuine before it touches
-anything.
+No sudo, no package manager, no compiling. The program lands in `~/.local/bin`, and the script checks the download is genuine before it installs anything.
 
-Then start her:
+Start her:
 
 ```sh
 ravyra --base-url http://127.0.0.1:1234/v1 --model <your-model-id>
 ```
 
-Replace the two `<...>` bits with your server's address and your model's name. The
-table below lists the usual addresses. Not sure what to put? Type `/doctor` inside
-ravyra and it tells you what is wrong.
+Swap those two `<...>` parts for your server address and your model name:
 
-| Your server | Address to use |
+| Your server | Address |
 |---|---|
 | LM Studio | `http://127.0.0.1:1234/v1` |
 | Ollama | `http://127.0.0.1:11434/v1` |
 | llama.cpp | `http://127.0.0.1:8080/v1` |
 | vLLM | `http://127.0.0.1:8000/v1` |
 
-To update later, just type `ravyra update`.
+Not sure what to put there? Type `/doctor` inside ravyra and it will tell you. Updating later is just `ravyra update`.
 
-> **Linux only for now.** Prebuilt downloads exist for Linux (both normal and ARM
-> machines). On a Mac the installer tells you so and points at `cargo build
-> --release`, which works fine — only the ready-made download is missing.
+> **Linux only for now.** Prebuilt downloads exist for normal and ARM machines. On a Mac the installer says so and points at `cargo build --release`, which works fine. Only the ready-made download is missing.
+
+---
+
+## what this is
+
+You already run an AI at home. Ravyra is the part you talk to. You tell her what you want in plain language and she goes and does it: reads your files, edits them, runs commands, remembers what you talked about yesterday, looks things up on the web.
+
+She is not a chatbot. A chatbot tells you how to do something. Ravyra does it, and then tells you what she changed.
 
 ---
 
@@ -80,10 +59,9 @@ To update later, just type `ravyra update`.
 
 <img src="assets/tui-screenshot.png" alt="the ravyra TUI: gothic amethyst theme, side panel with model and context info, a conversation pane with a bash tool card, and the input box" width="100%">
 
-A chat window inside your terminal. Pretty, but not just for show — every file
-change appears as a before/after preview, so you always see exactly what she touched.
+A chat window inside your terminal. Every file change shows up as a before and after preview, so you always see what she touched.
 
-Here is what a real request looks like:
+A real request:
 
 ```text
 you: add a --verbose flag to the CLI and tell me what you changed
@@ -98,19 +76,18 @@ Done. `--verbose` is a `#[arg(long)]` bool on `Cli`, placed next to the other
 boolean flags. `cargo check` is clean.
 ```
 
-Notice she **looked before she changed anything**. That is not politeness — the
-program refuses to let her edit a file she has not read first.
+She read the file before she edited it. That is not politeness. The program will not let her edit a file she has not read.
 
 ---
 
 ## what she can do
 
-- 📖 **Read and edit your files** — carefully, and always showing you the change
-- 💻 **Run commands** — build your project, run tests, check the output
-- 🧠 **Remember things** — your preferences and past conversations, stored on your disk
-- 🧅 **Browse the web** — through Tor, so your searches are not tied to you
-- 🎨 **Draw pictures** — a built-in pixel art studio
-- 🖥️ **Talk in a nice terminal interface** — or get one answer and exit
+- **Your files.** She reads them, edits them, and shows you every change.
+- **Your commands.** Builds, tests, and whatever the output says.
+- **Your memory.** Preferences and past conversations, kept on your own disk.
+- **The web.** Through Tor, so your searches are not tied to you.
+- **Pictures.** There is a pixel art studio built in.
+- **A terminal interface,** or one answer and out.
 
 ---
 
@@ -118,43 +95,36 @@ program refuses to let her edit a file she has not read first.
 
 | | ravyra | a hosted chatbot |
 |---|---|---|
-| **Where your data goes** | stays on your computer | goes to their server |
-| **What it costs** | your own electricity | a monthly bill, per message |
-| **Can it do the work?** | yes — edits files, runs commands | usually just gives advice |
-| **Does it remember you?** | yes, across sessions | often forgets |
-| **Do you need an account?** | no | yes |
-| **Install** | one line | usually a browser |
+| Where your data goes | stays on your computer | goes to their server |
+| What it costs | your own electricity | a monthly bill, per message |
+| Can it do the work? | yes, it edits files and runs commands | usually just gives advice |
+| Does it remember you? | yes, across sessions | often forgets |
+| Do you need an account? | no | yes |
+| Install | one line | usually a browser |
 
-**Good fit** if you run an AI locally and want something that actually *does*
-things in your project without your code leaving the machine.
+She suits you if you run an AI locally and want something that actually does things in your project without your code leaving the machine.
 
-**Not a fit** if you want a hosted top-tier model, or a tool for a team. Ravyra is
-built for one person on one computer. She also runs commands directly on your
-machine with no safety cage — which is a feature for you, and a reason to read the
-[disclaimer](DISCLAIMER.md) first.
+She does not suit you if you want a hosted top-tier model, or a tool for a team. Ravyra is built for one person on one computer. She also runs commands on your machine with no safety cage, which is a feature for you and a reason to read the [disclaimer](DISCLAIMER.md) first.
 
 ---
 
 ## is it safe?
 
-Honest answer: **she runs commands on your computer as you.** There is no sandbox
-and no "are you sure?" popup. That is deliberate — a tool that asks permission for
-every step is not much use.
+Partly. She runs commands on your computer as you. There is no sandbox and no "are you sure?" popup, and that is on purpose: a tool that asks permission for every step is not much use.
 
-What *is* guaranteed:
+What you do get:
 
-- Your AI server must be on your own machine (`127.0.0.1`). Anything else is refused.
-- Nothing is uploaded anywhere. There is no telemetry and no account to phone.
-- She reads before she writes, and she stops when you press `Esc` — really stops.
+- Your AI server has to be on your own machine (`127.0.0.1`). Anything else is refused.
+- Nothing is uploaded anywhere. No telemetry, no account to phone home to.
+- She reads before she writes, and `Esc` stops her for real.
 
-Read the full [disclaimer](DISCLAIMER.md) before pointing her at something you care
-about. Use a git repo you can roll back.
+Read the [disclaimer](DISCLAIMER.md) before you point her at something you care about, and keep her in a git repo you can roll back.
 
 ---
 
 ## more
 
-| I want to… | Go here |
+| I want to | Go here |
 |---|---|
 | See every key, flag and setting | [docs/usage.md](docs/usage.md) |
 | Understand how she works inside | [docs/architecture.md](docs/architecture.md) |
@@ -166,16 +136,13 @@ about. Use a git repo you can roll back.
 
 ## ⚠️ disclaimer
 
-**Experimental, independent, and at your own risk.** Provided "as is", without
-warranty of any kind — see [LICENSE](LICENSE). Not affiliated with, endorsed by, or
-certified by any company or project mentioned here; brand names belong to their
-owners.
+**Experimental, independent, and at your own risk.** Provided "as is", without warranty of any kind. See [LICENSE](LICENSE). Not affiliated with, endorsed by, or certified by any company or project mentioned here; brand names belong to their owners.
 
 ---
 
 ## 📄 license
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
 
 ---
 
