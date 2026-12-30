@@ -451,12 +451,36 @@ fn render_list(node: &Node, base_url: &str, ordered: bool, depth: usize) -> Stri
     }
 }
 
+/// Collapse runs of three or more newlines down to a single blank line.
+///
+/// One pass over the bytes. The old version called `replace` in a loop until
+/// the string stopped changing, which re-scanned and re-allocated the whole
+/// document per pass — quadratic on a page with many blank lines, and the
+/// pathological case is exactly what a scraped page gives you.
 fn normalize_newlines(s: &str) -> String {
-    let mut out = s.replace("\n\n\n", "\n\n");
-    while out.contains("\n\n\n") {
-        out = out.replace("\n\n\n", "\n\n");
+    let mut out = String::with_capacity(s.len());
+    let mut run = 0usize;
+    for ch in s.chars() {
+        if ch == '\n' {
+            run += 1;
+            continue;
+        }
+        push_newline_run(&mut out, run);
+        run = 0;
+        out.push(ch);
     }
+    push_newline_run(&mut out, run);
     out
+}
+
+/// Emit at most one blank line for a run of newlines: 0 → nothing, 1–2 → as-is,
+/// 3+ → collapsed to two.
+fn push_newline_run(out: &mut String, run: usize) {
+    match run {
+        0 => {}
+        1 | 2 => out.extend(std::iter::repeat_n('\n', run)),
+        _ => out.push_str("\n\n"),
+    }
 }
 
 fn render_table(node: &Node, base_url: &str) -> String {
@@ -593,11 +617,8 @@ pub fn render_block(node: &Node, base_url: &str, depth: usize) -> String {
 }
 
 fn normalize_markdown(markdown: &str) -> String {
-    let mut s = markdown.replace(" \n", "\n");
-    while s.contains("\n\n\n") {
-        s = s.replace("\n\n\n", "\n\n");
-    }
-    s.trim().to_string()
+    let s = markdown.replace(" \n", "\n");
+    normalize_newlines(&s).trim().to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,4 +1080,32 @@ pub fn render_page_report(report: &FetchReport, max_per_bucket: usize) -> String
             asset_section
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The old version looped `replace("\n\n\n", "\n\n")` until the string
+    /// stopped changing, re-scanning and re-allocating the whole document per
+    /// pass — quadratic on a page with many blank lines, which is exactly what
+    /// scraped HTML gives you. One pass, same result.
+    #[test]
+    fn newline_runs_collapse_to_one_blank_line() {
+        assert_eq!(normalize_newlines("a\n\n\nb"), "a\n\nb");
+        assert_eq!(normalize_newlines("a\n\n\n\n\nb"), "a\n\nb");
+        // Runs of one and two are left alone: those are real paragraph breaks.
+        assert_eq!(normalize_newlines("a\nb"), "a\nb");
+        assert_eq!(normalize_newlines("a\n\nb"), "a\n\nb");
+        assert_eq!(normalize_newlines(""), "");
+        assert_eq!(normalize_newlines("\n\n\n\n"), "\n\n");
+    }
+
+    /// The pathological case: a wall of newlines. The loop version needed one
+    /// full document pass per line; this needs one pass, once.
+    #[test]
+    fn a_page_of_blank_lines_is_collapsed_in_one_pass() {
+        let many = "\n".repeat(200_000);
+        assert_eq!(normalize_newlines(&many), "\n\n");
+    }
 }

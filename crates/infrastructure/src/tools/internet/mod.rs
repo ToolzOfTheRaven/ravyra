@@ -293,7 +293,7 @@ async fn run_fetch(
     let mut content = page::render_page_report(&report, max_links);
     // Cap the markdown payload so a giant page doesn't drown the context.
     if content.len() > page::DEFAULT_MAX_MARKDOWN_BYTES {
-        content.truncate(page::DEFAULT_MAX_MARKDOWN_BYTES);
+        truncate_on_char_boundary(&mut content, page::DEFAULT_MAX_MARKDOWN_BYTES);
         content.push_str("\n\n[... truncated: page too large for the tool result; re-fetch with a smaller max_bytes or use `download` to save the raw file ...]");
     }
     Ok(json!({
@@ -330,12 +330,28 @@ async fn run_download(
         .unwrap_or(download::DEFAULT_MAX_BYTES)
         .clamp(1024, 500 * 1024 * 1024);
     let filename = call.get("filename").and_then(Value::as_str);
-    // We don't know content-type before fetch; resolve with a placeholder then
-    // the fetch will still write to that path. Simpler: peek name from URL.
-    let out_path = download::resolve_out_path(ctx, &url, filename, "application/octet-stream")?;
-
-    let report = download::download(client, url, &out_path, timeout_secs, max_bytes).await?;
+    // The name is resolved inside `download`, once the response head tells us the
+    // real content type — deriving it here would guess `download.bin` for any
+    // extensionless URL and could not follow a redirect to a better name.
+    let report = download::download(client, url, ctx, filename, timeout_secs, max_bytes).await?;
     Ok(download::format_report(&report))
+}
+
+/// Shortens `s` to at most `max` bytes without splitting a character.
+///
+/// `str::truncate` panics when the offset lands inside a multi-byte character,
+/// and rendered page markdown is full of emoji, CJK glyphs and smart quotes —
+/// so a plain `truncate(DEFAULT_MAX_MARKDOWN_BYTES)` crashed the tool on most
+/// real pages, the very ones the cap exists for.
+fn truncate_on_char_boundary(s: &mut String, max: usize) {
+    if s.len() <= max {
+        return;
+    }
+    let mut cut = max;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
 }
 
 fn parse_url(raw: &str) -> Result<Url> {
@@ -435,6 +451,21 @@ mod tests {
             parse_url("http://ravyraoniontest00000000000000000000000000000000000000.onion/")
                 .is_ok()
         );
+    }
+
+    /// Byte 120_000 of a page full of emoji lands mid-character; the old
+    /// `content.truncate(120_000)` panicked there instead of returning.
+    #[test]
+    fn the_markdown_cap_never_splits_a_character() {
+        let mut s = "a".repeat(119_998);
+        s.push('\u{1F578}'); // 4 bytes, straddling the 120_000 boundary
+        assert!(!s.is_char_boundary(120_000));
+
+        truncate_on_char_boundary(&mut s, 120_000);
+
+        assert!(s.len() <= 120_000);
+        assert!(s.is_char_boundary(s.len()), "cut mid-character");
+        assert_eq!(s, "a".repeat(119_998));
     }
 
     #[test]

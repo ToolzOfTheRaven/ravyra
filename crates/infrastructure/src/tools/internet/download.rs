@@ -29,33 +29,75 @@ pub struct DownloadReport {
     pub final_url: String,
 }
 
-/// Download `url` through Tor and write it to `out_path`.
+/// Download `url` through Tor and save it inside the workdir.
+///
+/// The body streams straight into a temp file, so resident memory stays at one
+/// read buffer however large the file is — the old version buffered all of it
+/// before writing, so a 100 MB download cost 100 MB of RAM for no reason.
+///
+/// The final name is resolved *after* the response head arrives, which is the
+/// whole point of streaming here: the caller cannot know the `Content-Type`
+/// before the fetch, so it used to pass `application/octet-stream` as a
+/// placeholder and an extensionless URL (`/download`) landed as `download.bin`
+/// instead of `download.pdf`.
 pub async fn download(
     client: &TorClient<PreferredRuntime>,
     url: Url,
-    out_path: &Path,
+    ctx: &ToolContext,
+    filename: Option<&str>,
     timeout_secs: u64,
     max_bytes: usize,
 ) -> Result<DownloadReport> {
+    // Refuse a bad name before spending bandwidth on a request whose answer we
+    // would reject anyway.
+    check_filename(filename)?;
+
     let opts = FetchOptions {
         timeout: std::time::Duration::from_secs(timeout_secs),
         max_bytes,
     };
-    let response = http::fetch(client, url, &opts).await?;
+    tokio::fs::create_dir_all(&ctx.config.workdir)
+        .await
+        .with_context(|| format!("creating workdir {}", ctx.config.workdir.display()))?;
+
+    let tmp = tmp_in_workdir(&ctx.config.workdir);
+    let mut f = tokio::fs::File::create(&tmp)
+        .await
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    let streamed = http::fetch_to_file(client, url, &opts, &mut f).await;
+    f.flush().await.ok();
+    drop(f);
+
+    let response = match streamed {
+        Ok(response) => response,
+        Err(error) => {
+            discard_tmp(&tmp).await;
+            return Err(error);
+        }
+    };
     if response.status >= 400 {
+        discard_tmp(&tmp).await;
         bail!(
             "download failed with HTTP {} from {} — the server refused the request",
             response.status,
             response.final_url
         );
     }
+
     let content_type = response
         .headers
         .get("content-type")
         .cloned()
         .unwrap_or_else(|| "application/octet-stream".to_string());
-    let bytes = response.body.len();
-
+    // Resolve against the *final* URL: a redirect can end on a path whose last
+    // segment is the real filename.
+    let out_path = match resolve_out_path(ctx, &response.final_url, filename, &content_type) {
+        Ok(path) => path,
+        Err(error) => {
+            discard_tmp(&tmp).await;
+            return Err(error);
+        }
+    };
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -63,35 +105,35 @@ pub async fn download(
             .await
             .with_context(|| format!("creating download directory {}", parent.display()))?;
     }
-    // Atomic-ish write: write to temp then rename.
-    let tmp = sibling_tmp(out_path);
-    let mut f = tokio::fs::File::create(&tmp)
-        .await
-        .with_context(|| format!("creating {}", tmp.display()))?;
-    f.write_all(&response.body)
-        .await
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    f.flush().await.ok();
-    drop(f);
-    tokio::fs::rename(&tmp, out_path)
+    // Atomic-ish write: stream to temp, then rename into place, so a failed or
+    // capped download never leaves a half-file under the name the caller asked for.
+    tokio::fs::rename(&tmp, &out_path)
         .await
         .with_context(|| format!("moving download into place at {}", out_path.display()))?;
 
     Ok(DownloadReport {
-        path: out_path.to_path_buf(),
-        bytes,
+        path: out_path,
+        bytes: response.bytes,
         content_type,
         status: response.status,
         final_url: response.final_url.to_string(),
     })
 }
 
-fn sibling_tmp(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "download".to_string());
-    path.with_file_name(format!(".{name}.part-{}", std::process::id()))
+/// A temp path inside the workdir, unique enough that two concurrent downloads
+/// cannot collide on it.
+fn tmp_in_workdir(workdir: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    workdir.join(format!(".download-{}-{nanos}.part", std::process::id()))
+}
+
+/// Removes the temp file of a download that failed. Best-effort: the caller
+/// needs the real error, not a complaint about cleanup.
+async fn discard_tmp(tmp: &Path) {
+    tokio::fs::remove_file(tmp).await.ok();
 }
 
 /// Pick a safe filename from the URL + content-type.
@@ -165,7 +207,34 @@ fn sanitize_filename(name: &str) -> String {
     out
 }
 
+/// Validate the explicit `filename` argument: the sanitized name, or `None`
+/// when the caller wants one derived from the URL.
+///
+/// Split out of [`resolve_out_path`] so `download` can refuse a bad name
+/// *before* fetching. There is no point streaming 100 MB to answer a request
+/// whose destination we were going to reject anyway.
+pub fn check_filename(filename: Option<&str>) -> Result<Option<String>> {
+    match filename {
+        Some(f) if !f.trim().is_empty() => {
+            let raw = f.trim();
+            // `\u{5C}` is the backslash: Windows-style separators are refused too,
+            // not just the unix one.
+            if raw.contains('/') || raw.contains('\u{5C}') || raw.contains("..") {
+                bail!(
+                    "filename {raw:?} must be a plain name — no path separators or '..'. \
+                     Downloads are saved inside the working directory; pass just the file name."
+                );
+            }
+            Ok(Some(sanitize_filename(raw)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Resolve the output path: explicit `filename` arg wins, else derive from URL.
+///
+/// `content_type` decides the extension for a URL whose last segment has none,
+/// so callers must pass the *response's* type, not a placeholder.
 ///
 /// Downloads always land inside the workdir. The `filename` argument must be a
 /// plain name — separators and `..` are refused rather than silently
@@ -178,20 +247,9 @@ pub fn resolve_out_path(
     filename: Option<&str>,
     content_type: &str,
 ) -> Result<PathBuf> {
-    let name = match filename {
-        Some(f) if !f.trim().is_empty() => {
-            let raw = f.trim();
-            // `\u{5C}` is the backslash: Windows-style separators are refused too,
-            // not just the unix one.
-            if raw.contains('/') || raw.contains('\u{5C}') || raw.contains("..") {
-                bail!(
-                    "filename {raw:?} must be a plain name — no path separators or '..'. \
-                     Downloads are saved inside the working directory; pass just the file name."
-                );
-            }
-            sanitize_filename(raw)
-        }
-        _ => filename_from_url(url, content_type),
+    let name = match check_filename(filename)? {
+        Some(name) => name,
+        None => filename_from_url(url, content_type),
     };
     let out = ctx.config.workdir.join(&name);
     crate::tools::confine_to_workdir(&out, &ctx.config.workdir, "filename")?;
@@ -235,6 +293,37 @@ mod tests {
     fn sanitize_filename_strips_weird_chars() {
         assert_eq!(sanitize_filename("a b/c:d?.png"), "a_b_c_d_.png");
         assert_eq!(sanitize_filename("../.."), "download");
+    }
+
+    /// The name is resolved after the response head, so an extensionless URL
+    /// gets its extension from the real content type. The old call site passed
+    /// `application/octet-stream` as a placeholder, so every such download
+    /// landed as `.bin` regardless of what the server actually sent.
+    #[test]
+    fn the_extension_comes_from_the_response_not_a_placeholder() {
+        let (ctx, dir) = crate::tools::test_tool_context();
+        let url = Url::parse("https://example.com/files/download").unwrap();
+
+        let guessed = resolve_out_path(&ctx, &url, None, "application/octet-stream").unwrap();
+        assert_eq!(guessed.file_name().unwrap(), "download.bin");
+
+        let real = resolve_out_path(&ctx, &url, None, "application/pdf").unwrap();
+        assert_eq!(real.file_name().unwrap(), "download.pdf");
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A bad name is refused before the fetch spends bandwidth on it.
+    #[test]
+    fn check_filename_rejects_traversal_without_touching_the_network() {
+        assert!(check_filename(Some("../../.bashrc")).is_err());
+        assert!(check_filename(Some("/tmp/evil.png")).is_err());
+        assert!(check_filename(Some("..\\windows")).is_err());
+        assert_eq!(
+            check_filename(Some("kitten.png")).unwrap().as_deref(),
+            Some("kitten.png")
+        );
+        assert_eq!(check_filename(None).unwrap(), None);
     }
 
     /// Review 3.5: every download lands in the workdir, whatever the caller

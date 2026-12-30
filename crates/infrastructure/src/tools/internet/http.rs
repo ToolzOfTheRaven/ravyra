@@ -209,29 +209,7 @@ async fn fetch_with_redirects(
             // means no. Both arrive as a response, so without this tag the
             // caller would have to guess from the error string. The verdict
             // itself comes from the shared rule (M12).
-            match classify_status(status) {
-                StatusVerdict::Endpoint => {
-                    return Err(anyhow::Error::new(ClassifiedFailure {
-                        kind: FailureKind::Exit,
-                        detail: format!(
-                            "HTTP {status} from {url} — the Tor exit {}; a retry \
-                             may land on a different one",
-                            StatusVerdict::Endpoint.phrase()
-                        ),
-                    }));
-                }
-                StatusVerdict::Refused => {
-                    return Err(anyhow::Error::new(ClassifiedFailure {
-                        kind: FailureKind::Target,
-                        detail: format!(
-                            "HTTP {status} from {url} — {phrase}; retrying on another \
-                             circuit would not change its answer",
-                            phrase = StatusVerdict::Refused.phrase()
-                        ),
-                    }));
-                }
-                StatusVerdict::Success => {}
-            }
+            verdict_or_error(status, &url)?;
             return Ok(HttpResponse {
                 status,
                 headers,
@@ -248,6 +226,245 @@ async fn fetch_with_redirects(
             .with_context(|| format!("resolving redirect target {location:?} from {url}"))?;
     }
     bail!("more than {MAX_REDIRECTS} redirects — giving up (the URL probably loops)")
+}
+
+/// Turn a non-redirect status into `Ok(())`, or into the classified failure.
+///
+/// Shared by the buffered and the streamed path so the two cannot drift on
+/// whose fault a bad status is. The retry layer reads [`FailureKind`], and a
+/// divergence would mean one transport retrying what the other refuses.
+fn verdict_or_error(status: u16, url: &Url) -> Result<()> {
+    match classify_status(status) {
+        StatusVerdict::Endpoint => Err(anyhow::Error::new(ClassifiedFailure {
+            kind: FailureKind::Exit,
+            detail: format!(
+                "HTTP {status} from {url} — the Tor exit {}; a retry may land on a \
+                 different one",
+                StatusVerdict::Endpoint.phrase()
+            ),
+        })),
+        StatusVerdict::Refused => Err(anyhow::Error::new(ClassifiedFailure {
+            kind: FailureKind::Target,
+            detail: format!(
+                "HTTP {status} from {url} — {phrase}; retrying on another circuit \
+                 would not change its answer",
+                phrase = StatusVerdict::Refused.phrase()
+            ),
+        })),
+        StatusVerdict::Success => Ok(()),
+    }
+}
+
+/// Read buffer for a streamed body: big enough to keep syscalls rare, small
+/// enough that resident memory is a constant instead of the file's size.
+const STREAM_CHUNK: usize = 64 * 1024;
+
+/// Everything [`HttpResponse`] carries except the body, which went to disk.
+pub struct StreamedResponse {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub final_url: Url,
+    /// Decoded bytes that reached the file.
+    pub bytes: usize,
+}
+
+/// Fetches `url` and streams the body straight into `file`, following redirects.
+///
+/// `download` used to buffer the whole body before writing it, so a 500 MB
+/// download cost 500 MB of resident memory for no reason. Streaming bounds that
+/// to one read buffer. A gzipped response falls back to the buffered path:
+/// decoding it incrementally needs a synchronous writer over an async file, and
+/// compressed downloads are rare next to the binaries and archives this exists
+/// for.
+pub async fn fetch_to_file(
+    client: &TorClient<PreferredRuntime>,
+    url: Url,
+    opts: &FetchOptions,
+    file: &mut tokio::fs::File,
+) -> Result<StreamedResponse> {
+    validate_url(&url)?;
+    let fingerprint = pick_fingerprint(url.host_str().unwrap_or(""));
+    match tokio::time::timeout(
+        opts.timeout,
+        fetch_to_file_with_redirects(client, url.clone(), opts, fingerprint, file),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::Error::new(ClassifiedFailure {
+            kind: FailureKind::Path,
+            detail: format!(
+                "download of {url} timed out after {} s — the target may be slow or the \
+                 Tor circuit still building; the retry uses a fresh circuit, or raise the timeout",
+                opts.timeout.as_secs()
+            ),
+        })),
+    }
+}
+
+/// Follows redirects while streaming, writing only the final response's body.
+async fn fetch_to_file_with_redirects(
+    client: &TorClient<PreferredRuntime>,
+    url: Url,
+    opts: &FetchOptions,
+    fingerprint: &Fingerprint,
+    file: &mut tokio::fs::File,
+) -> Result<StreamedResponse> {
+    let mut url = url;
+    for _ in 0..=MAX_REDIRECTS {
+        validate_url(&url)?;
+        let (status, headers, bytes) = fetch_to_file_once(client, &url, opts, fingerprint, file)
+            .await
+            .with_context(|| format!("fetching {url} through Tor"))?;
+        if !is_redirect(status) {
+            verdict_or_error(status, &url)?;
+            return Ok(StreamedResponse {
+                status,
+                headers,
+                final_url: url,
+                bytes,
+            });
+        }
+        let location = headers
+            .get("location")
+            .context("redirect response without a Location header — cannot follow")?
+            .clone();
+        url = url
+            .join(&location)
+            .with_context(|| format!("resolving redirect target {location:?} from {url}"))?;
+    }
+    bail!("more than {MAX_REDIRECTS} redirects — giving up (the URL probably loops)")
+}
+
+/// One streamed request: connect, (TLS), write, read head, stream the body.
+async fn fetch_to_file_once(
+    client: &TorClient<PreferredRuntime>,
+    url: &Url,
+    opts: &FetchOptions,
+    fingerprint: &Fingerprint,
+    file: &mut tokio::fs::File,
+) -> Result<(u16, HashMap<String, String>, usize)> {
+    let host = url.host_str().context("URL has no host")?;
+    let port = url
+        .port_or_known_default()
+        .with_context(|| format!("URL {url} has no usable port"))?;
+    let stream = client
+        .connect((host, port))
+        .await
+        .with_context(|| format!("opening a Tor stream to {host}:{port}"))?;
+    let plain = Box::pin(stream);
+    if url.scheme() == "https" {
+        let tls = tls_connect(host, plain).await?;
+        exchange_to_file(Box::pin(tls), url, opts, fingerprint, file).await
+    } else {
+        exchange_to_file(plain, url, opts, fingerprint, file).await
+    }
+}
+
+/// Drives one streamed exchange: request → head → body into `file`.
+async fn exchange_to_file<S>(
+    stream: Pin<Box<S>>,
+    url: &Url,
+    opts: &FetchOptions,
+    fingerprint: &Fingerprint,
+    file: &mut tokio::fs::File,
+) -> Result<(u16, HashMap<String, String>, usize)>
+where
+    S: AsyncRead + AsyncWrite,
+{
+    let mut reader = tokio::io::BufReader::new(stream);
+    write_request(reader.get_mut(), url, fingerprint).await?;
+    let (status, headers) = read_head(&mut reader).await?;
+    let gzip = headers
+        .get("content-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+    if gzip {
+        // Buffered fallback — see `fetch_to_file`.
+        let body = read_body(&mut reader, &headers, opts.max_bytes).await?;
+        let bytes = body.len();
+        file.write_all(&body)
+            .await
+            .context("writing the response body")?;
+        return Ok((status, headers, bytes));
+    }
+    let bytes = stream_body(
+        &mut reader,
+        headers.get("transfer-encoding").map(String::as_str),
+        file,
+        opts.max_bytes,
+    )
+    .await?;
+    Ok((status, headers, bytes))
+}
+
+/// Streams a body (chunked or until EOF) into `file` under the byte cap.
+///
+/// The cap is checked by subtraction, never by addition: `written + read` would
+/// wrap for a cap near `usize::MAX` and hand the check a number that passed.
+async fn stream_body<R>(
+    stream: &mut R,
+    transfer_encoding: Option<&str>,
+    file: &mut tokio::fs::File,
+    limit: usize,
+) -> Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let chunked = transfer_encoding.is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let mut written = 0usize;
+    let mut buf = [0u8; STREAM_CHUNK];
+    if chunked {
+        loop {
+            let size = read_chunk_size(stream).await?;
+            if size == 0 {
+                return Ok(written); // trailing chunk; trailers end at a blank line we ignore
+            }
+            if size > limit.saturating_sub(written) {
+                bail!(
+                    "response body exceeds the {limit}-byte cap — narrow the target, \
+                     or raise max_bytes"
+                );
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                stream
+                    .read_exact(&mut buf[..want])
+                    .await
+                    .context("reading chunk data")?;
+                file.write_all(&buf[..want])
+                    .await
+                    .context("writing the response body")?;
+                written += want;
+                remaining -= want;
+            }
+            let mut crlf = [0u8; 2];
+            stream
+                .read_exact(&mut crlf)
+                .await
+                .context("reading chunk terminator")?;
+        }
+    } else {
+        loop {
+            let read = stream
+                .read(&mut buf)
+                .await
+                .context("reading the response body")?;
+            if read == 0 {
+                return Ok(written);
+            }
+            if read > limit.saturating_sub(written) {
+                bail!(
+                    "response body exceeds the {limit}-byte cap — narrow the target, \
+                     or raise max_bytes"
+                );
+            }
+            file.write_all(&buf[..read])
+                .await
+                .context("writing the response body")?;
+            written += read;
+        }
+    }
 }
 
 /// One request over a fresh Tor stream: connect, (TLS), write, read head, read body.
@@ -376,11 +593,18 @@ async fn read_head<R>(stream: &mut R) -> Result<(u16, HashMap<String, String>)>
 where
     R: AsyncBufRead + Unpin,
 {
+    // Bound what we are willing to *buffer*, not merely what we will parse.
+    // `read_until` grows its Vec until it sees a newline, so checking the
+    // running total only after the fact let a peer stream gigabytes inside one
+    // unterminated line and exhaust memory before MAX_HEAD_BYTES ever fired.
+    // Taking one byte past the cap keeps the "too large" verdict distinguishable
+    // from a head that happens to end exactly at it.
+    let mut head = (&mut *stream).take(MAX_HEAD_BYTES as u64 + 1);
     let mut lines: Vec<String> = Vec::new();
     let mut head_bytes = 0usize;
     loop {
         let mut line = Vec::new();
-        let read = stream
+        let read = head
             .read_until(b'\n', &mut line)
             .await
             .context("reading the response head")?;
@@ -481,7 +705,10 @@ where
         if read == 0 {
             return Ok(out);
         }
-        if out.len() + read > limit {
+        // Subtraction, not addition: see the note in `read_chunked`. `limit`
+        // comes from `max_bytes`, which a caller can set near `usize::MAX`,
+        // and `out.len() + read` would wrap past the check.
+        if read > limit.saturating_sub(out.len()) {
             bail!(
                 "response body exceeds the {limit}-byte cap — narrow the target, or raise max_bytes"
             );
@@ -497,20 +724,16 @@ where
 {
     let mut out = Vec::new();
     loop {
-        let mut size_line = Vec::new();
-        stream
-            .read_until(b'\n', &mut size_line)
-            .await
-            .context("reading a chunk size")?;
-        let size_line = String::from_utf8_lossy(&size_line);
-        let size_text = size_line.trim_end_matches(['\r', '\n']);
-        let size_text = size_text.split(';').next().unwrap_or("").trim(); // drop chunk extensions
-        let size = usize::from_str_radix(size_text, 16)
-            .with_context(|| format!("malformed chunk size {size_text:?}"))?;
+        let size = read_chunk_size(stream).await?;
         if size == 0 {
             return Ok(out); // trailing chunk; trailers end at a blank line we ignore
         }
-        if out.len() + size > limit {
+        // `size` is whatever the peer wrote in the chunk header, up to
+        // `usize::MAX`. Adding it to `out.len()` wrapped in release builds and
+        // passed the check, and the `vec![0u8; size]` below then asked the
+        // allocator for exabytes and aborted the process. Subtracting instead
+        // cannot overflow, so a hostile header is a clean error.
+        if size > limit.saturating_sub(out.len()) {
             bail!(
                 "response body exceeds the {limit}-byte cap — narrow the target, or raise max_bytes"
             );
@@ -527,6 +750,23 @@ where
             .await
             .context("reading chunk terminator")?;
     }
+}
+
+/// Reads one chunk-size line and parses it, dropping chunk extensions.
+async fn read_chunk_size<R>(stream: &mut R) -> Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut size_line = Vec::new();
+    stream
+        .read_until(b'\n', &mut size_line)
+        .await
+        .context("reading a chunk size")?;
+    let size_line = String::from_utf8_lossy(&size_line);
+    let size_text = size_line.trim_end_matches(['\r', '\n']);
+    let size_text = size_text.split(';').next().unwrap_or("").trim();
+    usize::from_str_radix(size_text, 16)
+        .with_context(|| format!("malformed chunk size {size_text:?}"))
 }
 
 /// Gunzips `raw`, refusing output larger than `limit` decoded bytes.
@@ -606,6 +846,95 @@ mod tests {
             2_000_000 * crate::net::GZIP_RAW_MULTIPLIER
         );
         assert_eq!(compressed_body_limit(2_000_000, false), 2_000_000);
+    }
+
+    // ---- streaming ----
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ravyra-stream-{tag}-{}.part", std::process::id()))
+    }
+
+    /// Streams `data` into a fresh temp file under `limit`, returning the
+    /// outcome and where it landed. Cleans its source up either way.
+    ///
+    /// Real files rather than a mock reader: tokio has no `io::Cursor`, and a
+    /// file is the honest stand-in for a socket anyway — both end at EOF and
+    /// both can hand back a partial read.
+    async fn stream(
+        tag: &str,
+        data: &[u8],
+        transfer_encoding: Option<&str>,
+        limit: usize,
+    ) -> (Result<usize>, std::path::PathBuf) {
+        let src = tmp(&format!("src-{tag}"));
+        tokio::fs::write(&src, data).await.unwrap();
+        let mut reader = tokio::io::BufReader::new(tokio::fs::File::open(&src).await.unwrap());
+        let out = tmp(&format!("dst-{tag}"));
+        let mut file = tokio::fs::File::create(&out).await.unwrap();
+        let result = stream_body(&mut reader, transfer_encoding, &mut file, limit).await;
+        drop(file);
+        tokio::fs::remove_file(&src).await.ok();
+        (result, out)
+    }
+
+    /// An EOF-terminated body lands in the file byte for byte, and the count
+    /// handed back is the count that reached disk.
+    #[tokio::test]
+    async fn an_eof_body_streams_to_the_file_byte_for_byte() {
+        let payload = b"the quick brown fox jumps over the lazy dog";
+        let (result, out) = stream("eof", payload, None, 1024).await;
+        assert_eq!(result.unwrap(), payload.len());
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), payload);
+        tokio::fs::remove_file(&out).await.ok();
+    }
+
+    /// Chunked framing is stripped: sizes and CRLFs never reach the file.
+    #[tokio::test]
+    async fn a_chunked_body_streams_to_the_file_byte_for_byte() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"5\r\nhello\r\n");
+        wire.extend_from_slice(b"6\r\n world\r\n");
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let (result, out) = stream("chunked", &wire, Some("chunked"), 1024).await;
+        assert_eq!(result.unwrap(), 11);
+        assert_eq!(tokio::fs::read(&out).await.unwrap(), b"hello world");
+        tokio::fs::remove_file(&out).await.ok();
+    }
+
+    /// A body past the cap is refused outright, not silently truncated — a
+    /// short file that claims to be the whole download is worse than an error.
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_refused_not_truncated() {
+        let (result, out) = stream("cap", &vec![b'x'; 5_000], None, 1_000).await;
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds the 1000-byte cap"),
+            "got: {error}"
+        );
+        tokio::fs::remove_file(&out).await.ok();
+    }
+
+    /// A chunk header of `usize::MAX` used to wrap `out.len() + size` in release
+    /// builds, pass the cap check, and then ask the allocator for exabytes —
+    /// which aborts the process instead of returning an error.
+    #[tokio::test]
+    async fn a_hostile_chunk_size_is_an_error_not_an_abort() {
+        // 16 hex digits: `usize::MAX` on a 64-bit target, unparseable elsewhere.
+        // Either way the answer must be an error, never a crash.
+        let wire = b"ffffffffffffffff\r\n".to_vec();
+        let (result, out) = stream("hostile", &wire, Some("chunked"), 1_024).await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "got: {error}");
+        tokio::fs::remove_file(&out).await.ok();
+    }
+
+    /// A cap near `usize::MAX` made `written + read` wrap and hand the check a
+    /// number that passed. Subtraction cannot wrap, so this streams fine.
+    #[tokio::test]
+    async fn a_cap_near_usize_max_does_not_wrap() {
+        let (result, out) = stream("wrap", &[b'y'; 100], None, usize::MAX).await;
+        assert_eq!(result.unwrap(), 100);
+        tokio::fs::remove_file(&out).await.ok();
     }
 }
 
