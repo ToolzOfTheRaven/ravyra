@@ -3,9 +3,9 @@
 //!
 //! # Network policy: the one direct connection
 //!
-//! Every other byte this harness sends leaves through Tor (`crate::net` and the
-//! `internet` tool). The updater is the deliberate exception, and it is worth
-//! saying why out loud rather than letting it read as a leak:
+//! The model endpoint is loopback-only by policy (`domain::model`), so this is
+//! the only outbound connection in the tree. Being the only one is worth saying
+//! out loud rather than letting it read as a leak:
 //!
 //! - Bootstrapping a circuit takes tens of seconds and fails outright in
 //!   Offline Mode, so `ravyra update` would be unusable exactly when someone is

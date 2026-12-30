@@ -73,7 +73,12 @@ fn loop_guard_exempt(call: &Value) -> bool {
 /// more of the same place. Counting the widening as a fresh call let a
 /// page-by-page stall restart the run counter forever.
 const VOLATILE_ARG_KEYS: [&str; 6] = [
-    "limit", "max_hits", "max_bytes", "char_offset", "context", "offset",
+    "limit",
+    "max_hits",
+    "max_bytes",
+    "char_offset",
+    "context",
+    "offset",
 ];
 
 /// Stable signature for a tool call, used by loop detection.

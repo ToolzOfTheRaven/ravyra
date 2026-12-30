@@ -1,34 +1,41 @@
-//! Shared HTTP policy for the two transports the harness speaks.
+//! Shared HTTP policy: the timeout ladder, the redirect budget, the status
+//! vocabulary and URL redaction.
 //!
-//! M12: ravyra keeps two HTTP stacks on purpose. The `internet` tool
-//! hand-rolls HTTP/1.1 over Arti `DataStream`s — an Arti stream is not a
-//! reqwest transport, so it cannot be merged into an ordinary client. What *can*
-//! be shared is the policy, and that is what this module is for: status
-//! verdicts, timeouts and body caps live here, so a change to one stack cannot
-//! silently leave the other behind.
+//! This module outlived most of its callers. It was written when ravyra spoke
+//! two HTTP dialects — `scoville` for the model endpoint, and a hand-rolled
+//! HTTP/1.1 stack over Arti `DataStream`s for the `internet` tool — and the
+//! point was to keep their *policy* in one place so a change to one could not
+//! silently leave the other behind. The `internet` stack and its Tor transport
+//! are gone; `llm` is the only consumer left, and it reads the timeouts,
+//! [`MAX_REDIRECTS`] and [`classify_status`] from here.
 //!
-//! The model endpoint no longer belongs to this module — it is served by
-//! `scoville`, which builds its own reqwest client. Since scoville 0.1.0-alpha.3
-//! that client bounds the connect phase (10s), checks the HTTP status before
-//! parsing an error body, and caps that body at 64 KiB; alpha.4 added a redirect
-//! budget, which `llm` sets from [`MAX_REDIRECTS`]. So the policy constants live
-//! here and are *read by* both stacks rather than duplicated — the constants
-//! scoville owns outright are removed from here instead of being left behind as
-//! dead code implying otherwise.
+//! What remains still earns one owner instead of scattered constants:
 //!
-//! The TLS trust decisions deliberately stay separate: the model endpoint is
-//! usually plain HTTP to a local server, while `internet` verifies against the
-//! Mozilla root set through Tor. That difference is the *reason* for two
-//! stacks, not an accident to paper over.
+//! - the timeout ladder ([`METADATA_TIMEOUT`] < [`RESPONSE_HEADER_TIMEOUT`] <
+//!   [`STREAM_IDLE_TIMEOUT`]), whose ordering is load-bearing — an outer bound
+//!   that fires first misattributes the stall;
+//! - the redirect budget, which `llm` hands to scoville's provider so a looping
+//!   URL fails loudly rather than being followed;
+//! - [`StatusVerdict`], which separates "your server is broken" from "this
+//!   request was refused" from "slow down" — collapsing an arm would tell the
+//!   user to retry a rate limit;
+//! - [`redact_url`], the one definition of a URL that is safe to echo. Nothing
+//!   calls it today because nothing echoes a URL any more; it stays because the
+//!   transcript is append-only, and the next endpoint that prints one must not
+//!   invent a second, looser redactor.
+//!
+//! The connect phase is bounded by scoville itself (10s), tighter than every
+//! bound here, so it is deliberately not a constant in this module. The body
+//! caps ([`MAX_HEAD_BYTES`], [`compressed_body_limit`]) came with the removed
+//! stack and are unreferenced outside this module's own tests.
 
 use std::time::Duration;
 
 /// Hard cap on redirects followed before a request fails loudly.
 ///
-/// Both stacks read this one number: the Tor stack follows it directly, and the
-/// model endpoint passes it to scoville's `with_max_redirects` (since alpha.4).
-/// Before that scoville followed reqwest's default of 10, so the same looping
-/// URL was refused here as "gives up" and kept being followed there as "works".
+/// The one number `llm` hands to scoville's `with_max_redirects`. Left unset,
+/// scoville follows reqwest's default of 10, so the budget published here would
+/// describe nothing the client actually did.
 pub const MAX_REDIRECTS: usize = 5;
 
 /// Upper bound on waiting for response headers after the request is sent.
@@ -213,9 +220,8 @@ pub fn is_endpoint_failure(status: u16) -> bool {
 
 /// What a status code says about *whose* fault a failure is.
 ///
-/// One vocabulary for both stacks. The Tor retry layer needs it to decide
-/// whether a different circuit could help; the model client needs it to tell
-/// the user "your server is broken" apart from "this request was refused".
+/// One vocabulary for whose fault a failure is. The model client needs it to
+/// tell the user "your server is broken" apart from "this request was refused".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusVerdict {
     /// Below 400: the request worked.

@@ -1,8 +1,11 @@
 //! Use case: run one agent turn (model → tool → model … → answer).
 //!
-//! There is no artificial round cap. Termination comes from the model producing
-//! a completed visible reply, cooperative cancellation through [`CancelToken`],
-//! or the pure [`LoopGuard`] / unparsable-tool ceilings in `ravyra-domain::turn`.
+//! There is no round *budget* to spend. Termination comes from the model
+//! producing a completed visible reply, cooperative cancellation through
+//! [`CancelToken`], or the ceilings in `ravyra-domain::turn`: [`LoopGuard`],
+//! the unparsable-tool counters, and `MAX_TOOL_ROUNDS` — the futility ceiling
+//! the guard cannot be, since it compares calls for identity and never sees a
+//! turn making slightly different versions of the same useless work.
 //! Context compaction is checked at the start of the turn via the gate and,
 //! when it fires, delegates to [`CompactContext`] through its public interface.
 
@@ -23,8 +26,8 @@ use ravyra_domain::session::{CompactionGate, GateVerdict, SessionId};
 use ravyra_domain::tokens::TokenProfile;
 use ravyra_domain::turn::{
     LoopGuard, LoopVerdict, MAX_EMPTY_VISIBLE_REPLIES, MAX_MID_TASK_NUDGES, MAX_TOOL_ROUNDS,
-    MAX_UNPARSABLE_TOOL_BLOCKS, MAX_UNPARSABLE_TOOL_CALLS, TurnState, WRAP_UP_ROUNDS,
-    fingerprint, looks_incomplete_reply,
+    MAX_UNPARSABLE_TOOL_BLOCKS, MAX_UNPARSABLE_TOOL_CALLS, TurnState, WRAP_UP_ROUNDS, fingerprint,
+    looks_incomplete_reply,
 };
 
 use crate::compact_context::CompactContext;

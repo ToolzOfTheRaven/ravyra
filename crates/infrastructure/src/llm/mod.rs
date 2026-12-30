@@ -26,8 +26,9 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-// M12: these bounds are shared with the Tor HTTP stack through `crate::net`,
-// so the two transports cannot drift apart on timeout policy.
+// M12: the timeout ladder and redirect budget live in `crate::net` so the policy
+// has one owner rather than a constant per call site; `MAX_REDIRECTS` is handed
+// to scoville's provider so a looping URL fails loudly instead of being followed.
 use crate::net::{
     MAX_REDIRECTS, METADATA_TIMEOUT, RESPONSE_HEADER_TIMEOUT, STREAM_IDLE_TIMEOUT, classify_status,
 };
@@ -113,10 +114,10 @@ impl LlmClient {
         let mut config =
             OpenAiCompatibleConfig::new(LOCAL_PROVIDER_ID, "Ravyra endpoint", base_url)
                 .with_default_model(model)
-                // The redirect budget is the *shared* one. Left unset, scoville
-                // follows reqwest's default of 10 hops while the Tor stack stops
-                // at 5 — so the same looping URL was "gives up" over here and
-                // "still working" over there. One number, two stacks.
+                // The redirect budget is the *shared* one, owned by `crate::net`.
+                // Left unset, scoville follows reqwest's default of 10 hops, so
+                // the harness's stated budget of 5 would be a comment rather than
+                // a rule.
                 .with_max_redirects(MAX_REDIRECTS);
         if let Some(key) = api_key {
             config = config.with_api_key(key);
