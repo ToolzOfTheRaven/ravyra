@@ -546,6 +546,29 @@ mod content_integrity {
         }
     }
 
+    /// Collapse runs of whitespace to a single space.
+    ///
+    /// A terminal cell cannot hold a tab, so the renderer expands one to spaces
+    /// at the next tab stop. Comparing collapsed whitespace still catches the
+    /// bug this test was written for — a dropped tab merged `tab` and `here`
+    /// into `tabhere` — without demanding an unrenderable literal tab.
+    fn collapse_spaces(text: &str) -> String {
+        let mut out = String::new();
+        let mut in_space = false;
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                in_space = true;
+                continue;
+            }
+            if in_space && !out.is_empty() {
+                out.push(' ');
+            }
+            in_space = false;
+            out.push(ch);
+        }
+        out
+    }
+
     /// Tool output must stay reachable, not be silently truncated away.
     #[test]
     fn tool_output_survives_rendering() {
@@ -564,7 +587,7 @@ mod content_integrity {
                 );
                 if output.len() < 40 {
                     assert!(
-                        pane.contains(output.trim()),
+                        collapse_spaces(&pane).contains(&collapse_spaces(output.trim())),
                         "{w}x{h}: lost tool output {output:?}"
                     );
                 }

@@ -35,6 +35,7 @@ pub fn wrap_line_hanging(
     width: u16,
     prefix: &[Span<'static>],
 ) -> Vec<Line<'static>> {
+    let line = expand_tabs(line);
     let width = width.max(1) as usize;
     let total: usize = line_width(&line);
     if total <= width {
@@ -58,6 +59,47 @@ fn line_width(line: &Line<'_>) -> usize {
 
 fn cell_width(span: &Span<'_>) -> usize {
     UnicodeWidthStr::width(span.content.as_ref())
+}
+
+/// Columns per tab stop.
+const TAB_STOP: usize = 4;
+
+/// Expand tabs to spaces at the next tab stop, before any width is measured.
+///
+/// A tab has no display width — `UnicodeWidthChar::width` of one is `None`, so
+/// every `unwrap_or(0)` in this module scores it as zero cells. Ratatui writes
+/// it into a cell and the next character lands on that same cell, overwriting
+/// it: `"tab\there"` reached the screen as `"tabhere"`, silently merging two
+/// words. Tool output is full of tabs (cargo, ls columns, Makefiles, Go), so
+/// this is not an edge case.
+fn expand_tabs(line: Line<'static>) -> Line<'static> {
+    if !line.spans.iter().any(|span| span.content.contains('\t')) {
+        return line;
+    }
+    let mut column = 0usize;
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|span| {
+            if !span.content.contains('\t') {
+                column += UnicodeWidthStr::width(span.content.as_ref());
+                return span;
+            }
+            let mut text = String::with_capacity(span.content.len());
+            for ch in span.content.chars() {
+                if ch == '\t' {
+                    let pad = TAB_STOP - (column % TAB_STOP);
+                    text.push_str(&" ".repeat(pad));
+                    column += pad;
+                } else {
+                    text.push(ch);
+                    column += UnicodeWidthChar::width(ch).unwrap_or(0);
+                }
+            }
+            Span::styled(text, span.style)
+        })
+        .collect();
+    Line::from(spans)
 }
 
 /// One layout unit of a line: a run of whitespace (`space == true`) or of
@@ -240,8 +282,6 @@ fn split_by_cells(text: &str, width: usize) -> (String, usize) {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::prelude::Stylize;
-
     use super::*;
 
     /// Plain wrap (no hanging prefix) — the prefix-less call shape.
