@@ -96,8 +96,12 @@ selection keeps working.
 
 ## slash commands
 
-`/help` · `/clear` · `/models` · `/customprovider` · `/persona` ·
-`/plan on|off|status` · `/sessions` · `/doctor` · `/themes` · `/quit`
+`/help` · `/clear` · `/forget` · `/models` · `/customprovider` · `/persona` ·
+`/plan on|off|status` · `/sessions` · `/skills` · `/mcp` · `/doctor` ·
+`/themes` · `/quit`
+
+Every installed skill also contributes a `/skill:<name>` command, so the palette
+lists the skills that actually exist rather than a prefix that may match none.
 
 Everything else typed with a leading `/` goes to the model.
 
@@ -170,10 +174,12 @@ emits them as **text**, not native function-calling:
 | 🎨 | `draw` | a persistent RGBA raster studio, 48 actions, undo, palettes |
 | 👁️ | `view_image` | show an image to the model — only advertised to vision models |
 
-Independent calls in one message run **concurrently** — `read`, `seek` and `view_image`
-are whitelisted, everything else stays sequential, and results always come back in the
-order they were issued. `bash` is deliberately not whitelisted: it owns the working
-directory, so two of them racing would make `pwd` a lie.
+Independent calls in one message run **concurrently**. The whitelist is `read`,
+`seek`, `view_image`, `write` and `edit` — the last two only across *different*
+paths, because a second edit's `old_string` is judged against bytes the first one
+changed. Everything else stays sequential, and results always come back in the
+order they were issued. `bash` is deliberately not whitelisted: it owns the
+working directory, so two of them racing would make `pwd` a lie.
 
 The contract behind all of them — *the model is the user*, guardrails before mutation,
 errors as prompts, successes carrying their own evidence — is in

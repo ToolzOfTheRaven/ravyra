@@ -46,7 +46,7 @@ Updating later is just `ravyra update`.
 
 ## what this is
 
-You already run an AI at home. Ravyra is the part you talk to. You tell her what you want in plain language and she goes and does it: reads your files, edits them, runs commands, remembers what you talked about yesterday, looks things up on the web.
+You already run an AI at home. Ravyra is the part you talk to. You tell her what you want in plain language and she goes and does it: reads your files, edits them, runs commands, remembers what you talked about yesterday.
 
 She is not a chatbot. A chatbot tells you how to do something. Ravyra does it, and then tells you what she changed.
 

@@ -21,8 +21,8 @@ cargo run -- "read src/main.rs and summarize it"  # one-shot
 ```
 
 `rust-toolchain.toml` pins the toolchain. Tests are inline in the module they
-cover, `#[tokio::test]` for async. Five tests are `#[ignore]`d with a reason —
-one writes the README screenshot by hand, the rest need a live inference
+cover, `#[tokio::test]` for async. Two tests are `#[ignore]`d with a reason —
+one writes the README screenshot by hand, the other needs a live inference
 server. Do not unignore them to make a run look greener.
 
 > `SIGXFSZ` while linking is a shell `ulimit -f` cap, not a compiler bug. Use

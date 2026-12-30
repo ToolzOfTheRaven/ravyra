@@ -6,6 +6,22 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A futility ceiling the loop guard cannot be.** `LoopGuard` fires on an
+  *identical* call returning an *identical* result, so a turn making slightly
+  different versions of the same useless work — four `seek` queries with four
+  different match sets — satisfies neither trigger and runs until the user types
+  "stop looping". Counting rounds is the only detector that sees that shape.
+  `MAX_TOOL_ROUNDS` (60) ends the turn, with a wrap-up request 10 rounds early
+  (`WRAP_UP_ROUNDS`) so a model that can comply produces an answer instead of a
+  silent stop. Applied to both turn loops, `run_turn` and the api worker; each
+  keeps its own file's ceiling convention (`TurnStopped` / `Err`) rather than
+  inventing a third, and the worker records the stop in the session so the next
+  turn does not restart the same sweep from round one. Volatile argument keys
+  (`limit`, `offset`, `max_hits`, `char_offset`, `context`, `max_bytes`) are
+  dropped from the call signature, or pagination alone would read as progress.
+
 ### Removed
 
 - **The internet stack is gone.** No tool reaches the network: `internet` (fetch
@@ -27,7 +43,9 @@ All notable changes to ravyra. The format follows
   workarounds, and points at what a user can do about it: configure an MCP server
   that provides the capability. A test pins that wording and asserts the old
   policy is gone.
-- `ravyra update` is now the only outbound connection in the tree.## [0.3.5] — 2026-12-30
+- `ravyra update` is now the only outbound connection in the tree.
+
+## [0.3.5] — 2026-12-30
 
 The release that made `internet` behave like a guest on someone else's network.
 Everything here comes from one audit of the tool. The behaviour changes were
@@ -488,7 +506,7 @@ missing files, which is why they are worth reading rather than skimming.
   existing store needs no migration.
 - **Every project gets its own journal.** `~/.ravyra/projects/<slug>/journal.md`
   holds what is only true of that codebase, and the personal journal keeps
-  following Mike everywhere — project trivia and personal continuity were sharing
+  following the user everywhere — project trivia and personal continuity were sharing
   one file. The slug carries the full absolute path so two checkouts of the same
   project do not collide, and an unparseable scope is refused rather than
   silently picked.

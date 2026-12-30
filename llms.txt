@@ -35,7 +35,7 @@ behavior, find which half owns it before you edit.
 
 ## Core concepts
 
-- **Tool protocol**: tools are not OpenAI native function-calling. The model emits ```tool {"tool": "..."}``` JSON blocks as text; results come back as `role: "user"` messages prefixed `TOOL_RESULT:`. A message may carry several tool calls: independent ones run concurrently (only `read`, `seek` and `view_image` are whitelisted, `bash` is not), and results always come back in issue order.
+- **Tool protocol**: tools are not OpenAI native function-calling. The model emits ```tool {"tool": "..."}``` JSON blocks as text; results come back as `role: "user"` messages prefixed `TOOL_RESULT:`. A message may carry several tool calls: independent ones run concurrently (`read`, `seek`, `view_image`, `write` and `edit` are whitelisted — the last two only across different paths; `bash` is not), and results always come back in issue order.
 - **Tool ergonomics**: every tool contract follows the same principles — optimize the loop not the call, keep evidence contiguous, errors are prompts, guardrails before mutation.
 - **Configuration**: CLI flags and `RAVYRA_*` environment variables, plus the files under `~/.ravyra/` (persona, settings, models, mcp, memory, journal, sessions).
 - **Skills**: drop a folder with a `SKILL.md` into `~/.ravyra/skills/` and it is advertised to the model by name and description only; full instructions stay out of context until read.

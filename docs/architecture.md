@@ -144,9 +144,9 @@ skills.rs    Recursive ~/.ravyra/skills discovery, SKILL.md frontmatter parsing,
 llm.rs       LlmClient: registers the local provider, folds its stream events,
              ```tool block extraction, visible_reply(), fetch_context_window(),
              cancel watcher. The wire protocol is scoville's, not ours
-net.rs       Shared HTTP policy for BOTH transports: redirect budget, head cap,
-             zip-bomb bound, timeouts, status verdicts, and `redact_url` — the
-             one definition of what a URL looks like when it is safe to echo
+net.rs       Shared HTTP policy: the timeout ladder, the redirect budget, status
+             verdicts and `redact_url`. Written when two stacks shared it; the
+             `internet` stack is gone and `llm` is the only consumer left
  tokens.rs   Character-class token estimation + live calibration against the
              server's own usage.prompt_tokens
 compaction.rs Layered compaction: hysteresis trigger, L1 tombstones, 10-section
@@ -167,7 +167,8 @@ session.rs   Append-only JSONL transcripts scoped by working directory
 agent/mod.rs      WorkerCommand enum, run(): one-shot | TUI
 agent/worker.rs   The interactive worker: command handling, worker state
 agent/turn.rs     One turn: stream → parse → dispatch or finish, compaction gate
-agent/loop_guard  No-progress repetition detection (NOT a round cap)
+agent/loop_guard  No-progress repetition detection; the round ceiling is
+                  `domain::turn::MAX_TOOL_ROUNDS`, not this
 agent/prompt.rs   init_session(): system message assembly
 agent/one_shot.rs Buffered single-message conversation
 agent/diff.rs     Old/new edit previews (neutral `EditPreview`)
@@ -223,8 +224,9 @@ tui/render/       markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 3. Each turn (`agent/turn.rs`): compaction check → `LlmClient::chat_stream` →
    parse the reply. A ```tool {...}``` block goes through
    `tools::dispatch(&mut ToolContext, …)`; the JSON result is fed back as a
-   `role: "user"` message prefixed `TOOL_RESULT:`; repeat. No artificial round
-   limit. Otherwise the turn is done.
+   `role: "user"` message prefixed `TOOL_RESULT:`; repeat. Otherwise the turn is
+   done. Termination is the model's own, plus the ceilings in `domain::turn`:
+   `MAX_TOOL_ROUNDS`, the loop guard and the unparsable-tool counters.
 4. Every session is `~/.ravyra/sessions/session-<unix-ts>.jsonl`: line one is a
    metadata record with the canonical `working_dir`, every later line is a
    message appended immediately (crash-safe by design — keep it that way).
@@ -261,6 +263,16 @@ Read this before changing `agent/` or `llm.rs`.
   correctness.
 - `fanout::MAX_BATCH = 8` caps one turn. Overflow is dropped with a note rather
   than executed, so a model emitting fifty blocks costs one turn, not fifty.
+- **`domain::turn::MAX_TOOL_ROUNDS` (60) is the futility ceiling `LoopGuard`
+  cannot be.** The guard fires on an *identical* call returning an *identical*
+  result; a turn making four slightly different `seek` queries satisfies neither
+  trigger and runs until the user types "stop looping". Counting rounds is the
+  only detector that sees that shape. A wrap-up request goes out 10 rounds early
+  (`WRAP_UP_ROUNDS`) so a model that can comply answers instead of stopping
+  silently, and the api worker records the stop in the session so the next turn
+  does not restart the same sweep from round one. Volatile argument keys (`limit`,
+  `offset`, `max_hits`, `char_offset`, `context`, `max_bytes`) are dropped from
+  the call signature, or pagination alone would read as progress.
 - **There is no dependency DAG, and that is a measurement, not an oversight.** A
   topological executor was built and declined: under 1% of assistant messages
   carried more than one tool call, and those batches are flat — a scheduler would
@@ -355,7 +367,9 @@ web, the answer is an MCP server the user configures — not a workaround.
 - **Secrets are redacted at every echo site, not at the entry point.** A URL echoed
   through an error path bypasses any guard placed only on the way in, and error
   text is the part that lands back in the transcript. `net::redact_url` is the one
-  definition; every site that prints a URL goes through it.
+  definition of a safe URL. Nothing calls it today, because nothing echoes a URL
+  any more — it stays so the next site that prints one does not invent a second,
+  looser redactor. Keep that true if you add an echo site.
 - **`main.rs` parses `ArgMatches` before `Cli`.** `Cli::parse()` discards the
   value source, and `ArgSources` needs it to tell "the user typed this endpoint"
   from "this is the clap default" — which decides whether `models.yaml` wins at
@@ -383,7 +397,7 @@ web, the answer is an MCP server the user configures — not a workaround.
 - **Tests**: inline in the module they cover, `#[tokio::test]` for async. A guard
   test must fail on the bug it guards — revert the fix and watch it go red, or it
   is decoration.
-- **Size**: keep functions small and single-purpose. The harness is ~69k lines and
+- **Size**: keep functions small and single-purpose. The harness is ~60k lines and
   the recent history is all *splits*; a new 2000-line file is a regression, not a
   feature.
 
