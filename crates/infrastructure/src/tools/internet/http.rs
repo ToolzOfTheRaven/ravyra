@@ -94,19 +94,28 @@ pub fn classify(error: &anyhow::Error) -> FailureKind {
         .map_or(FailureKind::Path, |failure| failure.kind)
 }
 
-/// The identity this client presents: one honest user agent, never rotated.
+/// The identity this client presents: one user agent, never rotated.
 ///
-/// This used to cycle three fake Firefox/Chrome fingerprints per host, with the
-/// comment "so one fingerprint
-/// doesn't accumulate reputation" — which is bot-detection evasion, and it
-/// contradicted `download.rs`, which claims to avoid impersonation theatre.
-/// A site that blocks an honest agent has made a decision about us; the remedy
-/// is to say so, not to put on another browser.
+/// The string is a headless-Chrome fingerprint, chosen over the app name so a
+/// site that answers `ravyra/…` with a 403 answers a browser-shaped agent
+/// instead.
+///
+/// That reverses the policy that stood here before — one honest agent, never a
+/// browser it is not — and the argument is kept on the record rather than
+/// deleted, because it is still true and someone should be able to read what it
+/// cost: a browser-shaped UA is bot-detection evasion, it makes a site's block
+/// of us indistinguishable from its block of a real browser, and the repo URL
+/// that made a block actionable went away with the app name. The policy changed
+/// by decision, not by accident.
+///
+/// What did *not* change is the rotation. The code before this cycled three
+/// fake Firefox/Chrome fingerprints per host "so one fingerprint doesn't
+/// accumulate reputation"; that stays out, and one identity stays pinned on the
+/// bytes that leave the process.
 pub const FINGERPRINT: Fingerprint = Fingerprint {
     user_agent: concat!(
-        "ravyra/",
-        env!("CARGO_PKG_VERSION"),
-        " (+https://github.com/ToolzOfTheRaven/ravyra)"
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ",
+        "HeadlessChrome/120.0.0.0 Safari/537.36"
     ),
     accept: "*/*",
     accept_language: "en",
@@ -121,8 +130,14 @@ pub struct Fingerprint {
 }
 
 impl Fingerprint {
-    /// The product token a `User-agent:` line answers to, and the token a
-    /// robots.txt `User-agent:` group names.
+    /// The product token a robots.txt `User-agent:` group names.
+    ///
+    /// Deliberately *not* derived from [`Fingerprint::user_agent`], and the two
+    /// no longer agree: the wire carries a browser string while robots matching
+    /// stays on our own name. That is the safe direction to be wrong in —
+    /// honouring rules written for `ravyra` can only apply more restrictions
+    /// than we are obliged to — whereas matching on browser tokens would let a
+    /// site's `User-agent: Chrome` rules pass straight by unnoticed.
     pub fn agent_token(self) -> &'static str {
         "ravyra"
     }
@@ -590,8 +605,8 @@ fn tls_config() -> rustls::ClientConfig {
         .clone()
 }
 
-/// Writes an honest GET (HTTP/1.1, `Connection: close` so the body ends at EOF
-/// — no keep-alive bookkeeping) under ravyra's own user agent.
+/// Writes a GET (HTTP/1.1, `Connection: close` so the body ends at EOF — no
+/// keep-alive bookkeeping) under [`FINGERPRINT`]'s user agent.
 async fn write_request<S>(stream: &mut Pin<Box<S>>, url: &Url) -> Result<()>
 where
     S: AsyncWrite,
@@ -875,21 +890,36 @@ mod tests {
         assert_eq!(classify_status(200), StatusVerdict::Success);
     }
 
-    /// Phase 5: the request must name ravyra, not a browser it is not. A fake
-    /// UA is bot-detection evasion, and it also makes a 403 impossible to
-    /// interpret — the site would be refusing something that was never sent.
+    /// The user agent is pinned to the exact string, not merely "browser-ish".
+    ///
+    /// This test used to assert the opposite — that the agent names ravyra and
+    /// carries no browser token at all. The policy reversed by decision, so what
+    /// it now guards is the other half of the property that mattered: the string
+    /// is *exact* and *stable*. A UA that drifts (a version bump, a reflowed
+    /// `concat!`) changes what every fetch presents, and that deserves to fail
+    /// loudly rather than quietly.
     #[test]
-    fn the_request_identifies_itself_as_ravyra_and_not_as_a_browser() {
-        let ua = FINGERPRINT.user_agent;
-        assert!(ua.starts_with("ravyra/"), "not honest: {ua}");
-        assert!(
-            !ua.contains("Mozilla") && !ua.contains("Chrome") && !ua.contains("Firefox"),
-            "still impersonating a browser: {ua}"
+    fn the_user_agent_is_the_exact_string_we_agreed_on() {
+        assert_eq!(
+            FINGERPRINT.user_agent,
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+             HeadlessChrome/120.0.0.0 Safari/537.36"
         );
-        // The repo URL is what makes a block actionable rather than mysterious.
+    }
+
+    /// The robots token stays `ravyra` even though the wire says Chrome.
+    ///
+    /// Pinned because the two are now free to disagree, and nothing but this
+    /// test notices if someone "helpfully" derives one from the other. Honouring
+    /// rules written for our own name is the conservative direction; matching on
+    /// browser tokens would silently drop a site's `User-agent: Chrome` rules.
+    #[test]
+    fn the_robots_token_is_our_name_not_the_browser_string() {
+        assert_eq!(FINGERPRINT.agent_token(), "ravyra");
         assert!(
-            ua.contains("github.com/ToolzOfTheRaven/ravyra"),
-            "got: {ua}"
+            !FINGERPRINT.user_agent.contains(FINGERPRINT.agent_token()),
+            "the UA carries the robots token, so this test no longer proves they \
+             are independent — if that is now intended, delete the test"
         );
     }
 
@@ -946,26 +976,27 @@ mod tests {
         wire
     }
 
-    /// Phases 4 and 5, asserted on the bytes that actually leave the process.
+    /// The identity that actually leaves the process, asserted on the wire.
     ///
-    /// A test on `FINGERPRINT.user_agent` only proves a constant is honest; this
-    /// proves the constant is the thing that gets *written*.
+    /// A test on `FINGERPRINT.user_agent` only proves a constant exists; this
+    /// proves the constant is the thing that gets *written*. It used to assert
+    /// the opposite — that the wire named ravyra and carried no browser token —
+    /// which is the policy this reversed. The property worth keeping is the
+    /// structural one: exactly one `User-Agent` line, holding exactly the
+    /// configured string, and no credentials anywhere in the request.
     #[tokio::test]
-    async fn the_wire_request_names_ravyra_and_carries_no_credentials() {
+    async fn the_wire_request_carries_one_identity_and_no_credentials() {
         let url = Url::parse("https://example.com/a/b?q=rust").unwrap();
         let wire = wire_text(&url).await;
         let mut lines = wire.lines();
         assert_eq!(lines.next(), Some("GET /a/b?q=rust HTTP/1.1"));
         assert_eq!(lines.next(), Some("Host: example.com"));
         let ua = lines.find(|l| l.starts_with("User-Agent: ")).unwrap();
-        assert!(ua.contains("ravyra/"), "not honest: {ua}");
-        // Phase 5: no browser impersonation anywhere in the request.
-        for banned in ["Mozilla", "Chrome", "Firefox", "Safari"] {
-            assert!(
-                !wire.contains(banned),
-                "{banned} is still on the wire: {wire}"
-            );
-        }
+        assert_eq!(
+            ua,
+            format!("User-Agent: {}", FINGERPRINT.user_agent),
+            "the wire does not carry the configured agent: {ua}"
+        );
         // One identity, one UA line — rotation would mean several or a per-host cache.
         // Counted over the whole text: `lines` was already advanced past the UA
         // by the `find` above, so filtering it again would count the remainder.

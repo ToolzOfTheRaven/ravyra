@@ -20,13 +20,20 @@ recorded where the behaviour lives — the module that implements it.
   message says we stopped rather than just failing. A 5xx still blames the exit
   and is still retried: a broken relay genuinely is not the site's fault, and
   losing that would cost every transient failure.
-- **One honest user agent.** `ravyra/<version> (+<repo>)`, never rotated. The old
-  code cycled three fake Firefox/Chrome fingerprints per host "so one fingerprint
-  doesn't accumulate reputation" — bot-detection evasion, and it contradicted
-  `download.rs`, which claimed to avoid impersonation theatre. A site that blocks
-  an honest agent has made a decision about us; the repo URL makes a block
-  actionable rather than mysterious. Pinned on the bytes that actually leave the
-  process, not just on the constant.
+- **The user agent is a headless-Chrome string.** `fetch` and `download` now
+  present `Mozilla/5.0 (X11; Linux x86_64) … HeadlessChrome/120.0.0.0
+  Safari/537.36` instead of `ravyra/<version> (+<repo>)`, so a site that answers
+  the app name with a 403 answers a browser-shaped agent instead. This reverses
+  the honest-agent policy recorded below, and the argument for that policy is
+  kept in `FINGERPRINT`'s doc comment rather than deleted — it is still true, and
+  what it cost is worth reading: a browser-shaped UA is bot-detection evasion,
+  and it makes a site's block of us indistinguishable from its block of a real
+  browser. The repo URL that made a block actionable went away with the app name.
+  What did *not* return is rotation: the original code cycled three fake
+  Firefox/Chrome fingerprints per host, and one identity stays pinned on the
+  bytes that leave the process. robots.txt matching still keys on the `ravyra`
+  token, so rules written for our own name are still honoured — the two now
+  disagree on purpose, and a test says so.
 - **robots.txt is honoured.** Parsed per host and cached for 24 h, with
   longest-match-wins `Allow`/`Disallow` and `Crawl-delay`. A transport failure or
   a 404 is permissive — one bad circuit must not disable the session — while a

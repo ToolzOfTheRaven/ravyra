@@ -88,6 +88,11 @@ pub fn parse(body: &str) -> Robots {
 }
 
 /// Whether any listed agent is ours, or the wildcard.
+///
+/// "Ours" is the `ravyra` token, *not* the browser string the wire now carries —
+/// see [`super::http::Fingerprint::agent_token`] for why those two deliberately
+/// disagree. Honouring rules written for our own name is the conservative
+/// direction; matching on browser tokens would silently drop them.
 fn applies_to_us(agents: &[String]) -> bool {
     agents
         .iter()
