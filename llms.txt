@@ -3,8 +3,8 @@
 > A cosy, local-first agent harness in Rust: one binary that talks to any local
 > OpenAI-compatible LLM server, runs an agent loop with file, bash, memory and
 > media tools, and renders a ratatui TUI. No cloud, no API key required, no
-> telemetry — the model runs on loopback and the only network path is an
-> in-process Tor client used by the `internet` tool.
+> telemetry — the model runs on loopback, no tool reaches the network, and the only
+> outbound connection left in the tree is `ravyra update`.
 
 ravyra is the harness Ravyra itself runs on. It is single-user by design: the
 endpoint policy is unconditionally loopback-only, `bash` runs unsandboxed because
@@ -44,9 +44,8 @@ behavior, find which half owns it before you edit.
 ## Built-in tools
 
 `read`, `write`, `edit`, `seek`, `bash`, `jobs`, `remember`, `journal`, `context`,
-`internet`, `draw`, `view_image`, plus one dynamic `mcp__` arm
-per installed MCP tool. `internet` is the only network-capable tool and offers `fetch`
-and `download` over hand-rolled HTTP/1.1 on Arti `DataStream`s.
+`draw`, `view_image`, plus one dynamic `mcp__` arm per installed MCP tool. No tool
+reaches the network; the one outbound connection left in the tree is `ravyra update`.
 
 ## Building and verifying
 
