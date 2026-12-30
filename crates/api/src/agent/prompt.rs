@@ -5,19 +5,26 @@ use serde_json::{Value, json};
 use ravyra_infrastructure::config::Config;
 use ravyra_infrastructure::journal;
 use ravyra_infrastructure::memory;
-use ravyra_infrastructure::prompt::system_prompt;
+use ravyra_infrastructure::prompt::system_prompt_with_network;
 use ravyra_infrastructure::session::Session;
 use ravyra_infrastructure::skills;
 use ravyra_infrastructure::tools;
 
-/// The system message for a session: persona + tool schemas + skill catalog
-/// + durable memory facts + journal excerpt + image capability note.
+/// The system message for a session: persona, tool schemas, skill catalog,
+/// durable memory facts, journal excerpt, image capability note, and the
+/// network verdict this machine was actually measured to have.
+///
+/// The network state travels from `config.network`, which the startup probe
+/// fills in, and NOT from `system_prompt` — that variant hardcodes `Unknown`
+/// and would freeze "not probed" into every turn of a run whose probe had
+/// already answered. This is the one production caller, so the verdict lands
+/// on the TUI seed, the one-shot path and every worker re-seed at once.
 pub(crate) fn system_message(config: &Config) -> Value {
     json!({
         "role": "system",
         "content": format!(
             "{}\n\nAvailable tools:\n{}{}{}{}{}",
-            system_prompt(&config.persona),
+            system_prompt_with_network(&config.persona, config.network),
             tools::tool_schemas(config),
             skills_note(config),
             memory_note(config),
@@ -487,6 +494,85 @@ mod tests {
         assert!(
             note.contains("Image input: enabled"),
             "capability note present"
+        );
+    }
+
+    /// Regression guard for the verdict-never-arrived bug: `system_message` used
+    /// to call `system_prompt`, which hardcodes `NetworkState::Unknown`, so a
+    /// startup probe that answered `Online` still seeded "not probed" into every
+    /// turn of the run. The measured verdict has to travel on `config.network`.
+    #[test]
+    fn system_message_carries_the_measured_network_verdict() {
+        let (config, _dir) = temp_config();
+        let content = |cfg: &Config| -> String {
+            system_message(cfg)["content"].as_str().unwrap().to_string()
+        };
+
+        // Exactly one policy line, whichever arm it is — a collapsed or doubled
+        // rule would hand one machine another's permissions.
+        for state in [
+            ravyra_infrastructure::network::NetworkState::Online,
+            ravyra_infrastructure::network::NetworkState::Offline,
+            ravyra_infrastructure::network::NetworkState::Unknown,
+        ] {
+            let mut cfg = config.clone();
+            cfg.network = state;
+            let text = content(&cfg);
+            // The offline arm carries `{user_name}`, which the prompt resolves.
+            // Comparing raw policy text would fail on that one arm alone, so
+            // every arm is compared after the same substitution the prompt does.
+            let rendered = |s: ravyra_infrastructure::network::NetworkState| -> String {
+                s.policy()
+                    .replace("{user_name}", cfg.persona.display_name())
+            };
+            assert_eq!(
+                text.matches("- NETWORK POLICY:").count(),
+                1,
+                "{state:?} renders exactly one policy line"
+            );
+            assert!(
+                text.contains(&rendered(state)),
+                "{state:?} renders its own rule"
+            );
+
+            // And no other arm's rule leaks in beside it.
+            for other in [
+                ravyra_infrastructure::network::NetworkState::Online,
+                ravyra_infrastructure::network::NetworkState::Offline,
+                ravyra_infrastructure::network::NetworkState::Unknown,
+            ] {
+                if other != state {
+                    assert!(
+                        !text.contains(&rendered(other)),
+                        "{other:?}'s rule must not appear alongside {state:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The offline rule is the only arm that addresses the user by placeholder,
+    /// and `system_message` is what resolves it — an unsubstituted `{user_name}`
+    /// in the prompt would be a literal brace in front of the model.
+    #[test]
+    fn system_message_resolves_the_user_placeholder() {
+        let (mut config, _dir) = temp_config();
+        config.network = ravyra_infrastructure::network::NetworkState::Offline;
+        let message = system_message(&config);
+        let text = message["content"].as_str().unwrap();
+        assert!(
+            !text.contains("{user_name}"),
+            "the placeholder is substituted, not shipped raw"
+        );
+        // The name has to fill the rule specifically: the prompt mentions the
+        // persona elsewhere too, so a bare "contains the name" would pass on
+        // an unrelated occurrence and miss an unsubstituted rule.
+        let resolved = ravyra_infrastructure::network::NetworkState::Offline
+            .policy()
+            .replace("{user_name}", config.persona.display_name());
+        assert!(
+            text.contains(&resolved),
+            "the offline rule arrives with the name already filled in"
         );
     }
 }
