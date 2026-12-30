@@ -1,0 +1,53 @@
+name: ci
+
+# The three commands AGENTS.md asks every change to match by hand. Until now the
+# only workflow was release.yml, which builds and publishes on a tag with no
+# test, no lint and no fmt check — so a red `main` could be tagged and shipped to
+# everyone who runs `curl | sh`. That is how the unused import and the failing
+# tab test landed. This file is the safety net that was missing.
+#
+# Deliberately does NOT unignore the five `#[ignore]`d tests: one writes the
+# README screenshot by hand and the rest need a live inference server or a real
+# Tor bootstrap. Unignoring them to make a run look greener is the wrong move
+# (AGENTS.md says so plainly).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Concurrency, so a burst of pushes to one branch does not queue up runners.
+# An in-flight run on main is never cancelled — only superseded PR runs are.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt · clippy · test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # Same cache action release.yml already uses, keyed the same way so the
+      # two workflows share warm artifacts.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        # The bar is passed explicitly here rather than via a global RUSTFLAGS:
+        # RUSTFLAGS would also apply to dependencies, so a warning inside a
+        # third-party crate would fail this job for something we do not own.
+        run: cargo clippy --all --all-targets -- -D warnings
+
+      # Separate step from clippy so a failure names the bar that broke.
+      - name: test
+        run: cargo test --all
