@@ -46,9 +46,8 @@ pub async fn run_tui(config: Config, tools: ToolContext) -> Result<()> {
     let mut graphics = Graphics::new();
     // m2: the diagnostic channel is built here rather than inside the loop,
     // because the startup probes already need somewhere to put a note.
-    // `warn_if_vision_unknown` and the internet-offline message both fire
-    // before the worker exists, and both used to write straight to stderr —
-    // into the alternate screen, mid-frame.
+    // `warn_if_vision_unknown` fires before the worker exists, and it used to
+    // write straight to stderr — into the alternate screen, mid-frame.
     let (diag_tx, diag_rx) = mpsc::unbounded_channel();
     notify::set_sink(Some(diag_tx));
     let result = event_loop::run(&mut terminal, config, tools, &mut graphics, diag_rx).await;
