@@ -21,8 +21,8 @@ use serde_json::Value;
 use ravyra_domain::turn::{LoopGuard as DomainLoopGuard, fingerprint};
 
 pub(crate) use ravyra_domain::turn::{
-    LoopVerdict, MAX_MID_TASK_NUDGES, MAX_UNPARSABLE_TOOL_BLOCKS, MAX_UNPARSABLE_TOOL_CALLS,
-    looks_incomplete_reply,
+    LoopVerdict, MAX_MID_TASK_NUDGES, MAX_TOOL_ROUNDS, MAX_UNPARSABLE_TOOL_BLOCKS,
+    MAX_UNPARSABLE_TOOL_CALLS, WRAP_UP_ROUNDS, looks_incomplete_reply,
 };
 
 /// Guard against a model stuck repeating the same tool call pattern.
@@ -55,15 +55,41 @@ impl LoopGuard {
 /// changes.
 fn loop_guard_exempt(call: &Value) -> bool {
     match call["tool"].as_str() {
-        Some("jobs") => true,
+        // Only `poll`. That is the one call whose result genuinely changes as
+        // the job outside the tool finishes. `jobs list` spammed with an
+        // unchanged result is a stuck poll under another name, and exempting
+        // every action made that shape uncatchable.
+        Some("jobs") => call["action"].as_str() == Some("poll"),
         Some("draw") => call["action"].as_str() == Some("view"),
         _ => false,
     }
 }
 
+/// Argument keys that tune *how much* of a target you look at without changing
+/// which target it is.
+///
+/// `read` with `limit: 200` after `read` with `limit: 40` is one observation
+/// widened, not new work: the model did not go look anywhere else, it asked for
+/// more of the same place. Counting the widening as a fresh call let a
+/// page-by-page stall restart the run counter forever.
+const VOLATILE_ARG_KEYS: [&str; 6] = [
+    "limit", "max_hits", "max_bytes", "char_offset", "context", "offset",
+];
+
 /// Stable signature for a tool call, used by loop detection.
+///
+/// Volatile keys are dropped first, so a call and its widened re-issue collapse
+/// to one observation. Everything else stays byte-exact: a different path, a
+/// different command or a different query is still a different observation, and
+/// collapsing those would flag legitimate work.
 pub(crate) fn tool_call_signature(call: &Value) -> String {
-    serde_json::to_string(call).unwrap_or_else(|_| format!("{call:?}"))
+    let mut normalized = call.clone();
+    if let Some(object) = normalized.as_object_mut() {
+        for key in VOLATILE_ARG_KEYS {
+            object.remove(key);
+        }
+    }
+    serde_json::to_string(&normalized).unwrap_or_else(|_| format!("{call:?}"))
 }
 
 /// Stable fingerprint of a tool result. Hashed so a large image payload
@@ -272,6 +298,61 @@ mod tests {
         assert_ne!(tool_call_signature(&a), tool_call_signature(&c));
         assert_eq!(tool_result_signature(&a), tool_result_signature(&b));
         assert_ne!(tool_result_signature(&a), tool_result_signature(&c));
+    }
+
+    /// A widened re-read is one observation, not new work: the model did not go
+    /// look anywhere else, it asked for more of the same place.
+    #[test]
+    fn widening_a_read_does_not_count_as_a_new_call() {
+        let narrow = json!({"tool": "read", "file_path": "src/main.rs", "limit": 40});
+        let wide = json!({"tool": "read", "file_path": "src/main.rs", "limit": 200});
+        assert_eq!(
+            tool_call_signature(&narrow),
+            tool_call_signature(&wide),
+            "volatile keys must collapse to one observation"
+        );
+        // A different target is still a different observation: collapsing those
+        // would flag legitimate work.
+        let other = json!({"tool": "read", "file_path": "src/lib.rs", "limit": 40});
+        assert_ne!(tool_call_signature(&narrow), tool_call_signature(&other));
+    }
+
+    /// The stall this closes: paging the same file with a growing `limit` and an
+    /// unchanged result. Before the volatile keys were dropped every page was a
+    /// fresh signature, so the run counter restarted forever and the guard never
+    /// reached `Warn`.
+    #[test]
+    fn paging_the_same_file_with_a_fixed_result_now_trips() {
+        let mut guard = LoopGuard::default();
+        let result = fixed_result();
+        let mut warned = false;
+        for limit in [40, 80, 120, 160] {
+            let call = json!({"tool": "read", "file_path": "src/main.rs", "limit": limit});
+            if matches!(guard.check(&call, &result), LoopVerdict::Warn(_)) {
+                warned = true;
+            }
+        }
+        assert!(
+            warned,
+            "widening the same read must not reset the run counter"
+        );
+    }
+
+    /// `jobs list` spammed with an unchanged result is a stuck poll under another
+    /// name. Only `poll` is exempt, because only `poll` has a result that
+    /// genuinely changes as the job outside the tool finishes.
+    #[test]
+    fn jobs_list_is_no_longer_exempt() {
+        let mut guard = LoopGuard::default();
+        let list = json!({"tool": "jobs", "action": "list"});
+        let result = fixed_result();
+        let mut tripped = false;
+        for _ in 0..8 {
+            if !matches!(guard.check(&list, &result), LoopVerdict::Ok) {
+                tripped = true;
+            }
+        }
+        assert!(tripped, "an unchanged jobs list should trip the guard");
     }
 
     /// The widest period the detector claims to cover must be able to reach

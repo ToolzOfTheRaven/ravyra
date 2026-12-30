@@ -19,8 +19,8 @@ use super::WorkerCommand;
 use super::attach::{parse_user_attachments, resolve_image_paths};
 use super::diff::{build_preview, pre_edit_content};
 use super::loop_guard::{
-    LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES, MAX_UNPARSABLE_TOOL_BLOCKS,
-    MAX_UNPARSABLE_TOOL_CALLS, looks_incomplete_reply,
+    LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES, MAX_TOOL_ROUNDS, MAX_UNPARSABLE_TOOL_BLOCKS,
+    MAX_UNPARSABLE_TOOL_CALLS, WRAP_UP_ROUNDS, looks_incomplete_reply,
 };
 use super::prompt::system_message;
 use super::summarize::{describe_tool, format_tool_result_text, summarize_result};
@@ -461,8 +461,12 @@ impl Worker {
     }
 
     /// Tool loop with streaming: deltas go to the UI as they arrive.
-    /// No artificial round limit: the loop runs until the model answers,
-    /// the user cancels, or an error occurs.
+    ///
+    /// Bounded by [`MAX_TOOL_ROUNDS`], which is a futility ceiling rather than
+    /// an arbitrary round cap: it exists to end a turn making no progress, and
+    /// `LoopGuard` alone cannot see that shape (see the constant's docs).
+    /// Otherwise the loop runs until the model answers, the user cancels, or an
+    /// error occurs.
     async fn stream_rounds(&mut self) -> Result<()> {
         // Two separate budgets. A model that fumbles one unparsable tool call
         // and one empty reply has not looped — it made two different mistakes —
@@ -476,6 +480,39 @@ impl Worker {
             if self.cancel.load(Ordering::Relaxed) {
                 let _ = self.events.send(UiEvent::Cancelled);
                 return Ok(());
+            }
+            // Futility ceiling. `LoopGuard` compares calls for *identity*, so a
+            // turn making slightly different versions of the same useless work
+            // trips neither of its triggers. Counting rounds is the only
+            // detector that sees it, and it is checked before the model is
+            // called again so the ceiling costs no request.
+            if tool_rounds >= MAX_TOOL_ROUNDS {
+                let _ = self.events.send(UiEvent::Note(format!(
+                    "turn stopped at the {MAX_TOOL_ROUNDS}-tool-round ceiling"
+                )));
+                // Recorded, not just shown: the next turn has to know the sweep
+                // was cut short, or it restarts the same one from round one.
+                self.session.push_message(json!({
+                    "role": "user",
+                    "content": format!("SYSTEM_NOTE: The previous turn was stopped at the {MAX_TOOL_ROUNDS}-tool-round ceiling without a final answer. Do not restart the same sweep. Answer with what was found and what is still open.")
+                }))?;
+                // Same convention as every other ceiling here: an Err becomes one
+                // UiEvent::Error and no TurnDone, so the UI does not report a turn
+                // that never finished as Done.
+                return Err(anyhow::anyhow!(
+                    "turn stopped at the {MAX_TOOL_ROUNDS}-tool-round ceiling"
+                ));
+            }
+            // Warn once, while rounds are still left, so a model that can wrap
+            // up produces an answer instead of hitting the ceiling silently.
+            if tool_rounds + WRAP_UP_ROUNDS == MAX_TOOL_ROUNDS {
+                let _ = self.events.send(UiEvent::Note(format!(
+                    "approaching the {MAX_TOOL_ROUNDS}-tool-round ceiling; asking for a final answer"
+                )));
+                self.session.push_message(json!({
+                    "role": "user",
+                    "content": format!("SYSTEM_NOTE: This turn has used {tool_rounds} of {MAX_TOOL_ROUNDS} tool rounds. Wrap up now: at most a couple more calls, then answer with what you have and what is still open.")
+                }))?;
             }
             // The plan reminder is injected into the request but never stored
             // in the session. Measure that transient part once so the compaction

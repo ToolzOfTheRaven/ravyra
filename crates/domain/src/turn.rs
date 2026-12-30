@@ -348,6 +348,26 @@ pub const MAX_EMPTY_VISIBLE_REPLIES: usize = 2;
 /// a turn for this failure, since no tool call runs and `LoopGuard` is blind.
 pub const MAX_UNPARSABLE_TOOL_BLOCKS: usize = 8;
 
+/// Hard ceiling on tool rounds per turn — the backstop `LoopGuard` cannot be.
+///
+/// `LoopGuard` fires on an *identical* call returning an *identical* result. A
+/// turn that keeps making slightly different versions of the same useless work
+/// — four `seek` queries with four different match sets — satisfies neither
+/// trigger and runs until the user types "stop looping". Counting rounds
+/// instead of comparing them is the only detector that sees that shape.
+///
+/// This is a ceiling, not a budget to spend: 60 rounds of real work is a large
+/// refactor, and the wrap-up below is what turns a compliant model's stop into
+/// an answer rather than a silence.
+pub const MAX_TOOL_ROUNDS: usize = 60;
+/// Rounds before [`MAX_TOOL_ROUNDS`] at which the model is told to wrap up.
+///
+/// Ending at the ceiling with no final answer is worse than the loop it
+/// prevents — the user gets a stopped turn and nothing to show for it. One
+/// warning lets a model that can comply finish and report; the ceiling is only
+/// for the one that will not.
+pub const WRAP_UP_ROUNDS: usize = 10;
+
 /// Stable 64-bit fingerprint of a tool result string, for loop detection.
 ///
 /// FNV-1a is deterministic across processes (unlike `DefaultHasher`, whose seed

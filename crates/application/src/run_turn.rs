@@ -22,9 +22,9 @@ use ravyra_domain::ports::{
 use ravyra_domain::session::{CompactionGate, GateVerdict, SessionId};
 use ravyra_domain::tokens::TokenProfile;
 use ravyra_domain::turn::{
-    LoopGuard, LoopVerdict, MAX_EMPTY_VISIBLE_REPLIES, MAX_MID_TASK_NUDGES,
-    MAX_UNPARSABLE_TOOL_BLOCKS, MAX_UNPARSABLE_TOOL_CALLS, TurnState, fingerprint,
-    looks_incomplete_reply,
+    LoopGuard, LoopVerdict, MAX_EMPTY_VISIBLE_REPLIES, MAX_MID_TASK_NUDGES, MAX_TOOL_ROUNDS,
+    MAX_UNPARSABLE_TOOL_BLOCKS, MAX_UNPARSABLE_TOOL_CALLS, TurnState, WRAP_UP_ROUNDS,
+    fingerprint, looks_incomplete_reply,
 };
 
 use crate::compact_context::CompactContext;
@@ -297,6 +297,32 @@ impl RunTurn {
                 self.sink
                     .emit(DomainEvent::TurnFinished(TurnState::Cancelled));
                 return Err(ApplicationError::Cancelled);
+            }
+            // Futility ceiling. `LoopGuard` compares calls for *identity*, so a
+            // turn making slightly different versions of the same useless work
+            // trips neither of its triggers; counting rounds is the only
+            // detector that sees that shape. Checked before the gateway is
+            // called, so hitting the ceiling costs no request.
+            if tool_rounds >= MAX_TOOL_ROUNDS {
+                let message = format!(
+                    "turn stopped: {tool_rounds} tool rounds reached the per-turn ceiling ({MAX_TOOL_ROUNDS})"
+                );
+                self.sink.emit(DomainEvent::Diagnostic(message.clone()));
+                self.sink.emit(DomainEvent::TurnFinished(TurnState::Error));
+                return Err(ApplicationError::TurnStopped(message));
+            }
+            // Warn once while rounds are still left, so a model that can wrap up
+            // produces an answer instead of hitting the ceiling silently.
+            if tool_rounds + WRAP_UP_ROUNDS == MAX_TOOL_ROUNDS {
+                self.append(
+                    &id,
+                    &mut messages,
+                    Message::text(
+                        Role::User,
+                        format!("SYSTEM_NOTE: This turn has used {tool_rounds} of {MAX_TOOL_ROUNDS} tool rounds. Wrap up now: at most a couple more calls, then answer with what you have and what is still open."),
+                    ),
+                )
+                .await?;
             }
             let wire = self.codec.encode(&messages)?;
             let estimate = TokenMeter::new(self.profile).messages(&messages);
@@ -1228,6 +1254,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.tool_rounds, 10);
+    }
+
+    /// The shape the loop guard cannot see: every call is *different*, so both
+    /// of its triggers stay silent and the turn would run forever.
+    ///
+    /// Four `seek` queries with four different match sets is real work that goes
+    /// nowhere. Only counting rounds ends it, which is why the ceiling exists.
+    #[tokio::test]
+    async fn varied_but_useless_calls_stop_at_the_round_ceiling() {
+        let sessions = Arc::new(MemorySessions {
+            messages: std::sync::Mutex::new(Vec::new()),
+            appended: std::sync::atomic::AtomicUsize::new(0),
+        });
+        // Every call differs, so `LoopGuard` sees no repetition at all.
+        let replies: VecDeque<ModelReply> = (0..(MAX_TOOL_ROUNDS + 5))
+            .map(|i| ModelReply {
+                text: String::new(),
+                tool_call: call(&format!("{{\"tool\":\"seek\",\"query\":\"term {i}\"}}")),
+                ..Default::default()
+            })
+            .collect();
+        let gateway = Arc::new(ScriptedGateway {
+            replies: std::sync::Mutex::new(replies),
+        });
+        let error = use_case(
+            sessions,
+            gateway,
+            Arc::new(FixedTools {
+                result: "{\"ok\":true}".to_string(),
+                exempt: false,
+            }),
+            Arc::new(NullProgressSink),
+        )
+        .execute(
+            SessionId::new("session-1").unwrap(),
+            Message::text(Role::User, "keep looking"),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap_err();
+        match error {
+            ApplicationError::TurnStopped(message) => assert!(
+                message.contains(&MAX_TOOL_ROUNDS.to_string()),
+                "the ceiling should be named in the stop: {message}"
+            ),
+            other => panic!("expected TurnStopped, got {other:?}"),
+        }
     }
 
     #[tokio::test]
