@@ -673,21 +673,33 @@ mod tests {
 
     /// List items carry their marker as hanging prefix; plain paragraphs
     /// carry none.
+    ///
+    /// The expected marker comes from `glyphs`, not a literal: the glyph mode
+    /// is locale-driven global state, so a hardcoded "• " would only pass on a
+    /// UTF-8 locale. This test owns the *wiring* — that the marker reaches the
+    /// hanging prefix at all; `glyphs` owns which character it is.
     #[test]
     fn list_items_report_their_marker_as_hanging_prefix() {
         let lines = render("- alpha\n\nplain paragraph\n");
         let hanging = hanging_texts(&lines);
 
-        assert_eq!(hanging[0], "• ", "list marker must repeat on wrap");
+        assert_eq!(
+            hanging[0],
+            glyphs::bullet(),
+            "list marker must repeat on wrap"
+        );
         assert!(hanging.iter().skip(1).all(String::is_empty));
     }
 
-    /// Blockquote lines carry the quote bar as hanging prefix.
+    /// Blockquote lines carry the quote bar as hanging prefix, and the bar is
+    /// part of the visible line too — not only the hang.
     #[test]
     fn blockquotes_report_their_bar_as_hanging_prefix() {
+        let bar = glyphs::quote_bar();
         let lines = render("> quoted words\n");
-        assert_eq!(line_texts(&lines), vec!["▌ quoted words"]);
-        assert!(!hanging_texts(&lines)[0].is_empty());
+
+        assert_eq!(line_texts(&lines), vec![format!("{bar}quoted words")]);
+        assert_eq!(hanging_texts(&lines)[0], bar);
     }
 
     /// A full cache must evict the least recently used entry, not all of them:
