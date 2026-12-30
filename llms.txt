@@ -1,6 +1,6 @@
 # ravyra
 
-> A local-first agent harness in Rust: one binary that talks to any local
+> A cosy, local-first agent harness in Rust: one binary that talks to any local
 > OpenAI-compatible LLM server, runs an agent loop with file, bash, memory and
 > media tools, and renders a ratatui TUI. No cloud, no API key required, no
 > telemetry — the model runs on loopback and the only network path is an

@@ -4,15 +4,15 @@
 
 ### a cosy agent harness in rust
 
-*A small Rust binary that talks to any local OpenAI-compatible LLM server —
-and paints, listens, remembers and wanders the web through Tor while it works.*
+A cosy Rust agent that stays on your computer. No cloud, no tracking, no required
+API key. Chat with any local OpenAI-compatible server through quick prompts or a
+plain text menu. It reads files, runs commands, remembers past chats, and browses
+the web through Tor. One binary, single user, loopback only, total privacy. 🐦‍⬛🔒
 
 [![Rust](https://img.shields.io/badge/rust-1.88%2B_edition_2024-f5c66b?style=for-the-badge&logo=rust&logoColor=1a0f18)](https://www.rust-lang.org)
 [![Tests](https://img.shields.io/badge/tests-1166_passing-ff6f9c?style=for-the-badge&logo=rust&logoColor=ffd9e4)](#development)
 [![Platforms](https://img.shields.io/badge/releases-linux_x86__64_and_aarch64-ffd9e4?style=for-the-badge&logo=linux&logoColor=7a3f5c)](#install)
 [![License: MIT](https://img.shields.io/badge/license-MIT-f5c66b?style=for-the-badge&colorA=7a3f5c&colorB=f5c66b)](LICENSE)
-
-single binary · single user · loopback only · no cloud, no required API key, no telemetry
 
 </div>
 
