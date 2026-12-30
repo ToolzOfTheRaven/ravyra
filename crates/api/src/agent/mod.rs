@@ -5,7 +5,6 @@
 //!
 //! This module is split by responsibility rather than by size:
 //!
-//! * [`internet`] — Tor bootstrap and the offline-mode decision
 //! * [`one_shot`] — buffered single-message conversation
 //! * [`prompt`]  — system message assembly (identity, memory, journal, vision)
 //! * [`worker`]  — the interactive worker and its state
@@ -20,7 +19,6 @@
 pub(crate) mod attach;
 pub(crate) mod diff;
 pub(crate) mod doctor;
-pub(crate) mod internet;
 pub(crate) mod loop_guard;
 pub(crate) mod one_shot;
 pub(crate) mod prompt;
@@ -92,7 +90,6 @@ pub async fn run(mut config: Config) -> Result<()> {
         ravyra_infrastructure::notify::note(warning.clone());
     }
     let mut ctx = tools::ToolContext::new(config.clone());
-    internet::setup_internet(&config, &mut ctx).await;
     // MCP servers start in parallel with the rest of startup; a malformed
     // config or a broken server degrades to a note, never a failed launch.
     match ravyra_infrastructure::mcp::McpConfig::load(&config.home) {

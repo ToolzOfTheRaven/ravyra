@@ -59,15 +59,6 @@ impl App {
             widgets::draw_chat(frame, main_area, lines, scroll, total_visual, inner_height);
         }
         if let Some(side) = layout.side {
-            let tor = ravyra_infrastructure::tools::internet::tor_status();
-            // Sampled, not folded into the status snapshot: the panel redraws
-            // at ~30 fps while Tor's own state moves on the order of seconds,
-            // so `live_info` answers from its own short-lived cache.
-            let live_tor = if tor.offline {
-                None
-            } else {
-                ravyra_infrastructure::tools::internet::tor::live_info()
-            };
             // Formatted once per frame from the measured stream. Held in a local
             // so the `String` outlives the borrow the panel takes.
             let rate = self.throughput.rate_text();
@@ -82,15 +73,6 @@ impl App {
                     session_tokens: self.context_tokens(),
                     context_window: self.context_window,
                     tokens_per_sec: rate.as_deref(),
-                    offline: tor.offline,
-                    tor_bootstrapped: tor.bootstrapped,
-                    tor_state: &tor.bootstrap_state,
-                    tor_last_action: &tor.last_action,
-                    tor_last_target: &tor.last_target,
-                    tor_last_result: &tor.last_result,
-                    tor_requests: tor.requests,
-                    tor_rotations: tor.circuit_rotations,
-                    tor_live: live_tor.as_ref(),
                     journal_entries: self.recall.journal,
                     memory: self.recall.memory,
                 },
@@ -173,13 +155,6 @@ mod tests {
     /// would mean the persona never reached the UI.
     #[test]
     fn user_name_labels_the_transcript_row_and_the_input_pane() {
-        let _guard = ravyra_infrastructure::tools::internet::STATUS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ravyra_infrastructure::tools::internet::set_bootstrap_state(
-            "bootstrapped (embedded Arti)",
-            true,
-        );
         let mut app = seeded_app();
         // Synthetic name, never a real one: fixtures must not carry the name of
         // whoever ran the session — the user's name never appears in the
@@ -203,15 +178,6 @@ mod tests {
 
     #[test]
     fn chrome_renders_header_labels_and_tool_card() {
-        // The side panel polls the global Tor status; pin it so a parallel
-        // Offline Mode test cannot change which connection section is drawn.
-        let _guard = ravyra_infrastructure::tools::internet::STATUS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ravyra_infrastructure::tools::internet::set_bootstrap_state(
-            "bootstrapped (embedded Arti)",
-            true,
-        );
         let mut app = seeded_app();
         let joined = render_rows(&mut app).join("\n");
         // The user's row carries their name, not an anonymous `[USER]` slot.
@@ -220,7 +186,6 @@ mod tests {
         assert!(joined.contains("RAVYRA v"), "header identity missing");
         // Model/context info moved to the side panel (wide layout).
         assert!(joined.contains("Context"), "side panel context missing");
-        assert!(joined.contains("Tor route"), "side panel tor route missing");
         assert!(joined.contains("conversation"), "chat pane title missing");
         assert!(joined.contains(&format!("[{name}]")), "user label missing");
         assert!(joined.contains("[Ravyra]"), "ravyra label missing");
@@ -320,13 +285,6 @@ mod tests {
     /// also match the same text sitting in the chat pane beside it.
     #[test]
     fn the_side_panel_shows_the_generation_speed_once_measured() {
-        let _guard = ravyra_infrastructure::tools::internet::STATUS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ravyra_infrastructure::tools::internet::set_bootstrap_state(
-            "bootstrapped (embedded Arti)",
-            true,
-        );
         let mut app = seeded_app();
 
         // Nothing has streamed yet, so there is nothing honest to print.
@@ -371,13 +329,6 @@ mod tests {
     /// otherwise report last turn's rate as if it described this one.
     #[test]
     fn a_new_turn_clears_the_previous_speed() {
-        let _guard = ravyra_infrastructure::tools::internet::STATUS_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ravyra_infrastructure::tools::internet::set_bootstrap_state(
-            "bootstrapped (embedded Arti)",
-            true,
-        );
         let mut app = seeded_app();
         app.begin_turn();
         app.apply_event(UiEvent::Delta("the quick brown fox".to_string()));
@@ -643,9 +594,7 @@ mod side_panel_geometry {
             let mut app = seeded_app();
             let rows = render_rows_at(&mut app, w, 50);
             let panel: Vec<String> = rows.iter().map(|row| panel_columns(row)).collect();
-            for label in [
-                "Model", "usage:", "state:", "route:", "Context", "Recall", "journal:",
-            ] {
+            for label in ["Model", "usage:", "Context", "Recall", "journal:"] {
                 if !panel.iter().any(|strip| strip.contains(label)) {
                     broken.push(format!("{w}x50 panel column lost {label:?}"));
                 }
@@ -654,7 +603,7 @@ mod side_panel_geometry {
             // border. A missing pair means panes share a column or bleed.
             if !panel
                 .iter()
-                .any(|strip| strip.contains("route:") && strip.contains("│ │"))
+                .any(|strip| strip.contains("usage:") && strip.contains("│ │"))
             {
                 broken.push(format!("{w}x50 panel borders missing or bleeding"));
             }
@@ -663,7 +612,7 @@ mod side_panel_geometry {
             // first one.
             let label_row = rows
                 .iter()
-                .find(|row| row.contains("route: per-stream"))
+                .find(|row| row.contains("usage:"))
                 .cloned()
                 .unwrap_or_default();
             let chars: Vec<char> = label_row.chars().collect();

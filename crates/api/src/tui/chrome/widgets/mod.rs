@@ -10,7 +10,6 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{glyphs, theme};
-use ravyra_infrastructure::tools::internet::tor::LiveTorInfo;
 
 /// Cells kept empty between the conversation's text and its border, on each
 /// side. Text flush against a rounded border reads as spilling out of the
@@ -141,7 +140,7 @@ pub struct HeaderInfo<'a> {
 }
 
 /// Draw the top header bar: Ravyra identity left, workdir/context hint right.
-/// Model/context/Tor details live in the side panel.
+/// Model/context details live in the side panel.
 pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     if area.width < 10 || area.height < 3 {
         return;
@@ -190,7 +189,7 @@ pub fn draw_header(frame: &mut Frame, area: Rect, info: &HeaderInfo) {
     }
 }
 
-/// Info shown in the left side panel (model/context + Tor route).
+/// Info shown in the left side panel (model, context and recall).
 pub struct SidePanelInfo<'a> {
     pub model: &'a str,
     pub thinking: &'a str,
@@ -203,20 +202,6 @@ pub struct SidePanelInfo<'a> {
     /// samples and elapsed time, so there is nothing honest to print yet, and a
     /// placeholder would claim a measurement that was never taken.
     pub tokens_per_sec: Option<&'a str>,
-    /// Startup probe found no internet: show Offline Mode instead of Tor.
-    pub offline: bool,
-    pub tor_bootstrapped: bool,
-    pub tor_state: &'a str,
-    pub tor_last_action: &'a str,
-    pub tor_last_target: &'a str,
-    pub tor_last_result: &'a str,
-    pub tor_requests: u64,
-    /// Circuits thrown away and rebuilt after a network failure this process.
-    pub tor_rotations: u64,
-    /// Live sample from the shared client, when one exists. Carries the things
-    /// the frozen startup string cannot: bootstrap progress, readiness, and the
-    /// blockage reason. `None` offline or before the first sample.
-    pub tor_live: Option<&'a LiveTorInfo>,
     /// Entries in the journal, counted from the same parser the prompt uses.
     pub journal_entries: usize,
     /// What durable memory holds on disk, split into facts and episodes.
@@ -283,7 +268,6 @@ fn panel_lines(info: &SidePanelInfo, inner: Rect, compact: bool) -> Vec<Line<'st
     let mut lines: Vec<Line<'static>> = Vec::new();
     let label = |s: &str| Span::styled(s.to_string(), theme::tool_text());
     let value = |s: String| Span::styled(s, theme::body_text());
-    let dim = |s: String| Span::styled(s, theme::dim());
 
     lines.push(Line::from(Span::styled("Model", theme::user_label())));
     lines.push(Line::from(vec![
@@ -356,135 +340,6 @@ fn panel_lines(info: &SidePanelInfo, inner: Rect, compact: bool) -> Vec<Line<'st
         value(entries_text(info.memory.episodes)),
     ]));
     lines.push(Line::from(""));
-
-    if info.offline {
-        lines.push(Line::from(Span::styled("Connection", theme::user_label())));
-        lines.push(Line::from(vec![
-            label("mode: "),
-            Span::styled("Offline Mode", theme::error_text()),
-        ]));
-        lines.push(Line::from(vec![
-            label("net: "),
-            dim("no internet connection detected".to_string()),
-        ]));
-        lines.push(Line::from(vec![
-            label("tor: "),
-            dim("disabled".to_string()),
-        ]));
-    } else {
-        lines.push(Line::from(Span::styled("Tor route", theme::user_label())));
-        // The glyph follows live readiness when we have a sample: a client can
-        // finish bootstrapping and later lose its directory, so the frozen
-        // startup flag alone would overstate the connection.
-        let (state_glyph, state_style) = match info.tor_live.map(|live| live.ready) {
-            Some(true) => (glyphs::ok(), theme::ok_text()),
-            Some(false) => (glyphs::running(), theme::tagline()),
-            None if info.tor_bootstrapped => (glyphs::ok(), theme::ok_text()),
-            None if info.tor_state.contains("bootstrapping")
-                || info.tor_state.contains("progress") =>
-            {
-                (glyphs::running(), theme::tagline())
-            }
-            None => (glyphs::queued(), Style::default().fg(theme::dim())),
-        };
-        lines.push(Line::from(vec![
-            label("state: "),
-            Span::styled(format!("{state_glyph} "), state_style),
-            Span::styled(
-                truncate_chars(info.tor_state, inner.width.saturating_sub(9) as usize),
-                state_style,
-            ),
-        ]));
-        // Live bootstrap progress — Arti's own weighted estimate, so this is the
-        // one line that keeps moving while the connection settles or degrades.
-        if let Some(live) = info.tor_live {
-            let pct = (live.progress_frac * 100.0).round().clamp(0.0, 100.0) as usize;
-            let bar_w = inner.width.saturating_sub(11) as usize;
-            let filled = (pct * bar_w / 100).min(bar_w);
-            let empty = bar_w.saturating_sub(filled);
-            let bar_style = if live.ready {
-                theme::ok_text()
-            } else {
-                theme::tagline()
-            };
-            lines.push(Line::from(vec![
-                label("boot: "),
-                Span::styled("█".repeat(filled), bar_style),
-                Span::styled("░".repeat(empty), theme::dim()),
-                Span::styled(format!(" {pct}%"), theme::body_text()),
-            ]));
-            // The real diagnostic when Arti is stuck — its own blockage report,
-            // not a guess. Only drawn when there is something to report.
-            if !live.blocked.is_empty() {
-                lines.push(Line::from(vec![
-                    label("stuck: "),
-                    Span::styled(
-                        truncate_chars(&live.blocked, inner.width.saturating_sub(7) as usize),
-                        theme::error_text(),
-                    ),
-                ]));
-            }
-        }
-        // The route's description and its tally: true, useful, and fixed for the
-        // whole run. `state`, `boot` and `stuck` above are the rows that say
-        // whether the connection is working, so those stay and these go first.
-        if !compact {
-            lines.push(Line::from(vec![
-                label("net: "),
-                dim("embedded Arti Tor".to_string()),
-            ]));
-            lines.push(Line::from(vec![
-                label("route: "),
-                dim("per-stream circuit".to_string()),
-            ]));
-            lines.push(Line::from(vec![
-                label("reqs: "),
-                value(info.tor_requests.to_string()),
-            ]));
-            // Only worth a line once something actually rotated: a permanent "0"
-            // would advertise retry machinery that is simply unused.
-            if info.tor_rotations > 0 {
-                lines.push(Line::from(vec![
-                    label("rotations: "),
-                    value(info.tor_rotations.to_string()),
-                ]));
-            }
-        }
-        // What the last request did: history, not state. `stuck` above already
-        // carries the live failure, so these are the first rows to give up room.
-        if !compact && !info.tor_last_action.is_empty() {
-            lines.push(Line::from(vec![
-                label("last: "),
-                value(truncate_chars(
-                    info.tor_last_action,
-                    inner.width.saturating_sub(6) as usize,
-                )),
-            ]));
-        }
-        if !compact && !info.tor_last_target.is_empty() {
-            lines.push(Line::from(vec![
-                label("target: "),
-                dim(truncate_chars(
-                    info.tor_last_target,
-                    inner.width.saturating_sub(8) as usize,
-                )),
-            ]));
-        }
-        if !compact && !info.tor_last_result.is_empty() {
-            let rstyle = if info.tor_last_result.starts_with("error") {
-                theme::error_text()
-            } else {
-                theme::ok_text()
-            };
-            lines.push(Line::from(vec![
-                label("result: "),
-                Span::styled(
-                    truncate_chars(info.tor_last_result, inner.width.saturating_sub(8) as usize),
-                    rstyle,
-                ),
-            ]));
-        }
-    }
 
     lines
 }

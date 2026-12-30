@@ -30,7 +30,7 @@ out.
                             │  tui/render/*      markdown, kitty    │
                             │  tui/dialogs/*     modals            │
                             │  tui/chrome/*      theme, glyphs      │
-                            └───────┬──────────────────▲───────────┘
+                            └───────┴──────────────────▲───────────┘
                                     │                  │
               WorkerCommand         │                  │  UiEvent + diagnostics
           (Message, SetModel,       │                  │   (delta, tool card,
@@ -38,13 +38,13 @@ out.
             ListModels, Doctor,     │                  │
              Mcp, Cancel,           │                  │
              Shutdown)              │                  │
-                            ┌───────┴──────────────────┴───────────┐
+                            ┌───────┴──────────────────┬───────────┐
                             │           agent worker               │
                             │  agent/worker.rs   command loop      │
                             │  agent/turn.rs     one turn          │
                             │  agent/loop_guard  no-progress       │
                             │  agent/prompt.rs   system message    │
-                            └───────┬──────────────────┬───────────┘
+                            └───────┴──────────────────┴───────────┘
                                     │                  │
                      chat/completions            tools::dispatch
                      (SSE, llm.rs)               │
@@ -53,16 +53,16 @@ out.
                             │ local LLM     │   │ tools/*              │
                             │ (loopback URL │   │ read write edit seek │
                             │  policy only) │   │ bash jobs remember   │
-                            │               │   │ journal internet     │
+                            │               │   │ journal context      │
                             └───────────────┘   │ draw          │
                                                 │ view_image mcp__*    │
                                                 └──────┬───────────────┘
                                                        │
-                              ┌────────────────────────┼───────────────┐
-                              ▼                        ▼               ▼
-                        ~/.ravyra/*.yaml          ~/.ravyra/sessions/   Tor (Arti)
-                        persona, settings,      *.jsonl             in-process,
-                        models, mcp              + compaction        internet only
+                              ┌────────────────────────┬───────────────┐
+                              ▼                        ▼
+                        ~/.ravyra/*.yaml          ~/.ravyra/sessions/
+                        persona, settings,      *.jsonl
+                        models, mcp              + compaction
 
                      compaction.rs ⇄ tokens.rs   (context window policy)
 ```
@@ -151,7 +151,7 @@ net.rs       Shared HTTP policy for BOTH transports: redirect budget, head cap,
              server's own usage.prompt_tokens
 compaction.rs Layered compaction: hysteresis trigger, L1 tombstones, 10-section
              anchored summary with sticky carry-forward, archive first, journal
-update.rs    `ravyra update` — the one direct (non-Tor) connection in the tree
+update.rs    `ravyra update` — the only outbound connection left in the tree
 context.rs   The window onto the session's own context, published by the worker
 
 ── prompt & persistence ──────────────────────────────────────────────────────
@@ -164,13 +164,12 @@ journal.rs   ~/.ravyra/journal.md — the one durable artifact that is Ravyra's
 session.rs   Append-only JSONL transcripts scoped by working directory
 
 ── agent loop [api] ──────────────────────────────────────────────────────────
-agent/mod.rs      WorkerCommand enum, run(): internet setup → one-shot | TUI
+agent/mod.rs      WorkerCommand enum, run(): one-shot | TUI
 agent/worker.rs   The interactive worker: command handling, worker state
 agent/turn.rs     One turn: stream → parse → dispatch or finish, compaction gate
 agent/loop_guard  No-progress repetition detection (NOT a round cap)
 agent/prompt.rs   init_session(): system message assembly
 agent/one_shot.rs Buffered single-message conversation
-agent/internet.rs Tor bootstrap + the online/offline decision
 agent/diff.rs     Old/new edit previews (neutral `EditPreview`)
 agent/doctor.rs   Endpoint + local-backend probes (/doctor)
 agent/attach.rs   @path parsing and image attachment resolution
@@ -188,8 +187,8 @@ mcp/registry.rs  process-wide live MCP tool names/schemas shared by llm.rs and
 ── tools ─────────────────────────────────────────────────────────────────────
 tools/mod.rs  dispatch() match, ToolContext, tool_schemas(), gutter and
               truncation helpers, the remember tool
-              read write edit bash jobs seek view_image context
-              internet/ draw/
+              read seek write edit bash jobs remember journal context
+              draw/  view_image  mcp__*
 tools/fanout.rs  PARALLEL_SAFE, MAX_BATCH, is_parallel_safe, plan — the
                  single definition of what may run concurrently, and of what
                  splits a batch (working directory, persistent state, same file)
@@ -217,8 +216,7 @@ tui/render/       markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 1. `main` parses CLI into `ArgMatches` **first** (the endpoint arguments need
    their clap *value source*, which `Cli::parse()` throws away), then builds
    `Config`.
-2. `agent::run` sets up the shared Tor client (degrading to Offline Mode, never
-   aborting), then branches: `one_shot::run` or `tui::run_tui`, which spawns
+2. `agent::run` branches: `one_shot::run` or `tui::run_tui`, which spawns
    `agent::worker` on a tokio task. The TUI probes the server for the context
    window before building `App`; the same resolved window sizes the worker's
    `CompactionPolicy`.
@@ -232,7 +230,7 @@ tui/render/       markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
    message appended immediately (crash-safe by design — keep it that way).
    `/sessions` lists only files whose stored `working_dir` matches `--workdir`;
    restoring swaps the worker's session, resets tool runtime state (read-state,
-   cwd, jobs, Tor relay) and rebuilds the view.
+   cwd, jobs) and rebuilds the view.
 5. The worker streams deltas as `UiEvent`s and runs side-effectful tools
    immediately — no approval prompts. The main loop flushes `App.queue` whenever
    the agent goes idle. `Esc` sets the shared `AtomicBool` cancel flag that the
@@ -292,15 +290,12 @@ advertised count differ on purpose:
   snapshot the worker publishes each turn: tokens used, window size, what
   compaction has dropped.
 
-`internet` is the only network-capable tool: `fetch` / `download`
-over hand-rolled HTTP/1.1 on Arti `DataStream`s (no external tor service, no curl).
-It is also the only tool with an *etiquette layer* — `tools/internet/etiquette.rs`
-fetches and caches each host's `robots.txt` for 24 h, paces requests to one host
-(`MIN_HOST_INTERVAL`, raised by `Crawl-delay`) and spends a session budget. The
-gate runs once per tool call, not per circuit attempt, so a retry does not pay the
-pace twice. The rules it applies — and why — are documented at the top of
-`etiquette.rs` and `robots.rs`. Read them before changing how the tool treats a
-target: those are the choices a site can observe, and they were made deliberately.
+**No tool reaches the network.** There is no `internet` tool and no embedded
+client. The prompt states this as a rule rather than leaving it implied by an
+absent tool, because an absent tool with no rule reads as an invitation to reach
+for `bash` instead. The one outbound connection left in the tree is
+`ravyra update`, which fetches a new release. If a task needs something from the
+web, the answer is an MCP server the user configures — not a workaround.
 
 ## Invariants worth not rediscovering
 
@@ -352,13 +347,11 @@ target: those are the choices a site can observe, and they were made deliberatel
 - **`bash` runs `bash -c` unsandboxed** — intended for a local single-user
   harness. Working directory persists; env vars and exit codes do not. `Esc`
   kills a running command instead of waiting out its timeout.
-- **Process-wide state gets one lock in tests, not a retry.** The etiquette layer's
-  budget, pace table and robots cache are process-wide, and `cargo test` runs tests
-  in parallel threads — so two tests calling `reset()` concurrently could zero a
-  counter mid-loop and fail an assertion about arithmetic that was actually correct.
-  It showed up as a green run in isolation and a red run in the full suite. The
-  remedy is the existing `STATUS_TEST_LOCK` shape: one `OnceLock<Mutex<()>>` held
-  for the whole test. Any new test that spends shared state takes it too.
+- **Process-wide state gets one lock in tests, not a retry.** `cargo test` runs
+  tests in parallel threads, so two tests spending the same process-wide counter
+  can zero it mid-loop and fail an assertion about arithmetic that was actually
+  correct — a green run in isolation, a red run in the full suite. Any new test
+  that spends shared state takes a `OnceLock<Mutex<()>>` for the whole test.
 - **Secrets are redacted at every echo site, not at the entry point.** A URL echoed
   through an error path bypasses any guard placed only on the way in, and error
   text is the part that lands back in the transcript. `net::redact_url` is the one
@@ -401,7 +394,6 @@ find crates -name '*.rs' | xargs wc -l | tail -1  # lines of Rust
 cargo test 2>&1 | grep '^test result'             # passed / ignored
 ```
 
-Five tests are `#[ignore]`d with a *reason* string, so grepping for a literal
+Two tests are `#[ignore]`d with a *reason* string, so grepping for a literal
 `#[ignore]` undercounts them; `cargo test` is the authority. One writes the
-README screenshot and is run by hand; the rest need a live inference server
-or a real Tor bootstrap.
+README screenshot and is run by hand; the other needs a live inference server.

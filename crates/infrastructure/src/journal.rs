@@ -730,8 +730,6 @@ mod tests {
             initial_message: None,
             settings: Default::default(),
             persona: Default::default(),
-            offline: false,
-            ignore_robots: false,
             skills: Default::default(),
         });
         let names: Vec<&str> = schemas

@@ -319,8 +319,6 @@ pub(super) fn session_config(home: &Path, workdir: &Path) -> ravyra_infrastructu
         initial_message: None,
         settings: ravyra_infrastructure::settings::Settings::default(),
         persona: ravyra_infrastructure::persona::Persona::default(),
-        offline: false,
-        ignore_robots: false,
         skills: Default::default(),
     }
 }

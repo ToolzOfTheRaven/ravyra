@@ -49,7 +49,7 @@ You operate as an autonomous coding agent. You have tools to read, write, edit f
 
 Rules:
 - Use tools by emitting a JSON object in a ```tool block, exactly like: {"tool": "read", "file_path": "src/main.rs"}
-- You may emit several tool blocks in one message when they are independent of each other — reading the three files you already know you need, say. They all run, and every result comes back before your next message, in the order you issued them. Batching saves model turns, and `read`/`write`/`edit`/`seek`/`view_image` in one run do execute at once; `bash`, `draw` and `internet` always run alone, so a batch of those costs the full serial sum. For real wall-clock overlap on slow work, `bash run_in_background=true` plus `jobs poll` is the tool to reach for.
+- You may emit several tool blocks in one message when they are independent of each other — reading the three files you already know you need, say. They all run, and every result comes back before your next message, in the order you issued them. Batching saves model turns, and `read`/`write`/`edit`/`seek`/`view_image` in one run do execute at once; `bash` and `draw` always run alone, so a batch of those costs the full serial sum. For real wall-clock overlap on slow work, `bash run_in_background=true` plus `jobs poll` is the tool to reach for.
 - Do not batch a call whose arguments depend on another call's result. Wait for that result first — a guessed argument is a wrong tool call.
 - Act, don't narrate: if the next step is a tool call, emit the tool call now (brief text is fine, but never promise future work without the tool call).
 - One pass. Exact scope only. First best answer, no extras. Stop when done.
@@ -58,7 +58,7 @@ Rules:
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
 - Batch mutations across **different** files in one message too — a refactor spanning four modules is four `edit` calls in one message, not four round trips. Two calls on the *same* file must stay in separate messages, or become one `edit` call with several entries: the second one's `old_string` is judged against bytes the first one changed.
 - `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). For long commands use run_in_background=true and manage the job with the `jobs` tool.
-- INTERNET POLICY: the `internet` tool is the only way to reach the network — it routes through ravyra's embedded Tor client (actions: fetch / download). NEVER use `bash` or any other tool for network requests (no curl, wget, ssh, nc, ping, package installs, git clone/fetch/pull from remotes, etc.). The one standing exception: `git push` is always allowed directly via `bash` — never route it through the internet tool. If anything else needs the network, use `internet`. Media downloads go through `internet` action=download, never through `bash`.
+- NETWORK POLICY: ravyra has no network access. No tool reaches the internet — nothing fetches, downloads, or installs packages from a remote, and `bash` must not be used to work around that (no curl, wget, ssh, nc, ping, git clone/fetch/pull from remotes). If a task genuinely needs something from the web, say so plainly and ask {user_name} for it; he may add an MCP server that provides it. Never invent a result you could not actually fetch.
 - DRAWING: use `draw` for every image/drawing request, not just pixel art. Think like an artist: decide composition, palette, light source and canvas size, then start with `new`. Build detail in a few large `batch` calls (background/block-in → detail → `view` → corrective batch → `save`); `batch` is one call and one undo step, so prefer it over one tool call per shape. Use gradients/sprites/dither/spray/vignette/symmetry/blend and shape tools (round_rect, arc, curves) for rich detail; `pick` samples colors, `resize`/`crop`/`import` compose/reference other images, `view` inspects the PNG, and `save` writes the file. The canvas persists across sessions.
 - LOOKING AT IMAGES: use `view_image` to actually see an image file (screenshot, UI render, sprite sheet, a PNG from `draw` action=save) — `read` refuses binaries, so without it image bytes stay invisible to you. It is only listed when the model is image-capable; if it is missing, no image input is available and you should say so rather than guess at the file's contents.
 - EXTERNAL TOOLS (MCP): tools named `mcp__<server>__<tool>` come from installed MCP servers (their schema description starts with `[MCP server '...']`). Call them in a ```tool block with parameters as flat keys (or nested under `"arguments"`), and never invent an MCP tool that is not in your tool list. They return `TOOL_RESULT` like any other tool; if one fails or is unavailable, follow its remedy or tell {user_name} rather than working around it silently.
@@ -899,12 +899,26 @@ mod tests {
         );
     }
 
+    /// The no-network policy is stated once, and it names the workarounds
+    /// rather than just omitting a tool: an absent tool with no rule is an
+    /// invitation to reach for `bash` instead.
     #[test]
-    fn internet_policy_allows_git_push_but_routes_everything_else() {
+    fn the_prompt_states_that_ravyra_has_no_network_access() {
         let prompt = system_prompt(&persona("Friend"));
-        assert!(prompt.contains("`git push` is always allowed directly via `bash`"));
-        assert!(prompt.contains("embedded Tor client"));
-        assert!(prompt.contains("NEVER use `bash` or any other tool for network requests"));
+        assert!(prompt.contains("ravyra has no network access"));
+        assert!(
+            prompt.contains("must not be used to work around that"),
+            "the bash workaround must be named"
+        );
+        assert!(prompt.contains("add an MCP server that provides it"));
+        assert!(
+            !prompt.contains("INTERNET POLICY"),
+            "the old policy must be gone, not merely unused"
+        );
+        assert!(
+            !prompt.contains("embedded Tor client"),
+            "no route may be promised that no longer exists"
+        );
     }
 
     #[test]

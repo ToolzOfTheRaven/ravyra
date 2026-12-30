@@ -214,36 +214,10 @@ fn header_info_holds_workdir() {
     assert_eq!(info.workdir, "/tmp/project");
 }
 
-fn sample_info(offline: bool) -> SidePanelInfo<'static> {
-    SidePanelInfo {
-        model: "m",
-        thinking: "off",
-        vision: "auto",
-        context_pct: 10,
-        session_tokens: 100,
-        context_window: 1000,
-        tokens_per_sec: None,
-        offline,
-        tor_bootstrapped: false,
-        tor_state: "not started",
-        tor_last_action: "",
-        tor_last_target: "",
-        tor_last_result: "",
-        tor_requests: 0,
-        tor_rotations: 0,
-        tor_live: None,
-        journal_entries: 0,
-        memory: ravyra_infrastructure::memory::Counts::default(),
-    }
-}
-
 fn side_panel_text(info: &SidePanelInfo) -> String {
     use ratatui::{Terminal, backend::TestBackend};
-    // Tall enough for the panel's whole line list, borders included. These
-    // tests assert on Tor and Recall content, so a height that clipped the
-    // bottom would pass by testing nothing. Real geometry clips sooner and
-    // always has: the panel renders every line it is given and lets ratatui
-    // cut what does not fit.
+    // Tall enough for the panel's whole line list, borders included: a height
+    // that clipped the bottom would pass by testing nothing.
     let mut terminal = Terminal::new(TestBackend::new(40, 30)).expect("test backend");
     terminal
         .draw(|frame| draw_side_panel(frame, frame.area(), info))
@@ -257,50 +231,8 @@ fn side_panel_text(info: &SidePanelInfo) -> String {
         .collect::<String>()
 }
 
-#[test]
-fn side_panel_info_has_tor_fields() {
-    let info = sample_info(false);
-    assert_eq!(info.tor_state, "not started");
-}
-
-/// The Recall section reports what is stored, not what the prompt injected:
-/// a capped loader would make the figure mean "at least N", and get less
-/// true as the file grew.
-#[test]
-fn side_panel_shows_journal_and_memory_counts() {
-    let mut info = sample_info(false);
-    info.journal_entries = 3;
-    info.memory = ravyra_infrastructure::memory::Counts {
-        facts: 2,
-        episodes: 1,
-    };
-    let text = side_panel_text(&info);
-    assert!(text.contains("Recall"), "missing Recall header: {text}");
-    assert!(text.contains("journal: 3 entries"), "{text}");
-    assert!(text.contains("facts: 2 entries"), "{text}");
-    // Singular: "1 entries" would read as a bug in the readout itself.
-    assert!(text.contains("episodes: 1 entry"), "{text}");
-}
-
-/// Recall belongs under Context and above the connection block. The order is
-/// what makes it read as a section of the panel rather than a stray line.
-#[test]
-fn recall_section_sits_between_context_and_connection() {
-    let mut info = sample_info(false);
-    info.journal_entries = 1;
-    let text = side_panel_text(&info);
-    let context = text.find("Context").expect("Context header");
-    let recall = text.find("Recall").expect("Recall header");
-    let tor = text.find("Tor route").expect("Tor header");
-    assert!(
-        context < recall && recall < tor,
-        "expected Context < Recall < Tor route: {text}"
-    );
-}
-
-/// Render the panel into an area of exactly `width` x `height` and return the
-/// text. The panel's own rect decides how much fits, so the area is passed
-/// directly rather than inferred from a terminal size.
+/// Render the panel into an area of exactly `width` x `height`. The panel's own
+/// rect decides how much fits, so the area is passed directly.
 fn panel_at(info: &SidePanelInfo, width: u16, height: u16) -> String {
     use ratatui::{Terminal, backend::TestBackend};
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
@@ -316,302 +248,106 @@ fn panel_at(info: &SidePanelInfo, width: u16, height: u16) -> String {
         .collect::<String>()
 }
 
-/// The busiest panel there is: every optional row present.
-fn crowded_info<'a>(live: &'a LiveTorInfo) -> SidePanelInfo<'a> {
-    let mut info: SidePanelInfo<'a> = sample_info(false);
-    info.tokens_per_sec = Some("42.3 tok/s");
-    info.tor_live = Some(live);
-    info.tor_rotations = 2;
-    info.tor_last_action = "fetch";
-    info.tor_last_target = "https://example.org/page";
-    info.tor_last_result = "error: timeout";
+fn sample_info() -> SidePanelInfo<'static> {
+    SidePanelInfo {
+        model: "m",
+        thinking: "off",
+        vision: "auto",
+        context_pct: 10,
+        session_tokens: 100,
+        context_window: 1000,
+        tokens_per_sec: None,
+        journal_entries: 0,
+        memory: ravyra_infrastructure::memory::Counts::default(),
+    }
+}
+
+/// The Recall section reports what is stored, not what the prompt injected:
+/// a capped loader would make the figure mean "at least N".
+#[test]
+fn side_panel_shows_journal_and_memory_counts() {
+    let mut info = sample_info();
     info.journal_entries = 3;
     info.memory = ravyra_infrastructure::memory::Counts {
-        facts: 3,
-        episodes: 0,
+        facts: 2,
+        episodes: 1,
     };
-    info
+    let text = side_panel_text(&info);
+    assert!(text.contains("Recall"), "missing Recall header: {text}");
+    assert!(text.contains("journal: 3 entries"), "{text}");
+    assert!(text.contains("facts: 2 entries"), "{text}");
+    // Singular: "1 entries" would read as a bug in the readout itself.
+    assert!(text.contains("episodes: 1 entry"), "{text}");
 }
 
-/// The panel truncated positionally, so the rows lost first were the ones at
-/// the bottom. Once Arti reports a blockage the diagnostic *is* at the bottom:
-/// on an 80x24 terminal the panel's rect is 20 rows, leaving 18 inner rows
-/// against a 27-line list, so the one line explaining why the network was dead
-/// was the line that disappeared.
+/// The panel has no connection section any more: no row may reintroduce one
+/// or claim a route that does not exist.
 #[test]
-fn a_stuck_circuit_survives_when_the_panel_is_out_of_room() {
-    let live = LiveTorInfo {
-        progress_frac: 0.3,
-        ready: false,
-        blocked: "no directory mirrors reachable".to_string(),
-    };
-    let info = crowded_info(&live);
-    let text = panel_at(&info, 80, 20);
+fn side_panel_draws_no_connection_section() {
+    let text = side_panel_text(&sample_info());
+    assert!(!text.contains("Tor"), "a route line came back: {text}");
     assert!(
-        text.contains("stuck:"),
-        "blockage report was dropped: {text}"
+        !text.contains("Offline Mode"),
+        "offline label came back: {text}"
     );
-    assert!(
-        text.contains("boot:"),
-        "bootstrap progress was dropped: {text}"
-    );
-    assert!(text.contains("state:"), "tor state was dropped: {text}");
-    assert!(
-        text.contains("Recall"),
-        "recall section was dropped: {text}"
-    );
-    // The surroundings are what give up their rows instead.
-    assert!(
-        !text.contains("per-stream circuit"),
-        "a static row outlived the diagnostic: {text}"
-    );
-    assert!(
-        !text.contains("think:"),
-        "capabilities survived over state: {text}"
-    );
+    assert!(!text.contains("exit:"), "an exit line came back: {text}");
 }
 
-/// Compaction is a fallback for a short panel, not a permanent reduced mode:
-/// with room to spare every row comes back, diagnostics included.
+/// A tall panel shows every row it is given; a short one drops the
+/// surroundings rather than the state.
 #[test]
 fn a_panel_with_room_shows_every_row() {
-    let live = LiveTorInfo {
-        progress_frac: 0.3,
-        ready: false,
-        blocked: String::new(),
-    };
-    let info = crowded_info(&live);
+    let mut info = sample_info();
+    info.tokens_per_sec = Some("42.3 tok/s");
+    info.journal_entries = 3;
     let text = panel_at(&info, 80, 40);
     for label in [
-        "think:",
-        "image:",
-        "speed:",
-        "Recall",
-        "state:",
-        "net:",
-        "route:",
-        "reqs:",
-        "rotations:",
-        "last:",
-        "target:",
-        "result:",
+        "Model", "think:", "image:", "speed:", "usage:", "Context", "Recall",
     ] {
         assert!(text.contains(label), "tall panel lost {label:?}: {text}");
     }
 }
 
+/// The panel must stay inside its own columns at every width, ending each
+/// content row on its right border rather than pushing past it.
 #[test]
-fn side_panel_shows_tor_route_when_online() {
-    let text = side_panel_text(&sample_info(false));
-    assert!(text.contains("Tor route"), "missing Tor route: {text}");
-    assert!(
-        text.contains("embedded Arti Tor"),
-        "missing Tor net: {text}"
-    );
-    assert!(
-        !text.contains("Offline Mode"),
-        "offline label leaked: {text}"
-    );
-}
-
-/// The old panel admitted it had nothing to say about the exit node.
-/// That line is gone, and nothing may reintroduce a placeholder claim.
-#[test]
-fn side_panel_never_admits_the_tor_api_exposes_nothing() {
-    let text = side_panel_text(&sample_info(false));
-    assert!(
-        !text.contains("not exposed by API"),
-        "the placeholder exit line is still drawn: {text}"
-    );
-    assert!(!text.contains("exit:"), "an exit line came back: {text}");
-}
-
-/// Live progress is the one line that keeps moving, so it must be drawn
-/// with a real percentage whenever a sample exists.
-#[test]
-fn side_panel_shows_live_bootstrap_progress() {
-    let live = LiveTorInfo {
-        progress_frac: 0.42,
-        ready: false,
-        blocked: String::new(),
-    };
-    let mut info = sample_info(false);
-    info.tor_live = Some(&live);
-    let text = side_panel_text(&info);
-    assert!(text.contains("boot:"), "missing boot bar: {text}");
-    assert!(text.contains("42%"), "missing bootstrap percentage: {text}");
-    // A half-bootstrapped client has no blockage to report.
-    assert!(
-        !text.contains("stuck:"),
-        "blockage line invented while nothing is stuck: {text}"
-    );
-}
-
-/// Arti's blockage report is the real diagnostic. It must appear when
-/// present and stay absent when the client is healthy.
-#[test]
-fn side_panel_shows_the_blockage_reason_only_when_arti_is_stuck() {
-    let healthy = LiveTorInfo {
-        progress_frac: 1.0,
-        ready: true,
-        blocked: String::new(),
-    };
-    let mut info = sample_info(false);
-    info.tor_live = Some(&healthy);
-    let text = side_panel_text(&info);
-    assert!(text.contains("100%"), "missing full progress: {text}");
-    assert!(
-        !text.contains("stuck:"),
-        "healthy client shows a blockage: {text}"
-    );
-
-    let stuck = LiveTorInfo {
-        progress_frac: 0.3,
-        ready: false,
-        blocked: "We seem to be offline — no connection".to_string(),
-    };
-    let mut info = sample_info(false);
-    info.tor_live = Some(&stuck);
-    let text = side_panel_text(&info);
-    assert!(text.contains("stuck:"), "missing blockage line: {text}");
-    assert!(
-        text.contains("offline"),
-        "blockage reason truncated away: {text}"
-    );
-}
-
-/// Without a sample (offline, or before the first one) the panel falls back
-/// to the frozen startup string and must not draw an empty progress bar.
-#[test]
-fn side_panel_without_a_live_sample_draws_no_progress_bar() {
-    let text = side_panel_text(&sample_info(false));
-    assert!(
-        !text.contains("boot:"),
-        "progress bar drawn with no sample: {text}"
-    );
-}
-
-/// The progress bar is sized from the panel width, so a narrow panel must
-/// still keep the label, the bar and the percentage inside its own columns
-/// rather than pushing past the right border.
-#[test]
-fn live_progress_bar_fits_every_panel_width_without_overflowing() {
-    let live = LiveTorInfo {
-        progress_frac: 0.63,
-        ready: true,
-        blocked: "We seem to be offline — no connection".to_string(),
-    };
+fn side_panel_fits_every_width_without_overflowing() {
     let mut broken = Vec::new();
     for width in 20u16..=60 {
-        let mut info = sample_info(false);
-        info.tor_live = Some(&live);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24))
             .expect("test backend");
         terminal
-            .draw(|frame| draw_side_panel(frame, frame.area(), &info))
+            .draw(|frame| draw_side_panel(frame, frame.area(), &sample_info()))
             .expect("draw");
         let buffer = terminal.backend().buffer().clone();
         for row in 0..24 {
-            let mut text = String::new();
-            for col in 0..width {
-                text.push_str(buffer[(col, row)].symbol());
-            }
-            // Every row must end on the panel's border — a straight edge on
-            // content rows, a rounded corner on the title and base rows.
-            let last = text.chars().last();
-            if !matches!(last, Some('│') | Some('╮') | Some('╯')) {
+            let text: String = (0..width).map(|col| buffer[(col, row)].symbol()).collect();
+            if !matches!(text.chars().last(), Some('│') | Some('╮') | Some('╯')) {
                 broken.push(format!("{width}x24 row {row} lost its border: |{text}|"));
             }
-            // And no row may exceed the terminal width.
             if text.chars().count() > width as usize {
                 broken.push(format!("{width}x24 row {row} overflows: |{text}|"));
             }
         }
     }
-    assert!(
-        broken.is_empty(),
-        "progress bar overflows:\n{}",
-        broken.join("\n")
-    );
+    assert!(broken.is_empty(), "panel overflows:\n{}", broken.join("\n"));
 }
 
-#[test]
-fn side_panel_hides_rotations_until_a_circuit_was_actually_rotated() {
-    // A permanent "rotations: 0" would advertise retry machinery the
-    // session never used, so the line must stay absent until it matters.
-    let text = side_panel_text(&sample_info(false));
-    assert!(
-        !text.contains("rotations"),
-        "rotation line leaked at zero: {text}"
-    );
-
-    let mut rotated = sample_info(false);
-    rotated.tor_rotations = 2;
-    let text = side_panel_text(&rotated);
-    assert!(text.contains("rotations"), "missing rotation line: {text}");
-    assert!(text.contains('2'), "missing rotation count: {text}");
-}
-
-#[test]
-fn side_panel_shows_offline_mode_instead_of_tor_details() {
-    let mut info = sample_info(true);
-    info.tor_last_action = "fetch";
-    info.tor_requests = 3;
-    let text = side_panel_text(&info);
-    assert!(
-        text.contains("Offline Mode"),
-        "missing offline label: {text}"
-    );
-    assert!(
-        text.contains("Connection"),
-        "missing connection section: {text}"
-    );
-    assert!(!text.contains("Tor route"), "Tor section leaked: {text}");
-    assert!(
-        !text.contains("embedded Arti Tor"),
-        "Tor net leaked: {text}"
-    );
-    assert!(
-        !text.contains("fetch"),
-        "stale request stats leaked: {text}"
-    );
-}
-
-/// Dump the live Tor panel so it can be reviewed by eye.
+/// Dump the panel so it can be reviewed by eye.
 #[test]
 fn portrait() {
-    let live = LiveTorInfo {
-        progress_frac: 0.87,
-        ready: true,
-        blocked: String::new(),
+    let mut info = sample_info();
+    info.model = "claude-opus-4.5";
+    info.thinking = "high";
+    info.context_pct = 42;
+    info.session_tokens = 84_200;
+    info.context_window = 200_000;
+    info.tokens_per_sec = Some("42.3 tok/s");
+    info.journal_entries = 14;
+    info.memory = ravyra_infrastructure::memory::Counts {
+        facts: 6,
+        episodes: 3,
     };
-    let info = SidePanelInfo {
-        model: "claude-opus-4.5",
-        thinking: "high",
-        vision: "auto",
-        context_pct: 42,
-        session_tokens: 84_200,
-        context_window: 200_000,
-        // Drawn so the portrait dump shows the line as it really reads.
-        tokens_per_sec: Some("42.3 tok/s"),
-        offline: false,
-        tor_bootstrapped: true,
-        tor_state: "bootstrapped (embedded Arti)",
-        tor_last_action: "fetch",
-        tor_last_target: "https://example.org/page",
-        tor_last_result: "ok",
-        tor_requests: 7,
-        tor_rotations: 2,
-        tor_live: Some(&live),
-        // Realistic rather than zeroed: this dump is reviewed by eye, and a
-        // Recall section of all zeros would not show how it really reads.
-        journal_entries: 14,
-        memory: ravyra_infrastructure::memory::Counts {
-            facts: 6,
-            episodes: 3,
-        },
-    };
-    println!("\n===== ready =====");
     let mut terminal =
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(38, 24)).expect("backend");
     terminal
@@ -619,33 +355,7 @@ fn portrait() {
         .expect("draw");
     let buf = terminal.backend().buffer().clone();
     for row in 0..24 {
-        let mut line = String::new();
-        for col in 0..38 {
-            line.push_str(buf[(col, row)].symbol());
-        }
-        println!("|{line}|");
-    }
-
-    let stuck = LiveTorInfo {
-        progress_frac: 0.31,
-        ready: false,
-        blocked: "We seem to be offline — no connection".to_string(),
-    };
-    let mut info2 = SidePanelInfo { ..info };
-    info2.tor_live = Some(&stuck);
-    info2.tor_state = "bootstrapping (downloading consensus)…";
-    println!("\n===== stuck =====");
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(38, 24)).expect("backend");
-    terminal
-        .draw(|f| draw_side_panel(f, f.area(), &info2))
-        .expect("draw");
-    let buf = terminal.backend().buffer().clone();
-    for row in 0..24 {
-        let mut line = String::new();
-        for col in 0..38 {
-            line.push_str(buf[(col, row)].symbol());
-        }
+        let line: String = (0..38).map(|col| buf[(col, row)].symbol()).collect();
         println!("|{line}|");
     }
 }
