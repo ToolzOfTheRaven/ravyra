@@ -594,9 +594,7 @@ mod side_panel_geometry {
             let mut app = seeded_app();
             let rows = render_rows_at(&mut app, w, 50);
             let panel: Vec<String> = rows.iter().map(|row| panel_columns(row)).collect();
-            for label in [
-                "Model", "usage:", "Context", "Recall", "journal:",
-            ] {
+            for label in ["Model", "usage:", "Context", "Recall", "journal:"] {
                 if !panel.iter().any(|strip| strip.contains(label)) {
                     broken.push(format!("{w}x50 panel column lost {label:?}"));
                 }

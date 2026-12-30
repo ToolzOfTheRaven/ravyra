@@ -4,7 +4,30 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
-## [0.3.5] — 2026-12-30
+## [Unreleased]
+
+### Removed
+
+- **The internet stack is gone.** No tool reaches the network: `internet` (fetch
+  and download), the embedded Arti client, the robots.txt etiquette layer and the
+  HTML/DOM extraction are deleted, along with `--no-internet` and
+  `--ignore-robots`. This was a deliberate ethical and legal decision, not a
+  refactor for its own sake.
+- Seven dependencies existed only for that stack and are gone with it:
+  `arti-client`, `tor-rtcompat`, `rustls`, `tokio-rustls`, `webpki-roots`, `sha2`
+  and `url`. `flate2` stays — the drawing encoder uses it.
+- The side panel's connection section and the Offline Mode branch. The panel now
+  shows Model, Context and Recall, nothing else.
+
+### Changed
+
+- **The no-network rule is stated in the prompt, not implied by a missing tool.**
+  An absent tool with no rule reads as an invitation to reach for `bash` instead,
+  so the system prompt says plainly that ravyra has no network access, names the
+  workarounds, and points at what a user can do about it: configure an MCP server
+  that provides the capability. A test pins that wording and asserts the old
+  policy is gone.
+- `ravyra update` is now the only outbound connection in the tree.## [0.3.5] — 2026-12-30
 
 The release that made `internet` behave like a guest on someone else's network.
 Everything here comes from one audit of the tool. The behaviour changes were

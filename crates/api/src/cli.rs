@@ -49,7 +49,6 @@ pub struct Cli {
     #[arg(long, env = "RAVYRA_HOME", default_value = "~/.ravyra")]
     home: PathBuf,
 
-
     /// Initial user message; omit for interactive REPL mode
     ///
     /// The bare word `update` as the first argument is reserved for the

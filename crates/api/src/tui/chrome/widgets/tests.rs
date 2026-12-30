@@ -286,7 +286,10 @@ fn side_panel_shows_journal_and_memory_counts() {
 fn side_panel_draws_no_connection_section() {
     let text = side_panel_text(&sample_info());
     assert!(!text.contains("Tor"), "a route line came back: {text}");
-    assert!(!text.contains("Offline Mode"), "offline label came back: {text}");
+    assert!(
+        !text.contains("Offline Mode"),
+        "offline label came back: {text}"
+    );
     assert!(!text.contains("exit:"), "an exit line came back: {text}");
 }
 
@@ -298,7 +301,9 @@ fn a_panel_with_room_shows_every_row() {
     info.tokens_per_sec = Some("42.3 tok/s");
     info.journal_entries = 3;
     let text = panel_at(&info, 80, 40);
-    for label in ["Model", "think:", "image:", "speed:", "usage:", "Context", "Recall"] {
+    for label in [
+        "Model", "think:", "image:", "speed:", "usage:", "Context", "Recall",
+    ] {
         assert!(text.contains(label), "tall panel lost {label:?}: {text}");
     }
 }
@@ -309,9 +314,8 @@ fn a_panel_with_room_shows_every_row() {
 fn side_panel_fits_every_width_without_overflowing() {
     let mut broken = Vec::new();
     for width in 20u16..=60 {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24))
-                .expect("test backend");
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 24))
+            .expect("test backend");
         terminal
             .draw(|frame| draw_side_panel(frame, frame.area(), &sample_info()))
             .expect("draw");
@@ -326,11 +330,7 @@ fn side_panel_fits_every_width_without_overflowing() {
             }
         }
     }
-    assert!(
-        broken.is_empty(),
-        "panel overflows:\n{}",
-        broken.join("\n")
-    );
+    assert!(broken.is_empty(), "panel overflows:\n{}", broken.join("\n"));
 }
 
 /// Dump the panel so it can be reviewed by eye.
