@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "ravyra"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "ravyra-application"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "ravyra-domain",
  "serde_json",
@@ -1939,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "ravyra-domain"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "thiserror 2.0.24",
  "tokio",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "ravyra-infrastructure"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

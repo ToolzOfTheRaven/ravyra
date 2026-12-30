@@ -4,7 +4,13 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.3.6] — 2026-12-30
+
+The release that stopped guessing about the machine. Ravyra asserted it had no
+network access whether or not the box had a route out, and a turn spinning in
+place satisfied no guard because every call in it was slightly different. Both
+were claims about the world made without checking the world — one refused work
+that would have succeeded, the other let work continue that should have ended.
 
 ### Added
 
@@ -66,6 +72,13 @@ All notable changes to ravyra. The format follows
   ask before pushing anywhere new — because permission without that is how a
   networked agent invents output.
 - `ravyra update` is now the only outbound connection in the tree.
+
+### Notes
+
+- 1025 tests pass, 2 ignored; `fmt` clean; `clippy --workspace --all-targets
+  -D warnings` clean; release build green and `ravyra --version` reports 0.3.6.
+- Releases carry `x86_64-linux` and `aarch64-linux` binaries. The installer and
+  updater detect your platform and say so plainly when there is no build for it.
 
 ## [0.3.5] — 2026-12-30
 
@@ -864,6 +877,7 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.3.6]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.6
 [0.3.5]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.5
 [0.3.4]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.4
 [0.3.3]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.3
