@@ -282,56 +282,17 @@ fn attr_name_len(s: &str) -> usize {
 }
 
 /// Parses a token stream into a small DOM tree.
+///
+/// Delegates to [`build_tree`], which tracks open elements by arena index.
+/// An owned-`Node` stack cannot express descent: pushing a child onto its
+/// parent and then onto the stack at once would need the child in two places.
 pub fn parse_html(tokens: &[Token]) -> Node {
-    let mut stack: Vec<Node> = vec![Node::root()];
-
-    for token in tokens {
-        match token.kind {
-            TokenKind::Text => {
-                if let Some(parent) = stack.last_mut() {
-                    parent.children.push(Node::text_node(token.text.clone()));
-                }
-            }
-            TokenKind::Close => {
-                if let Some(open_depth) = index_of_open_tag(&stack, &token.tag)
-                    && open_depth > 0
-                {
-                    stack.truncate(open_depth);
-                }
-            }
-            TokenKind::Open | TokenKind::SelfClose => {
-                maybe_auto_close(&mut stack, &token.tag);
-                let node = Node::element(token.tag.clone(), token.attrs.clone());
-                if token.kind == TokenKind::Open && stack.len() < 150 {
-                    // Push node as child of current parent, then descend into it.
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
-                    }
-                    // Move the just-pushed node onto the stack. We take ownership
-                    // by popping it from the parent's children and pushing to stack,
-                    // then we'll reattach on close — but that breaks structure.
-                    // Simpler: keep an index-based approach. Rebuild below.
-                    // To keep it correct with ownership, use the index pattern:
-                    // push onto stack directly as a frame and also record in parent
-                    // via a parallel structure is overkill. Instead: use indices.
-                } else {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node);
-                    }
-                }
-            }
-        }
-    }
-
-    // The stack-based open-element descent above can't work with owned Nodes
-    // without an arena/index approach. Use the correct index-based builder.
-    // Re-parse properly:
     build_tree(tokens)
 }
 
-/// Correct index-based tree builder: stack holds indices into a node arena
-/// represented as (node, parent_index) during build, then we fold up.
-/// Simpler approach: iterative builder with explicit parent pointers via indices.
+/// Index-based tree builder. The stack holds arena indices representing the
+/// open-element chain; each arena entry records its parent, and children are
+/// folded back in once every token has been placed.
 fn build_tree(tokens: &[Token]) -> Node {
     // Arena: each entry is (node, parent_index_in_arena).
     let mut arena: Vec<(Node, Option<usize>)> = Vec::new();
@@ -343,9 +304,7 @@ fn build_tree(tokens: &[Token]) -> Node {
         match token.kind {
             TokenKind::Text => {
                 let parent = *stack.last().unwrap_or(&0);
-                let idx = arena.len();
                 arena.push((Node::text_node(token.text.clone()), Some(parent)));
-                let _ = idx;
             }
             TokenKind::Close => {
                 // Find matching open tag in stack (skip root at 0).
@@ -396,14 +355,6 @@ fn build_tree(tokens: &[Token]) -> Node {
     }
 
     assemble(0, &mut arena, &children_map)
-}
-
-fn index_of_open_tag(stack: &[Node], tag: &str) -> Option<usize> {
-    stack.iter().rposition(|n| n.tag == tag)
-}
-
-fn maybe_auto_close(_stack: &mut [Node], _tag: &str) {
-    // handled in build_tree via auto_close_stack
 }
 
 fn auto_close_stack(stack: &mut Vec<usize>, arena: &[(Node, Option<usize>)], tag: &str) {
@@ -463,5 +414,56 @@ mod tests {
         assert_eq!(div.children.len(), 2);
         assert_eq!(div.children[0].tag, "p");
         assert_eq!(div.children[1].tag, "p");
+    }
+
+    /// Depth-first search by tag, for asserting where a node landed.
+    fn find<'a>(node: &'a Node, tag: &str) -> Option<&'a Node> {
+        if node.tag == tag {
+            return Some(node);
+        }
+        node.children.iter().find_map(|c| find(c, tag))
+    }
+
+    /// `<li>` without a close tag must not nest the next `<li>` inside it.
+    /// Real markup omits them constantly, so this is the common case.
+    #[test]
+    fn implicit_close_makes_li_tags_siblings() {
+        let root = parse_html(&tokenize("<ul><li>a<li>b<li>c</ul>"));
+        let ul = find(&root, "ul").expect("ul survives");
+        let items: Vec<_> = ul.children.iter().filter(|c| c.tag == "li").collect();
+        assert_eq!(items.len(), 3, "each <li> is a sibling, not nested");
+        assert!(
+            ul.children.iter().all(|c| c.tag == "li"),
+            "no stray wrappers between the list and its items"
+        );
+    }
+
+    #[test]
+    fn implicit_close_makes_paragraphs_siblings() {
+        let root = parse_html(&tokenize("<div><p>one<p>two</div>"));
+        let div = find(&root, "div").expect("div survives");
+        let paras: Vec<_> = div.children.iter().filter(|c| c.tag == "p").collect();
+        assert_eq!(paras.len(), 2);
+    }
+
+    #[test]
+    fn implicit_close_makes_table_cells_siblings() {
+        let root = parse_html(&tokenize("<table><tr><td>a<td>b</tr></table>"));
+        let row = find(&root, "tr").expect("tr survives");
+        let cells: Vec<_> = row.children.iter().filter(|c| c.tag == "td").collect();
+        assert_eq!(cells.len(), 2, "a second <td> closes the first");
+    }
+
+    #[test]
+    fn explicit_close_still_wins_over_implicit_rules() {
+        // Nested lists are legal: an inner <ul> must close the outer <li>
+        // without the auto-close rules collapsing the whole chain.
+        let root = parse_html(&tokenize("<ul><li>a<ul><li>b</ul></ul>"));
+        let outer = find(&root, "ul").expect("outer ul survives");
+        let inner = find(outer, "ul").expect("inner ul is nested inside");
+        assert!(
+            inner.children.iter().any(|c| c.tag == "li"),
+            "the inner list keeps its own item"
+        );
     }
 }

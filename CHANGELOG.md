@@ -4,6 +4,35 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Removed
+
+- **A dead parse pass in the HTML DOM builder.** `parse_html` ran a whole
+  stack-based tree build, discarded the result, and re-parsed the same tokens
+  through `build_tree`. The first pass could not have worked: an owned `Node`
+  cannot sit in its parent's `children` and on the open-element stack at once,
+  which is why the arena-index builder exists. Its comments had stopped arguing
+  with each other and started explaining the abandonment, so the intent was
+  recoverable — but the tokens were still parsed twice on every `fetch`. Gone,
+  along with `maybe_auto_close`, an empty function called from the live tag
+  path, and the two helpers only it used.
+
+### Added
+
+- **Coverage for the implicit-close rules.** `auto_close_stack` decides where
+  an unclosed `<li>`, `<p>`, `<td>` or `<th>` ends, and had no test at all; the
+  only DOM test checked explicit nesting. Four tests now pin it: sibling
+  `<li>`/`<p>`/`<td>` tags from unclosed markup, and a nested list where an
+  explicit close must still win over the implicit rules. They pass against the
+  current builder, so the rules were right and simply unverified.
+
+### Notes
+
+- No behaviour changed: `parse_html` returned `build_tree(tokens)` before and
+  after. 58 insertions against 56 deletions, and the deletions are the dead
+  pass plus its orphans.
+
 ## [0.3.4] — 2026-12-30
 
 A release that only removes. Nothing was added and no behaviour changed for
