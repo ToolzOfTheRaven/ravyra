@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use arti_client::TorClient;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tor_rtcompat::PreferredRuntime;
 use url::Url;
 
@@ -20,6 +21,7 @@ use crate::tools::ToolContext;
 /// to not fill a disk by accident.
 pub const DEFAULT_MAX_BYTES: usize = 100 * 1024 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const HASH_CHUNK: usize = 64 * 1024;
 
 pub struct DownloadReport {
     pub path: PathBuf,
@@ -27,6 +29,8 @@ pub struct DownloadReport {
     pub content_type: String,
     pub status: u16,
     pub final_url: String,
+    /// SHA-256 of the file that landed, hex-encoded.
+    pub sha256: String,
 }
 
 /// Download `url` through Tor and save it inside the workdir.
@@ -75,14 +79,8 @@ pub async fn download(
             return Err(error);
         }
     };
-    if response.status >= 400 {
-        discard_tmp(&tmp).await;
-        bail!(
-            "download failed with HTTP {} from {} — the server refused the request",
-            response.status,
-            response.final_url
-        );
-    }
+    // No status check: fetch_to_file errors on every status >= 400 via
+    // verdict_or_error, so a >= 400 branch here was unreachable.
 
     let content_type = response
         .headers
@@ -105,6 +103,8 @@ pub async fn download(
             .await
             .with_context(|| format!("creating download directory {}", parent.display()))?;
     }
+    let sha256 = sha256_of_file(&tmp).await?;
+
     // Atomic-ish write: stream to temp, then rename into place, so a failed or
     // capped download never leaves a half-file under the name the caller asked for.
     tokio::fs::rename(&tmp, &out_path)
@@ -117,6 +117,7 @@ pub async fn download(
         content_type,
         status: response.status,
         final_url: response.final_url.to_string(),
+        sha256,
     })
 }
 
@@ -136,6 +137,28 @@ async fn discard_tmp(tmp: &Path) {
     tokio::fs::remove_file(tmp).await.ok();
 }
 
+/// SHA-256 of the file at `path`, hex-encoded.
+///
+/// Hashed from the finished file, not the bytes in flight: the record should
+/// describe what is on disk, not what we intended to write.
+async fn sha256_of_file(path: &Path) -> Result<String> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("reopening {} to hash it", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .await
+            .with_context(|| format!("reading {} to hash it", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
 /// Pick a safe filename from the URL + content-type.
 pub fn filename_from_url(url: &Url, content_type: &str) -> String {
     let from_path = url
@@ -270,6 +293,7 @@ pub fn format_report(report: &DownloadReport) -> Value {
         "content_type": report.content_type,
         "status": report.status,
         "final_url": report.final_url,
+        "sha256": report.sha256,
     })
 }
 
@@ -348,5 +372,37 @@ mod tests {
         assert!(escaping.is_err(), "traversal must be refused");
 
         std::fs::remove_dir_all(dir).ok();
+    }
+    #[tokio::test]
+    async fn the_digest_matches_the_nist_known_answer_vector() {
+        let dir = std::env::temp_dir().join(format!("ravyra-sha{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("abc.txt");
+        tokio::fs::write(&path, b"abc").await.unwrap();
+        assert_eq!(
+            sha256_of_file(&path).await.unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let empty = dir.join("empty.txt");
+        tokio::fs::write(&empty, b"").await.unwrap();
+        assert_eq!(
+            sha256_of_file(&empty).await.unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+    #[test]
+    fn the_report_publishes_the_digest_and_the_origin() {
+        let report = DownloadReport {
+            path: PathBuf::from("/tmp/cat.png"),
+            bytes: 3,
+            content_type: "image/png".to_string(),
+            status: 200,
+            final_url: "https://example.com/cat.png".to_string(),
+            sha256: "ba7816bf".to_string(),
+        };
+        let value = format_report(&report);
+        assert_eq!(value["sha256"], report.sha256);
+        assert_eq!(value["final_url"], "https://example.com/cat.png");
     }
 }

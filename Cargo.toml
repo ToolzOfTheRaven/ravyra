@@ -70,6 +70,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 flate2 = "1"
+# SHA-256 for download provenance. Already in the graph through arti-client, so
+# this adds an edge to the lock file rather than a new crate to trust.
+sha2 = "0.10"
 url = "2"
 regex = "1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
