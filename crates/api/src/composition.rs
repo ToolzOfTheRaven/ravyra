@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use ravyra_application::compact_context::CompactContext;
-use ravyra_application::run_turn::RunTurn;
+use ravyra_application::run_turn::{Compaction, RunTurn, RunTurnDeps};
 use ravyra_domain::compaction::CompactionPolicy;
 use ravyra_domain::message::Message;
 use ravyra_domain::ports::{
@@ -130,18 +130,27 @@ impl UseCases {
                 profile,
             ))
         });
-        let run_turn = Arc::new(RunTurn::new(
-            sessions.clone(),
+        let run_turn = Arc::new(RunTurn::new(RunTurnDeps {
+            sessions: sessions.clone(),
             codec,
             gateway,
             tools,
-            compact_context.clone(),
+            // One state for the pair: a policy with no runner, or a runner with
+            // no policy, is not expressible here. Cloned rather than moved —
+            // `UseCases` exposes the same compactor for callers that only need
+            // to compact.
+            compaction: match (policy, compact_context.clone()) {
+                (Some(policy), Some(runner)) => Compaction::on(policy, runner),
+                // The window is too small for a policy to exist, so there is
+                // nothing to run — and substituting a larger one would place the
+                // trigger beyond the real limit.
+                _ => Compaction::off(),
+            },
             sink,
-            policy,
             profile,
             image_capable,
             system,
-        ));
+        }));
 
         Self {
             run_turn,

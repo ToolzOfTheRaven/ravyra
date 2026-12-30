@@ -30,30 +30,95 @@ use ravyra_domain::turn::{
 use crate::compact_context::CompactContext;
 use crate::error::ApplicationError;
 
+/// The compaction half of a turn: the policy and the use case that applies it.
+///
+/// `CompactionPolicy::for_window` returns `None` below `MIN_WINDOW`, where the
+/// hysteresis band cannot keep T_lo < T_hi. The turn then runs uncompacted
+/// rather than inventing a policy for a window the endpoint does not have: a
+/// policy derived from a larger window sets its trigger *above* the real limit,
+/// so it never fires and the overflow arrives anyway — with compaction
+/// apparently enabled.
+///
+/// These were two `Option` fields that had to be `None` or `Some` together, and
+/// nothing in the type said so. One field with two states makes the agreement
+/// structural: there is no way to hold a policy with no runner, or a runner with
+/// no policy, so a careless call site cannot break the invariant.
+pub enum Compaction {
+    /// The window is too small for a policy to exist, so there is nothing to run.
+    Off,
+    /// A policy and the use case that applies it.
+    On {
+        policy: CompactionPolicy,
+        runner: Arc<CompactContext>,
+    },
+}
+
+impl Compaction {
+    /// A policy paired with the use case that applies it.
+    pub fn on(policy: CompactionPolicy, runner: Arc<CompactContext>) -> Self {
+        Self::On { policy, runner }
+    }
+
+    /// No compaction: the resolved window is too small to carry a policy.
+    pub fn off() -> Self {
+        Self::Off
+    }
+
+    /// The policy, or `None` when the window is too small to have one.
+    pub fn policy(&self) -> Option<CompactionPolicy> {
+        match self {
+            Self::On { policy, .. } => Some(*policy),
+            Self::Off => None,
+        }
+    }
+
+    /// The use case that applies the policy.
+    pub fn runner(&self) -> Option<&Arc<CompactContext>> {
+        match self {
+            Self::On { runner, .. } => Some(runner),
+            Self::Off => None,
+        }
+    }
+}
+
+/// Everything a turn needs that it cannot discover for itself.
+///
+/// These were positional parameters, and the call site carried
+/// fix both problems: nothing can be transposed silently between two
+/// `Arc<dyn …>` parameters of different ports, and the next dependency is a
+/// field rather than a new position every caller has to learn.
+pub struct RunTurnDeps {
+    pub sessions: Arc<dyn SessionRepository>,
+    pub codec: Arc<dyn MessageCodec>,
+    pub gateway: Arc<dyn ModelGateway>,
+    pub tools: Arc<dyn ToolExecutor>,
+    pub compaction: Compaction,
+    pub sink: Arc<dyn ProgressSink>,
+    pub profile: TokenProfile,
+    /// Whether the current model can see images. Resolved once by the
+    /// composition root from the vision mode and the capability probe: the use
+    /// case must choose between a multimodal message and a stated omission, and
+    /// it cannot ask the model.
+    pub image_capable: bool,
+    /// The session's system prompt, or `None` when the caller has none.
+    ///
+    /// The transcript never carries it: the prompt is derived from live config
+    /// (persona, tool schemas, skills, memory, journal) and re-seeded per
+    /// session, so persisting it would freeze a stale snapshot. That makes the
+    /// caller the only source — without it the model would work with no
+    /// identity, no tool schemas and no memory, and compaction would have
+    /// nothing to preserve.
+    pub system: Option<Message>,
+}
+
 /// Dependencies of one turn, injected through domain ports.
 pub struct RunTurn {
     sessions: Arc<dyn SessionRepository>,
     codec: Arc<dyn MessageCodec>,
     gateway: Arc<dyn ModelGateway>,
     tools: Arc<dyn ToolExecutor>,
-    /// The compaction use case, or `None` when no policy could be derived.
-    ///
-    /// `CompactContext` cannot exist without a policy, so the two are absent
-    /// together: a window below `MIN_WINDOW` has no compaction to run.
-    compaction: Option<Arc<CompactContext>>,
+    compaction: Compaction,
     sink: Arc<dyn ProgressSink>,
-    /// The compaction policy, or `None` when the context window is too small
-    /// for one to exist.
-    ///
-    /// `CompactionPolicy::for_window` returns `None` below `MIN_WINDOW`, where
-    /// the hysteresis band cannot keep T_lo < T_hi. The turn then runs
-    /// uncompacted rather than inventing a policy for a window the endpoint
-    /// does not have: a policy derived from a larger window sets its trigger
-    /// *above* the real limit, so it never fires and the overflow arrives
-    /// anyway — with compaction apparently enabled.
-    ///
-    /// Set together with `compaction`; the two are `None` or `Some` together.
-    policy: Option<CompactionPolicy>,
     profile: TokenProfile,
     /// Whether the current model can see images. Resolved once by the
     /// composition root from the vision mode and the capability probe: the use
@@ -106,19 +171,18 @@ pub struct TurnResult {
 }
 
 impl RunTurn {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        sessions: Arc<dyn SessionRepository>,
-        codec: Arc<dyn MessageCodec>,
-        gateway: Arc<dyn ModelGateway>,
-        tools: Arc<dyn ToolExecutor>,
-        compaction: Option<Arc<CompactContext>>,
-        sink: Arc<dyn ProgressSink>,
-        policy: Option<CompactionPolicy>,
-        profile: TokenProfile,
-        image_capable: bool,
-        system: Option<Message>,
-    ) -> Self {
+    pub fn new(deps: RunTurnDeps) -> Self {
+        let RunTurnDeps {
+            sessions,
+            codec,
+            gateway,
+            tools,
+            compaction,
+            sink,
+            profile,
+            image_capable,
+            system,
+        } = deps;
         Self {
             sessions,
             codec,
@@ -126,7 +190,6 @@ impl RunTurn {
             tools,
             compaction,
             sink,
-            policy,
             profile,
             image_capable,
             system,
@@ -185,8 +248,9 @@ impl RunTurn {
         let mut compaction_outcome = None;
         // Cloned out of `self` so the borrow of the use case does not outlive
         // the mutable borrows of the gate and the meter below it.
-        let compaction = self.compaction.clone();
-        if let (Some(policy), Some(compactor)) = (self.policy, compaction.as_ref())
+        let compaction = self.compaction.runner().cloned();
+        let policy = self.compaction.policy();
+        if let (Some(policy), Some(compactor)) = (policy, compaction.as_ref())
             && !self.lock_state().gate_for(&id).exhausted()
         {
             let used = self
@@ -704,7 +768,6 @@ mod tests {
     }
 
     /// The same use case, but told whether the model can see images.
-    #[allow(clippy::too_many_arguments)]
     fn use_case_with_images<T>(
         sessions: Arc<MemorySessions>,
         codec: Arc<dyn MessageCodec>,
@@ -717,18 +780,17 @@ mod tests {
     where
         T: ToolExecutor + 'static,
     {
-        RunTurn::new(
+        RunTurn::new(RunTurnDeps {
             sessions,
             codec,
             gateway,
             tools,
-            Some(compaction),
+            compaction: Compaction::on(CompactionPolicy::for_window(32_768).unwrap(), compaction),
             sink,
-            Some(CompactionPolicy::for_window(32_768).unwrap()),
-            TokenProfile::Generic,
+            profile: TokenProfile::Generic,
             image_capable,
-            None,
-        )
+            system: None,
+        })
     }
 
     /// Records what the model was actually sent, so a test can assert on the
@@ -780,21 +842,20 @@ mod tests {
             CompactionPolicy::for_window(32_768).unwrap(),
             TokenProfile::Generic,
         ));
-        RunTurn::new(
+        RunTurn::new(RunTurnDeps {
             sessions,
             codec,
-            gateway.clone(),
-            Arc::new(FixedTools {
+            gateway: gateway.clone(),
+            tools: Arc::new(FixedTools {
                 result: "{}".to_string(),
                 exempt: false,
             }),
-            Some(compaction),
-            Arc::new(NullProgressSink),
-            Some(CompactionPolicy::for_window(32_768).unwrap()),
-            TokenProfile::Generic,
-            false,
-            Some(Message::text(Role::System, "you are Ravyra")),
-        )
+            compaction: Compaction::on(CompactionPolicy::for_window(32_768).unwrap(), compaction),
+            sink: Arc::new(NullProgressSink),
+            profile: TokenProfile::Generic,
+            image_capable: false,
+            system: Some(Message::text(Role::System, "you are Ravyra")),
+        })
         .execute(
             SessionId::new("session-1").unwrap(),
             Message::text(Role::User, "hi"),
@@ -835,21 +896,20 @@ mod tests {
             CompactionPolicy::for_window(32_768).unwrap(),
             TokenProfile::Generic,
         ));
-        RunTurn::new(
+        RunTurn::new(RunTurnDeps {
             sessions,
             codec,
-            gateway.clone(),
-            Arc::new(FixedTools {
+            gateway: gateway.clone(),
+            tools: Arc::new(FixedTools {
                 result: "{}".to_string(),
                 exempt: false,
             }),
-            Some(compaction),
-            Arc::new(NullProgressSink),
-            Some(CompactionPolicy::for_window(32_768).unwrap()),
-            TokenProfile::Generic,
-            false,
-            Some(Message::text(Role::System, "you are Ravyra")),
-        )
+            compaction: Compaction::on(CompactionPolicy::for_window(32_768).unwrap(), compaction),
+            sink: Arc::new(NullProgressSink),
+            profile: TokenProfile::Generic,
+            image_capable: false,
+            system: Some(Message::text(Role::System, "you are Ravyra")),
+        })
         .execute(
             SessionId::new("session-1").unwrap(),
             Message::text(Role::User, "hi"),
@@ -1309,22 +1369,22 @@ mod tests {
                 ..Default::default()
             }])),
         });
-        let result = RunTurn::new(
-            sessions.clone(),
-            Arc::new(JsonCodec),
+        let result = RunTurn::new(RunTurnDeps {
+            sessions: sessions.clone(),
+            codec: Arc::new(JsonCodec),
             gateway,
-            Arc::new(FixedTools {
+            tools: Arc::new(FixedTools {
                 result: "{}".to_string(),
                 exempt: false,
             }),
-            // No policy means no compaction use case: the two are absent together.
-            None,
-            Arc::new(NullProgressSink),
-            None,
-            TokenProfile::Generic,
-            false,
-            None,
-        )
+            // No policy means no compaction use case: one state, not two Options
+            // that have to agree.
+            compaction: Compaction::off(),
+            sink: Arc::new(NullProgressSink),
+            profile: TokenProfile::Generic,
+            image_capable: false,
+            system: None,
+        })
         .execute(
             SessionId::new("session-1").unwrap(),
             Message::text(Role::User, "hi"),
