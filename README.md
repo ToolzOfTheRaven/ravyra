@@ -82,7 +82,7 @@ She read the file before she edited it. That is not politeness. The program will
 - **Your files.** She reads them, edits them, and shows you every change.
 - **Your commands.** Builds, tests, and whatever the output says.
 - **Your memory.** Preferences and past conversations, kept on your own disk.
-- **The web.** Through Tor, so your searches are not tied to you.
+- **Your tools.** Read, write, edit and run commands — and remember what matters.
 - **Pictures.** There is a pixel art studio built in.
 - **A terminal interface,** or one answer and out.
 
@@ -147,7 +147,7 @@ MIT. See [LICENSE](LICENSE).
 
 <img src="assets/social-preview.png" alt="" width="60%">
 
-*made with ♡ by ravyra · rust, ratatui, tokio and arti*
+*made with ♡ by ravyra · rust, ratatui and tokio*
 
 </div>
 

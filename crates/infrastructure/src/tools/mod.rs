@@ -10,7 +10,6 @@ pub mod context;
 pub mod draw;
 pub mod edit;
 pub mod fanout;
-pub mod internet;
 pub mod jobs;
 pub mod read;
 pub mod seek;
@@ -133,9 +132,6 @@ pub struct ToolContext {
     /// The worker's cancel flag (Esc), shared so a process-spawning tool can
     /// kill its child mid-flight instead of waiting the command out.
     cancel: Arc<AtomicBool>,
-    /// The process-wide Tor connection established at startup and shared by
-    /// every `internet` call (dropped at agent shutdown).
-    tor: Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>>,
     /// The session's published context snapshot, refreshed by the worker at each
     /// turn boundary. A tool call has no path to the message list, so this is how
     /// `context` can report real numbers instead of a second, disagreeing guess.
@@ -159,7 +155,6 @@ impl ToolContext {
             jobs: std::collections::HashMap::new(),
             next_job_id: 1,
             cancel: Arc::new(AtomicBool::new(false)),
-            tor: None,
             context: crate::context::new_handle(),
             drawing: None,
             mcp: crate::mcp::McpManager::empty(),
@@ -186,46 +181,6 @@ impl ToolContext {
         while !self.cancel.load(Ordering::Relaxed) {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-    }
-
-    /// Install the Tor client established at agent startup.
-    ///
-    /// This is where the client is handed to the side panel as well: the panel
-    /// samples whoever *owns* the connection, so ownership and visibility are
-    /// decided in the same place and cannot drift apart.
-    pub fn set_tor(&mut self, client: Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>) {
-        internet::tor::register(&client);
-        self.tor = Some(client);
-    }
-
-    /// Clone the shared Tor client for one `internet` call.
-    pub(crate) fn tor_client(
-        &self,
-    ) -> Result<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>> {
-        if internet::tor_status().offline {
-            anyhow::bail!(
-                "Offline Mode — Tor is disabled for this run ({}). \
-                 Restart ravyra to retry the connection and use internet tools",
-                internet::offline_reason()
-            );
-        }
-        self.tor.clone().context(
-            "Tor connection is not established — it is created at agent startup; \
-             restart ravyra to reconnect",
-        )
-    }
-
-    /// Remove the Tor client so it is dropped at agent shutdown, and take it
-    /// out of the side panel's view: a frame drawn after this must not sample a
-    /// client this context has already let go of.
-    pub fn take_tor(
-        &mut self,
-    ) -> Option<Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>> {
-        let taken = self.tor.take();
-        if taken.is_some() {
-            internet::tor::unregister();
-        }
-        taken
     }
 
     /// Allocate the next background-job id ("job-1", "job-2", …).
@@ -391,18 +346,15 @@ impl ToolContext {
         self.jobs.clear();
     }
 
-    /// Reap child processes, stop MCP servers and drop the Tor connection at
-    /// agent shutdown. Idempotent, so every exit path can call it safely.
+    /// Reap child processes and stop MCP servers at agent shutdown. Idempotent,
+    /// so every exit path can call it safely.
     pub async fn shutdown(&mut self) {
         self.shutdown_jobs();
-        if self.take_tor().is_some() {
-            internet::tor::mark_closed();
-        }
         self.mcp.shutdown().await;
     }
 
     /// Release the resources that belong to *this* session while keeping the
-    /// agent-owned pieces (Tor client, cancel flag, drawing store) intact.
+    /// agent-owned pieces (cancel flag, drawing store) intact.
     ///
     /// Dropping a `ToolContext` is not enough: dropping a
     /// `tokio::process::Child` does not kill the process. Without an explicit
@@ -733,7 +685,6 @@ pub(crate) const KNOWN_TOOLS: &[&str] = &[
     "remember",
     "journal",
     "context",
-    "internet",
     "draw",
     "view_image",
 ];
@@ -770,7 +721,6 @@ pub async fn dispatch(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
         "remember" => remember(ctx, call),
         "journal" => journal::run(ctx, call),
         "context" => context::run(ctx),
-        "internet" => internet::run_internet(ctx, call).await,
         "draw" => draw::run(ctx, call),
         "view_image" => view_image::run(ctx, call),
         name if name.starts_with("mcp__") => {
@@ -925,18 +875,6 @@ pub fn tool_schemas(config: &Config) -> Value {
             "tool": "context",
             "description": "Report the session's own context budget: token cost per prompt section, the model's window, what is left, and what compaction has dropped. Numbers come from the session's own meter and the compaction outcome, not an estimate. Read-only — nothing here changes what the model sees. Use it to decide whether to summarise, offload a finding to a file, or start a new session. Takes no arguments.",
             "parameters": {}
-        },
-        {
-            "tool": "internet",
-            "description": "THE ONLY TOOL ALLOWED TO USE THE INTERNET. All network access goes through ravyra's embedded Arti Tor client (no external Tor service). Other tools (especially bash) must NOT make network requests — the one standing exception is `git push`, which is always allowed directly via bash. Actions: (1) fetch — grab a page over Tor and return readable markdown plus grouped asset links (images/video/audio/archives/documents/links); args: url (string, required), timeout (seconds, default 60), max_bytes (default 2000000), max_links_per_bucket (default 25). (2) download — download a file over Tor to the working directory; args: url (string, required), filename (optional plain name, default derived from URL), timeout (seconds, default 120), max_bytes (default 104857600). Use `download` for any file, including media. On failure the error names the cause and a remedy; the Tor connection is established at agent startup, so internet tools are ready to use immediately.",
-            "parameters": {
-                "action": "string, required — one of: fetch, download",
-                "url": "string, for fetch/download — the https:// (or .onion http://) URL",
-                "filename": "string, for download — plain filename, no paths; default derived from URL",
-                "timeout": "integer seconds, optional — per-request timeout",
-                "max_bytes": "integer, optional — max response bytes",
-                "max_links_per_bucket": "integer, for fetch — max links shown per asset bucket (default 25)"
-            }
         },
         {
             "tool": "remember",
@@ -1171,8 +1109,6 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
         initial_message: None,
         settings: Settings::default(),
         persona: crate::persona::Persona::default(),
-        offline: false,
-        ignore_robots: false,
         skills: Default::default(),
     };
     (ToolContext::new(config), dir)

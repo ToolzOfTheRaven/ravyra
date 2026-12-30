@@ -23,10 +23,6 @@ back whatever those tools returned.
 - **`bash` runs unsandboxed** — no approval prompts, no container, no undo.
   Whatever the model decides to run, runs as you. Read the diff before you
   trust the summary, and keep the repository in version control.
-- **The network policy is not a sandbox** — `internet` is the only tool routed
-  through Tor, but nothing stops `bash` from reaching the network anyway.
-  Tor hides *where you are*, not *what you send*: it is not anonymity from a
-  malicious exit relay, and it does not make a request private.
 - **You own your compliance** — the terms of service, rate limits, and
   data-handling rules of every server you point it at, and the laws where you
   run this. API keys you configure are yours to protect: do not commit, log, or

@@ -620,8 +620,6 @@ async fn live_server_reports_context_window() {
         initial_message: None,
         settings: Default::default(),
         persona: crate::persona::Persona::default(),
-        offline: false,
-        ignore_robots: false,
         skills: Default::default(),
     };
     let client = LlmClient::new(config);
@@ -877,8 +875,6 @@ fn stub_config(base_url: String) -> Config {
         initial_message: None,
         settings: Default::default(),
         persona: crate::persona::Persona::default(),
-        offline: false,
-        ignore_robots: false,
         skills: Default::default(),
     }
 }

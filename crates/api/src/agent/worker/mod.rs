@@ -288,11 +288,9 @@ impl Worker {
         // restored (possibly much smaller) transcript would silently disable
         // compaction there for the rest of the worker's lifetime.
         self.compaction_gate = CompactionGate::default();
-        // Reset per-session state, but keep the startup Tor connection: it is
-        // owned by the agent, not by any one session.
-        let tor = self.tools.take_tor();
-        // … and the cancel flag. A fresh context builds its own flag; handing it
-        // the worker's keeps Esc able to kill a running command after a restore.
+        // Reset per-session state. The cancel flag carries over: a fresh
+        // context builds its own, and handing it the worker's keeps Esc able to
+        // kill a running command after a restore.
         let cancel = self.cancel.clone();
         // M1: the old context owns real OS resources — background children and
         // the loopback SOCKS listener. Dropping it kills neither, so tear it
@@ -301,9 +299,6 @@ impl Worker {
         self.tools.release_session();
         self.tools = ToolContext::new(self.tools.config.clone());
         self.tools.set_cancel(cancel);
-        if let Some(tor) = tor {
-            self.tools.set_tor(tor);
-        }
         // Review (Low): keep tool ids monotonic for the whole worker
         // lifetime. The TUI correlates tool events by id and may still hold
         // timers from before the restore; restarting at 1 could re-issue one.
