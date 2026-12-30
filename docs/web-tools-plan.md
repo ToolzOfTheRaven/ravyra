@@ -24,12 +24,12 @@ bandwidth. Policy is centralised in `net.rs` so the two transports cannot drift.
 |---|-------|---------|--------|
 | 1 | credential leak | `user:pass@` in a URL leaks to the transcript, side panel and error text, and never authenticates | **code done, not yet live** |
 | 2 | untrusted-content fence | fetched page text enters context looking authoritative; a page can issue instructions | **code done, not yet live** |
-| 3 | dead branch | unreachable `status >= 400` check in `download` | **planned** |
+| 3 | dead branch | unreachable `status >= 400` check in `download` | **done** |
 | 4 | 429 handling | retrying a rate limit on a fresh circuit defeats the server's stated request | **needs decision** |
 | 5 | fingerprint rotation | fake Firefox/Chrome UAs rotated per host to avoid "reputation" | **needs decision** |
 | 6 | robots.txt | no support at all | **needs decision** |
 | 7 | rate limiting | no per-host throttle, no session budget | **needs decision** |
-| 8 | download provenance | no sha256 / origin record for files written to disk | **planned** |
+| 8 | download provenance | no sha256 / origin record for files written to disk | **done** |
 
 ## phase 1 — credential leak
 
