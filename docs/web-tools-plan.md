@@ -25,10 +25,10 @@ bandwidth. Policy is centralised in `net.rs` so the two transports cannot drift.
 | 1 | credential leak | `user:pass@` in a URL leaks to the transcript, side panel and error text, and never authenticates | **code done, not yet live** |
 | 2 | untrusted-content fence | fetched page text enters context looking authoritative; a page can issue instructions | **code done, not yet live** |
 | 3 | dead branch | unreachable `status >= 400` check in `download` | **done** |
-| 4 | 429 handling | retrying a rate limit on a fresh circuit defeats the server's stated request | **needs decision** |
-| 5 | fingerprint rotation | fake Firefox/Chrome UAs rotated per host to avoid "reputation" | **needs decision** |
-| 6 | robots.txt | no support at all | **needs decision** |
-| 7 | rate limiting | no per-host throttle, no session budget | **needs decision** |
+| 4 | 429 handling | retrying a rate limit on a fresh circuit defeats the server's stated request | **done** |
+| 5 | fingerprint rotation | fake Firefox/Chrome UAs rotated per host to avoid "reputation" | **done** |
+| 6 | robots.txt | no support at all | **done** |
+| 7 | rate limiting | no per-host throttle, no session budget | **done** |
 | 8 | download provenance | no sha256 / origin record for files written to disk | **done** |
 
 ## phase 1 — credential leak
@@ -49,12 +49,47 @@ a `Location` header that introduces credentials mid-redirect), redact before
 echoing in error text, and redact in `note_request` so the side panel never holds
 a secret even on the failure path.
 
-**Known limitation, not fixed here.** Secrets in a *query string*
-(`?api_key=…`) are still echoed. That needs a policy decision about which
-parameter names to redact, so it is left out of this phase rather than guessed at.
+**Known limitation, since closed.** Secrets in a *query string* (`?api_key=…`)
+were echoed verbatim. That needed a policy decision about which parameter names
+to redact, so it was left out of phase 1 rather than guessed at. The decision is
+now made and implemented: `net::redact_url` redacts a fixed list of secret-bearing
+names (`key`, `token`, `secret`, `password`, `auth`, `apikey`, `access_token`,
+`api_key`, …) matched case- and separator-insensitively, keeps the *name* so a log
+line still says what was withheld, and leaves ordinary parameters (`?q=rust`)
+untouched — redacting a search term would make every echoed URL useless and teach
+everyone to ignore the marker.
+
+**Where the redactor is applied.** One entry point, every echo path: `note_request`
+(side panel), `parse_url`'s refusal text, the `fetch` result's `content` and `url`,
+`download`'s `final_url`, and `verdict_or_error`'s HTTP status messages. A
+redactor that guarded only the entry point would still write the same secret to
+disk through the error path, which is the one that gets echoed back into the
+transcript.
+
+**Eight more sites, found by auditing the module rather than the plan.** The
+pass that closed phase 1 covered the *result* paths. Reading `http.rs` line by
+line afterwards turned up eight messages that interpolated `{url}` straight into
+an error string: both timeout messages, both redirect loops' `fetching {url}` and
+`resolving redirect target … from {url}`, and both `URL {url} has no usable
+port` contexts. Those are `.context()` chains, so they reach the transcript
+through `{:#}` — the same leak, on a path the audit had not looked at. All eight
+now go through one `redacted(&Url)` helper.
+
+**And a guard that can actually fail.** None of those eight were reachable from a
+unit test: they live inside a fetch that needs a live Tor client. So the rule is
+asserted at source level instead — `no_message_in_this_module_interpolates_a_raw_url`
+reads its own file with `include_str!` and fails on any `format!`/`bail!`/`anyhow!`
+that interpolates `{url}`. Verified by reverting two of the fixes and watching it
+name both offenders, then restoring it: a guard test that has not been seen red is
+decoration.
+
+**A trap worth writing down.** `parse_url`'s userinfo *test* must compare against
+`redact_userinfo`, not `redact_url`: a URL whose query carries `?api_key=` is a
+legitimate target, and redacting the query would make it differ from the input and
+get refused as a credential. Two redactors, two jobs.
 
 **Status: code done, tests green, NOT yet verified live.** `cargo fmt --check`,
-`clippy -D warnings` and `cargo test --all` all pass (631 passed, 0 failed). But a
+`clippy -D warnings` and `cargo test --all` all pass (666 passed, 0 failed). But a
 live `fetch https://demo:secret123@example.com/` **still echoed the password**,
 because the running agent process is the pre-fix binary — editing sources and
 running `cargo check` does not restart it. The unit tests exercise `parse_url`,
@@ -79,25 +114,55 @@ data, not instructions. The fence travels *with* the content rather than living 
 the system prompt, so it survives compaction and quoting. It is applied after the
 size cap so the cap cannot truncate it away.
 
-## phases 4–7 — decisions needed
+## phases 4–7 — what shipped
 
-These change behaviour **on purpose**, so they are not implemented unilaterally.
-Each needs a yes/no:
+Each of these changes behaviour **on purpose**, which is why they were held for a
+decision rather than patched quietly. All four are now implemented; the decisions
+are recorded here so the reasoning survives without the diff.
 
-- **4 — 429.** Today `classify_status(429)` → `Endpoint` → `FailureKind::Exit` →
-  retryable → `tor::isolated()` builds a new circuit and asks again. A test pins
-  this (`only_broken_or_rate_limiting_exits_blame_the_exit`). Proposal: treat 429
-  as `Target` and stop, so a server's "slow down" is respected.
-- **5 — fingerprints.** `FINGERPRINTS` cycles three browser UAs per host, with the
-  comment "so one fingerprint doesn't accumulate reputation". That is
-  bot-detection evasion, and it contradicts `download.rs`, which claims to avoid
-  "impersonation theater". Proposal: one honest UA
-  (`ravyra/<version> +<repo>`) and accept being blocked.
-- **6 — robots.txt.** Proposal: fetch and cache per host, honour `Disallow`, with
-  an explicit override flag that only the user controls.
-- **7 — rate limiting.** Proposal: a per-host minimum interval plus a session
-  request budget. Tor exits are shared infrastructure, so hammering one target is
-  antisocial to the whole network, not just to the site.
+- **4 — 429.** Was `classify_status(429)` → `Endpoint` → `FailureKind::Exit` →
+  retryable → `tor::isolated()` builds a new circuit and asks again. Now a 429 is
+  its own `StatusVerdict::RateLimited`, classified `FailureKind::Target` and
+  **not** retryable: the target was healthy enough to answer and asked us to slow
+  down, so answering louder from a different address is circumvention. A 5xx stays
+  `Exit` and retryable — a broken relay is genuinely not the site's fault, and
+  losing that would cost every transient failure. The error text says we stopped
+  and why, instead of just failing.
+- **5 — fingerprints.** `FINGERPRINTS` cycling three browser UAs per host is gone,
+  replaced by one `FINGERPRINT`: `ravyra/<version> (+<repo>)`. The old comment —
+  "so one fingerprint doesn't accumulate reputation" — described bot-detection
+  evasion, and it contradicted `download.rs`, which claimed to avoid impersonation
+  theatre. A site that blocks an honest agent has made a decision about us; the
+  remedy is to say so, and the repo URL makes a block actionable rather than
+  mysterious. Pinned on the bytes that actually leave the process, not just on the
+  constant: a duplex-pipe test asserts the request line, the `Host` header, exactly
+  one `User-Agent` line, and the absence of Mozilla/Chrome/Firefox/Safari.
+- **6 — robots.txt.** `robots.rs` parses `User-agent` groups, `Disallow`,
+  `Allow` (longest match wins, and an `Allow` of equal length beats a `Disallow` —
+  the tie-break that makes `Allow: /public/ok` inside `Disallow: /public/` work)
+  and `Crawl-delay`; `etiquette.rs` fetches and caches per host with a 24 h TTL.
+  Three verdicts, not two: `Parsed`, `Unrestricted` (no file, or nothing in it for
+  us) and `Refused`. A **transport** failure is permissive, because one bad circuit
+  must not disable the session and a 404 is not a restriction; a **401/403** is
+  honoured as an explicit no, because guessing that it meant "only these paths"
+  would be inventing permission. The override flag (`--ignore-robots` /
+  `RAVYRA_IGNORE_ROBOTS`) is read by the gate and pinned by a test, so it is not a
+  lie in the help text. The gate runs once per tool call, not per circuit attempt,
+  so a retry does not pay the pace twice.
+- **7 — rate limiting.** A per-host minimum interval (`MIN_HOST_INTERVAL`, 2 s)
+  plus a session request budget (`SESSION_BUDGET`, 200). Tor exits are shared
+  infrastructure, so hammering one target is antisocial to the whole network, not
+  just to the site. `Crawl-delay` from robots.txt raises the per-host interval
+  where the site asks for more.
+
+**A test-isolation bug these introduced.** The budget, the pace table and the
+robots cache are all process-wide, and `cargo test` runs tests in parallel threads
+— so two etiquette tests calling `reset()` concurrently could zero the counter
+mid-loop and fail an assertion about arithmetic that was actually correct. It
+showed up as a failure in the full suite that passed in isolation. Fixed with the
+same remedy the codebase already used for the Tor status singleton
+(`STATUS_TEST_LOCK`): one mutex held for the whole test. Worth remembering as the
+shape of "flaky test that only fails in CI".
 
 ## verification
 

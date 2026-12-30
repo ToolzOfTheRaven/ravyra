@@ -158,6 +158,7 @@ mod tests {
             settings: Settings::default(),
             persona: crate::persona::Persona::default(),
             offline: false,
+            ignore_robots: false,
             skills: Default::default(),
         };
         (ToolContext::new(config), dir)

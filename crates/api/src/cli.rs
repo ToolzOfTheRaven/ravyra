@@ -68,6 +68,24 @@ pub struct Cli {
     )]
     no_internet: bool,
 
+    /// Ignore robots.txt for this session
+    ///
+    /// A user control on purpose: it is read at startup and is not a tool
+    /// argument, so the model cannot lift a restriction it is meant to respect.
+    /// Leave it off unless you own the target or have permission.
+    #[arg(
+        long,
+        env = "RAVYRA_IGNORE_ROBOTS",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        action = clap::ArgAction::Set,
+        default_value_t = false,
+        value_name = "WHETHER",
+        help = "Skip the robots.txt check; `internet` honours it by default"
+    )]
+    ignore_robots: bool,
+
     /// Initial user message; omit for interactive REPL mode
     ///
     /// The bare word `update` as the first argument is reserved for the
@@ -94,6 +112,7 @@ impl Cli {
             workdir: self.workdir,
             home: self.home,
             no_internet: self.no_internet,
+            ignore_robots: self.ignore_robots,
             message: self.message,
         }
     }

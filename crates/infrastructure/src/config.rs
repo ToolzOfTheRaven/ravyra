@@ -39,6 +39,12 @@ pub struct Config {
     /// Explicit offline override (`--no-internet` / `RAVYRA_OFFLINE`): skip the
     /// reachability probe and the Tor bootstrap entirely.
     pub offline: bool,
+    /// User override for robots.txt (`--ignore-robots` / `RAVYRA_IGNORE_ROBOTS`).
+    ///
+    /// Deliberately a *startup* setting and not a tool argument: the model must
+    /// not be able to lift a restriction it is meant to respect. See
+    /// [`crate::tools::internet::etiquette`].
+    pub ignore_robots: bool,
     /// Global agent skills discovered from `~/.ravyra/skills` at startup
     /// (see [`crate::skills`]); rendered into the system message as a catalog
     /// of name + description + path.
@@ -57,6 +63,7 @@ pub struct CliInput {
     pub workdir: PathBuf,
     pub home: PathBuf,
     pub no_internet: bool,
+    pub ignore_robots: bool,
     pub message: Option<String>,
 }
 
@@ -177,6 +184,7 @@ impl Config {
             settings,
             persona,
             offline: cli.no_internet,
+            ignore_robots: cli.ignore_robots,
             // Discovered in `agent::run` once the home dir is final; tests and
             // direct `Config` builders keep the empty set.
             skills: SkillSet::default(),
@@ -261,6 +269,7 @@ mod tests {
             settings: Settings::default(),
             persona: Persona::default(),
             offline: false,
+            ignore_robots: false,
             skills: SkillSet::default(),
         };
 

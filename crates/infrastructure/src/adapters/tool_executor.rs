@@ -177,6 +177,7 @@ mod tests {
             settings: Settings::default(),
             persona: Persona::default(),
             offline: true,
+            ignore_robots: false,
             skills: SkillSet::default(),
         };
         (config, dir)

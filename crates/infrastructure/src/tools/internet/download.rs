@@ -292,7 +292,7 @@ pub fn format_report(report: &DownloadReport) -> Value {
         "bytes": report.bytes,
         "content_type": report.content_type,
         "status": report.status,
-        "final_url": report.final_url,
+        "final_url": crate::net::redact_url(&report.final_url),
         "sha256": report.sha256,
     })
 }

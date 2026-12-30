@@ -6,6 +6,54 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+The release that made `internet` behave like a guest on someone else's network.
+Everything here comes from one audit of the tool (`docs/web-tools-plan.md`), and
+the four behaviour changes were held for a decision rather than patched quietly —
+each one is recorded there with the reasoning that produced it.
+
+### Changed
+
+- **A 429 stops instead of retrying.** It used to classify as a broken exit, so
+  the retry layer built a fresh circuit and asked the same target again —
+  answering a server's "slow down" louder from a different address. A 429 is now
+  its own verdict, classified as the target's decision and not retryable, and the
+  message says we stopped rather than just failing. A 5xx still blames the exit
+  and is still retried: a broken relay genuinely is not the site's fault, and
+  losing that would cost every transient failure.
+- **One honest user agent.** `ravyra/<version> (+<repo>)`, never rotated. The old
+  code cycled three fake Firefox/Chrome fingerprints per host "so one fingerprint
+  doesn't accumulate reputation" — bot-detection evasion, and it contradicted
+  `download.rs`, which claimed to avoid impersonation theatre. A site that blocks
+  an honest agent has made a decision about us; the repo URL makes a block
+  actionable rather than mysterious. Pinned on the bytes that actually leave the
+  process, not just on the constant.
+- **robots.txt is honoured.** Parsed per host and cached for 24 h, with
+  longest-match-wins `Allow`/`Disallow` and `Crawl-delay`. A transport failure or
+  a 404 is permissive — one bad circuit must not disable the session — while a
+  401/403 is taken as an explicit no, because guessing it meant "only these paths"
+  would be inventing permission. `--ignore-robots` overrides it, for targets you
+  own.
+- **A per-host pace and a session budget.** Two seconds minimum between requests
+  to one host, raised by `Crawl-delay` where a site asks for more, and 200 requests
+  per session. Tor exits are shared infrastructure, so hammering one target is
+  antisocial to the whole network, not just to the site.
+- **Secrets in a URL are redacted everywhere they are echoed.** Phase 1 of the same
+  audit stopped rejecting `user:pass@` URLs and redacting the userinfo, but secrets
+  in a *query string* (`?api_key=…`) were still echoed verbatim into the tool
+  result and the append-only transcript. `net::redact_url` now redacts a fixed list
+  of secret-bearing parameter names, matched case- and separator-insensitively, and
+  keeps the parameter *name* so a log line still says what was withheld. Ordinary
+  parameters (`?q=rust`) are untouched: redacting a search term would make every
+  echoed URL useless and teach everyone to ignore the marker. Applied at every echo
+  path — the side panel, the refusal text, the `fetch` result, `download`'s
+  `final_url`, and the HTTP status messages — because a redactor guarding only the
+  entry point still writes the secret to disk through the error path. The same
+  pass found eight more sites in `http.rs` — the timeout messages,
+  both redirect loops and both port contexts — that interpolated the raw URL into
+  an error string, which reaches the transcript through `{:#}`; they now go through
+  one `redacted(&Url)` helper, guarded by a source-level test that fails on any
+  message that interpolates it.
+
 ### Removed
 
 - **A dead parse pass in the HTML DOM builder.** `parse_html` ran a whole
@@ -29,9 +77,14 @@ All notable changes to ravyra. The format follows
 
 ### Notes
 
-- No behaviour changed: `parse_html` returned `build_tree(tokens)` before and
-  after. 58 insertions against 56 deletions, and the deletions are the dead
-  pass plus its orphans.
+- The DOM change alone altered no behaviour: `parse_html` returned
+  `build_tree(tokens)` before and after. 58 insertions against 56 deletions, and
+  the deletions are the dead pass plus its orphans. The `internet` changes above
+  are the behaviour changes in this release.
+- Phases 1 and 2 of the audit are code-complete but **not verified live**: the
+  running agent is the pre-fix binary, and editing sources does not restart it.
+  The plan file says so explicitly rather than claiming a phase live on a green
+  test suite.
 
 ## [0.3.4] — 2026-12-30
 

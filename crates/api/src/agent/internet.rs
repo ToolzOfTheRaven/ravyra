@@ -42,6 +42,9 @@ pub(crate) fn classify_internet_start(
 
 /// Establish the shared Tor client, degrading to Offline Mode on any failure.
 pub(crate) async fn setup_internet(config: &Config, ctx: &mut ToolContext) {
+    // The robots.txt override is a user decision, so it is applied here rather
+    // than inside the tool: the model must not be able to switch it off itself.
+    tools::internet::etiquette::set_ignore_robots(config.ignore_robots);
     // Skip the probe entirely when the user asked for offline: no TCP connects,
     // no Tor bootstrap, no startup delay.
     let reachable = !config.offline && tools::internet::internet_available().await;

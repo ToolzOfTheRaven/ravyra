@@ -105,11 +105,110 @@ pub fn redact_userinfo(raw: &str) -> String {
     }
 }
 
-/// True for the statuses that blame the *endpoint* rather than the request:
-/// a broken server, or one rate-limiting the whole address range. Both are
-/// worth retrying somewhere else; a 4xx verdict about our request is not.
+/// Query parameter names whose *value* is a credential.
+///
+/// Phase 1's known limitation, closed. A `?api_key=…` is echoed by every error
+/// path just like userinfo was, and the transcript is append-only, so it needs
+/// the same fail-closed treatment.
+///
+/// Matched on the name alone, case-insensitively and ignoring `-`/`_`, so
+/// `apiKey`, `API_KEY` and `api-key` are one rule rather than three. The list
+/// errs toward redacting: a name that looks secret but is not costs a marker in
+/// a log line, while the reverse costs a credential on disk.
+const SECRET_PARAM_NAMES: &[&str] = &[
+    "key",
+    "apikey",
+    "token",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "secret",
+    "clientsecret",
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+    "auth",
+    "authorization",
+    "credentials",
+    "credential",
+    "sessionid",
+    "sid",
+    "signature",
+    "sig",
+    "otp",
+    "privatekey",
+    "privtoken",
+    "bearer",
+    "apikeyid",
+];
+
+/// The marker a redacted value is replaced with.
+pub const REDACTED: &str = "[redacted]";
+
+/// Redacts both userinfo and secret-bearing query parameters from a URL string.
+///
+/// The single entry point for echoing a URL anywhere it could be persisted:
+/// error text, the side panel, the tool result. Parameter *names* survive, so a
+/// log line still says which parameter was withheld and the remedy stays useful.
+pub fn redact_url(raw: &str) -> String {
+    let redacted = redact_userinfo(raw);
+    // Split into (before '?'), query, and everything from the fragment onward.
+    // The fragment is not part of the query, so redaction must stop at `#`.
+    let Some(query_at) = redacted.find('?') else {
+        return redacted;
+    };
+    let (head, after) = redacted.split_at(query_at);
+    let fragment_at = after.find('#');
+    let (query, fragment) = match fragment_at {
+        Some(at) => (&after[..at], &after[at..]),
+        None => (after, ""),
+    };
+    let mut out = String::with_capacity(redacted.len());
+    out.push_str(head);
+    // `split_at` consumed the delimiter, so it goes back before the query.
+    out.push('?');
+    out.push_str(&redact_query(query));
+    out.push_str(fragment);
+    out
+}
+
+/// Redact one `a=1&b=2` query string, leaving non-secret values alone.
+fn redact_query(query: &str) -> String {
+    let query = query.strip_prefix('?').unwrap_or(query);
+    query
+        .split('&')
+        .map(|pair| {
+            let Some((name, value)) = pair.split_once('=') else {
+                return pair.to_string();
+            };
+            if is_secret_param(name) && !value.is_empty() {
+                format!("{name}={REDACTED}")
+            } else {
+                pair.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Whether a parameter name asks for credential treatment.
+fn is_secret_param(name: &str) -> bool {
+    let normalised: String = name
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    SECRET_PARAM_NAMES.contains(&normalised.as_str())
+}
+
+/// True for the statuses that blame the *endpoint's* health rather than the
+/// request: a server that is broken or overloaded. Worth retrying somewhere
+/// else. A 429 is deliberately *not* one of these — see
+/// [`StatusVerdict::RateLimited`], which is a statement about our behaviour
+/// rather than about the server's.
 pub fn is_endpoint_failure(status: u16) -> bool {
-    status >= 500 || status == 429
+    status >= 500
 }
 
 /// What a status code says about *whose* fault a failure is.
@@ -121,8 +220,13 @@ pub fn is_endpoint_failure(status: u16) -> bool {
 pub enum StatusVerdict {
     /// Below 400: the request worked.
     Success,
-    /// 5xx or 429: the endpoint is broken or busy — retrying may help.
+    /// 5xx: the endpoint is broken — retrying may help.
     Endpoint,
+    /// 429: the target is healthy and has asked us to slow down. Asking again
+    /// from a different exit answers the same request louder, so this is not
+    /// retryable — it is a request to be answered, not a fault to be routed
+    /// around.
+    RateLimited,
     /// Other 4xx: the target refused *this* request; a retry changes nothing.
     Refused,
 }
@@ -131,6 +235,8 @@ pub enum StatusVerdict {
 pub fn classify_status(status: u16) -> StatusVerdict {
     if status < 400 {
         StatusVerdict::Success
+    } else if status == 429 {
+        StatusVerdict::RateLimited
     } else if is_endpoint_failure(status) {
         StatusVerdict::Endpoint
     } else {
@@ -154,6 +260,7 @@ impl StatusVerdict {
         match self {
             StatusVerdict::Success => "the request succeeded",
             StatusVerdict::Endpoint => "the endpoint answered badly",
+            StatusVerdict::RateLimited => "the endpoint asked us to slow down",
             StatusVerdict::Refused => "the endpoint refused this request",
         }
     }
@@ -163,34 +270,60 @@ impl StatusVerdict {
 mod tests {
     use super::*;
 
+    /// A 429 blames *us*, not the server's health: the server is up and has made
+    /// a request of us. Folding it into `is_endpoint_failure` is what made a rate
+    /// limit retryable on a fresh circuit — answering "slow down" by asking again
+    /// louder from a different exit.
     #[test]
-    fn only_broken_or_rate_limiting_status_codes_blame_the_endpoint() {
-        for status in [500, 502, 503, 429] {
+    fn only_broken_server_status_codes_blame_the_endpoint() {
+        for status in [500, 502, 503] {
             assert!(
                 is_endpoint_failure(status),
                 "{status} must blame the endpoint"
             );
         }
-        for status in [400, 401, 403, 404, 422, 200, 301] {
+        for status in [400, 401, 403, 404, 422, 429, 200, 301] {
             assert!(!is_endpoint_failure(status), "{status} must not");
         }
     }
 
     #[test]
-    fn the_status_verdicts_split_below_400_from_endpoint_from_refused() {
+    fn the_status_verdicts_split_success_from_endpoint_from_rate_limit_from_refused() {
         assert_eq!(classify_status(200), StatusVerdict::Success);
         assert_eq!(classify_status(304), StatusVerdict::Success);
         assert_eq!(classify_status(500), StatusVerdict::Endpoint);
-        assert_eq!(classify_status(429), StatusVerdict::Endpoint);
+        assert_eq!(classify_status(429), StatusVerdict::RateLimited);
         assert_eq!(classify_status(404), StatusVerdict::Refused);
         assert_eq!(classify_status(413), StatusVerdict::Refused);
     }
 
+    /// Only a broken endpoint is worth another circuit. A rate limit is a request
+    /// to stop, and a refusal is a verdict about this request specifically.
     #[test]
     fn only_an_endpoint_failure_is_worth_retrying() {
         assert!(StatusVerdict::Endpoint.is_retryable());
+        assert!(!StatusVerdict::RateLimited.is_retryable());
         assert!(!StatusVerdict::Refused.is_retryable());
         assert!(!StatusVerdict::Success.is_retryable());
+    }
+
+    /// Every verdict needs a phrase of its own: the model client surfaces one
+    /// verbatim, so a collapsed arm would tell Mike a rate limit is a broken
+    /// server — the exact misattribution phase 4 exists to remove.
+    #[test]
+    fn every_verdict_has_a_distinct_phrase() {
+        let phrases = [
+            StatusVerdict::Success.phrase(),
+            StatusVerdict::Endpoint.phrase(),
+            StatusVerdict::RateLimited.phrase(),
+            StatusVerdict::Refused.phrase(),
+        ];
+        for (i, a) in phrases.iter().enumerate() {
+            assert!(!a.is_empty(), "verdict {i} has no phrase");
+            for b in &phrases[i + 1..] {
+                assert_ne!(a, b, "two verdicts share a phrase");
+            }
+        }
     }
 
     /// The redirect set and the endpoint-failure set must not overlap: a 3xx is
@@ -276,5 +409,76 @@ mod tests {
             redact_userinfo("https://u:p@[::1]/"),
             "https://[redacted]@[::1]/"
         );
+    }
+
+    /// Phase 1's known limitation: `?api_key=…` was echoed verbatim by every
+    /// error path, and the transcript is append-only. A secret in a query string
+    /// now gets the same treatment as userinfo.
+    #[test]
+    fn secret_query_parameters_are_redacted() {
+        assert_eq!(
+            redact_url("https://api.example.com/v1?api_key=Zz9qX7pLmR2v"),
+            "https://api.example.com/v1?api_key=[redacted]"
+        );
+        // The name survives, so the log line still says what was withheld.
+        let out = redact_url("https://api.example.com/?token=abc");
+        assert!(out.contains("token="), "lost the parameter name: {out}");
+        assert!(!out.contains("abc"), "the value leaked: {out}");
+    }
+
+    /// `apiKey`, `API_KEY` and `api-key` are one rule, not three — a redactor
+    /// that misses a spelling is worse than none, because it looks like coverage.
+    #[test]
+    fn parameter_name_spelling_variants_are_one_rule() {
+        for name in ["apiKey", "API_KEY", "api-key", "Api_Key", "aPi_kEy"] {
+            let out = redact_url(&format!("https://example.com/?{name}=s3cr3t"));
+            assert!(!out.contains("s3cr3t"), "{name} leaked: {out}");
+        }
+    }
+
+    /// Ordinary query parameters must survive: redacting `?q=rust` would make
+    /// every echoed search URL useless and teach everyone to ignore the marker.
+    #[test]
+    fn ordinary_query_parameters_are_left_alone() {
+        for url in [
+            "https://example.com/?q=rust",
+            "https://example.com/search?page=3&sort=date",
+            "https://example.com/?q=a@b",
+            "https://example.com/?keyless=1&monkey=2",
+        ] {
+            assert_eq!(redact_url(url), url, "{url} was changed");
+        }
+    }
+
+    /// A key whose value is empty is not a secret, and the fragment must not be
+    /// swallowed into the query.
+    #[test]
+    fn empty_values_and_fragments_are_handled() {
+        assert_eq!(
+            redact_url("https://example.com/?token="),
+            "https://example.com/?token="
+        );
+        assert_eq!(
+            redact_url("https://example.com/?token=abc#section"),
+            "https://example.com/?token=[redacted]#section"
+        );
+    }
+
+    /// Both leaks at once, which is the case a single-purpose redactor gets wrong.
+    #[test]
+    fn userinfo_and_query_secrets_are_redacted_together() {
+        assert_eq!(
+            redact_url("https://demo:Zz9qX7pLmR2v@example.com/?api_key=AbCdEf"),
+            "https://[redacted]@example.com/?api_key=[redacted]"
+        );
+    }
+
+    /// A URL with no query is returned byte-identical — the redactor must not
+    /// rewrite what it has nothing to redact.
+    #[test]
+    fn a_url_without_a_query_is_untouched() {
+        for url in ["https://example.com/", "https://example.com/a/b?#"] {
+            assert_eq!(redact_url(url), redact_userinfo(url));
+        }
     }
 }

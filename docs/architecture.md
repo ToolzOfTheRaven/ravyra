@@ -145,7 +145,8 @@ llm.rs       LlmClient: registers the local provider, folds its stream events,
              ```tool block extraction, visible_reply(), fetch_context_window(),
              cancel watcher. The wire protocol is scoville's, not ours
 net.rs       Shared HTTP policy for BOTH transports: redirect budget, head cap,
-             zip-bomb bound, timeouts, status verdicts
+             zip-bomb bound, timeouts, status verdicts, and `redact_url` — the
+             one definition of what a URL looks like when it is safe to echo
  tokens.rs   Character-class token estimation + live calibration against the
              server's own usage.prompt_tokens
 compaction.rs Layered compaction: hysteresis trigger, L1 tombstones, 10-section
@@ -293,6 +294,13 @@ advertised count differ on purpose:
 
 `internet` is the only network-capable tool: `fetch` / `download`
 over hand-rolled HTTP/1.1 on Arti `DataStream`s (no external tor service, no curl).
+It is also the only tool with an *etiquette layer* — `tools/internet/etiquette.rs`
+fetches and caches each host's `robots.txt` for 24 h, paces requests to one host
+(`MIN_HOST_INTERVAL`, raised by `Crawl-delay`) and spends a session budget. The
+gate runs once per tool call, not per circuit attempt, so a retry does not pay the
+pace twice. Everything it decides is recorded in `docs/web-tools-plan.md`, which is
+the file to read before changing how the tool treats a target: those are the
+choices a site can observe, and they were made deliberately.
 
 ## Invariants worth not rediscovering
 
@@ -344,6 +352,17 @@ over hand-rolled HTTP/1.1 on Arti `DataStream`s (no external tor service, no cur
 - **`bash` runs `bash -c` unsandboxed** — intended for a local single-user
   harness. Working directory persists; env vars and exit codes do not. `Esc`
   kills a running command instead of waiting out its timeout.
+- **Process-wide state gets one lock in tests, not a retry.** The etiquette layer's
+  budget, pace table and robots cache are process-wide, and `cargo test` runs tests
+  in parallel threads — so two tests calling `reset()` concurrently could zero a
+  counter mid-loop and fail an assertion about arithmetic that was actually correct.
+  It showed up as a green run in isolation and a red run in the full suite. The
+  remedy is the existing `STATUS_TEST_LOCK` shape: one `OnceLock<Mutex<()>>` held
+  for the whole test. Any new test that spends shared state takes it too.
+- **Secrets are redacted at every echo site, not at the entry point.** A URL echoed
+  through an error path bypasses any guard placed only on the way in, and error
+  text is the part that lands back in the transcript. `net::redact_url` is the one
+  definition; every site that prints a URL goes through it.
 - **`main.rs` parses `ArgMatches` before `Cli`.** `Cli::parse()` discards the
   value source, and `ArgSources` needs it to tell "the user typed this endpoint"
   from "this is the clap default" — which decides whether `models.yaml` wins at

@@ -34,6 +34,7 @@ pub(crate) fn temp_config() -> (Config, PathBuf) {
         settings: Default::default(),
         persona: Persona::default(),
         offline: false,
+        ignore_robots: false,
         skills: Default::default(),
     };
     (config, dir)

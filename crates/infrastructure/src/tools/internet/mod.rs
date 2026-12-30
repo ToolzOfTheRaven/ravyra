@@ -8,9 +8,11 @@
 pub mod connectivity;
 pub mod dom;
 pub mod download;
+pub mod etiquette;
 pub mod html;
 pub mod http;
 pub mod page;
+pub mod robots;
 pub mod tor;
 
 pub use connectivity::internet_available;
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use url::Url;
 
 use super::ToolContext;
-use crate::net::redact_userinfo;
+use crate::net::{redact_url, redact_userinfo};
 
 /// Snapshot of the embedded Tor client's observable state for the UI.
 #[derive(Clone, Debug, Default)]
@@ -126,7 +128,7 @@ pub fn set_offline_reason(reason: impl Into<String>) {
 fn note_request(action: &str, target: &str) {
     // This runs *before* `parse_url` can refuse the URL, so the side panel would
     // otherwise hold a credential that the request never even sent.
-    let target = redact_userinfo(target);
+    let target = redact_url(target);
     update_status(|s| {
         s.requests += 1;
         s.last_action = action.to_string();
@@ -181,7 +183,7 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
             return Err(e);
         }
     };
-    let result = run_on_fresh_circuits(&client, action, ctx, call).await;
+    let result = run_gated(&client, action, ctx, call, &target).await;
     note_result(&result);
     // `seek` reports `elapsed_ms` on every call; the network tools reported
     // none, which left Tor latency invisible and therefore unoptimizable
@@ -197,6 +199,24 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
         }
         other => other,
     }
+}
+
+/// Pass the politeness gate, then run the action.
+///
+/// The gate runs *here*, once per tool call, rather than inside each handler:
+/// one place every request passes means neither action can forget it. It sits
+/// outside [`run_on_fresh_circuits`] on purpose, so a circuit retry does not
+/// pay the per-host interval twice for what the user asked for once.
+async fn run_gated(
+    client: &Arc<arti_client::TorClient<tor_rtcompat::PreferredRuntime>>,
+    action: &str,
+    ctx: &mut ToolContext,
+    call: &Value,
+    target: &str,
+) -> Result<Value> {
+    let url = parse_url(target)?;
+    etiquette::admit(client, &url).await?;
+    run_on_fresh_circuits(client, action, ctx, call).await
 }
 
 /// How many extra circuits one `internet` call may try before giving up.
@@ -305,12 +325,15 @@ async fn run_fetch(
     }
     // The fence goes on *after* the cap: a banner prepended first would be the
     // part the truncation ate on a large page. Cap the body, then label it.
-    let banner = page::untrusted_banner(report.page.url.as_str());
+    // The URL is redacted here and in the `url` field below: this result is
+    // appended to the session transcript, so a `?api_key=` would persist.
+    let echo_url = redact_url(report.page.url.as_str());
+    let banner = page::untrusted_banner(&echo_url);
     content.insert_str(0, &banner);
     Ok(json!({
         "ok": true,
         "content": content,
-        "url": report.page.url,
+        "url": echo_url,
         "status": report.status,
         "content_type": report.content_type,
         "bytes": report.bytes,
@@ -367,6 +390,9 @@ fn truncate_on_char_boundary(s: &mut String, max: usize) {
 
 fn parse_url(raw: &str) -> Result<Url> {
     let raw = raw.trim();
+    // The userinfo *test* uses `redact_userinfo`, not `redact_url`: a URL whose
+    // query carries `?api_key=` is a legitimate target, and redacting the query
+    // would make it differ from the input and get refused as a credential.
     let redacted = redact_userinfo(raw);
     // `redact_userinfo` only changes a string when the authority carried
     // `user:password@`, so a difference *is* the userinfo test — and every message
@@ -380,14 +406,19 @@ fn parse_url(raw: &str) -> Result<Url> {
              authenticate some other way."
         );
     }
-    let url = Url::parse(raw)
-        .with_context(|| format!("invalid URL {redacted:?} — pass a full http(s):// URL"))?;
+    let url = Url::parse(raw).with_context(|| {
+        format!(
+            "invalid URL {:?} — pass a full http(s):// URL",
+            redact_url(raw)
+        )
+    })?;
     match url.scheme() {
         "https" => Ok(url),
         "http" if url.host_str().is_some_and(|h| h.ends_with(".onion")) => Ok(url),
-        "http" => {
-            bail!("plain HTTP is only allowed for .onion addresses; use https:// for {redacted}")
-        }
+        "http" => bail!(
+            "plain HTTP is only allowed for .onion addresses; use https:// for {}",
+            redact_url(raw)
+        ),
         other => bail!(
             "unsupported URL scheme '{other}' — only https (and http for .onion) are supported"
         ),

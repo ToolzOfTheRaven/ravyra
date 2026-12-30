@@ -43,8 +43,9 @@ pub enum FailureKind {
     /// The path failed: the stream never opened, the circuit timed out while
     /// building, or the relay hung up mid-exchange.
     Path,
-    /// The exit answered 5xx or 429 — that specific relay is broken, busy, or
-    /// rate-limiting us.
+    /// The exit answered 5xx — that specific relay is broken or overloaded. A
+    /// 429 is deliberately *not* here: the target was healthy enough to answer
+    /// and asked us to slow down, which is its decision to make (phase 4).
     Exit,
     /// The target refused the request or the request itself was malformed.
     Target,
@@ -93,40 +94,38 @@ pub fn classify(error: &anyhow::Error) -> FailureKind {
         .map_or(FailureKind::Path, |failure| failure.kind)
 }
 
-/// A browser fingerprint: user agent plus the headers realistic browsers send.
+/// The identity this client presents: one honest user agent, never rotated.
+///
+/// Phase 5 of `docs/web-tools-plan.md`. This used to cycle three fake
+/// Firefox/Chrome fingerprints per host, with the comment "so one fingerprint
+/// doesn't accumulate reputation" — which is bot-detection evasion, and it
+/// contradicted `download.rs`, which claims to avoid impersonation theatre.
+/// A site that blocks an honest agent has made a decision about us; the remedy
+/// is to say so, not to put on another browser.
+pub const FINGERPRINT: Fingerprint = Fingerprint {
+    user_agent: concat!(
+        "ravyra/",
+        env!("CARGO_PKG_VERSION"),
+        " (+https://github.com/ToolzOfTheRaven/ravyra)"
+    ),
+    accept: "*/*",
+    accept_language: "en",
+};
+
+/// The headers a request carries. One identity, stated plainly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fingerprint {
     pub user_agent: &'static str,
     pub accept: &'static str,
     pub accept_language: &'static str,
 }
 
-/// Rotates per host so one fingerprint doesn't accumulate reputation across a
-/// whole session.
-const FINGERPRINTS: &[Fingerprint] = &[
-    Fingerprint {
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64; rv:139.0) Gecko/20100101 Firefox/139.0",
-        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        accept_language: "en-US,en;q=0.9",
-    },
-    Fingerprint {
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
-        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        accept_language: "en-US,en;q=0.9",
-    },
-    Fingerprint {
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64; rv:147.0) Gecko/20100101 Firefox/147.0",
-        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        accept_language: "en-US,en;q=0.9",
-    },
-];
-
-/// Picks a fingerprint deterministically from the host, so the same site
-/// always sees the same browser within and across runs.
-pub fn pick_fingerprint(host: &str) -> &'static Fingerprint {
-    let hash = host.bytes().fold(0u32, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(u32::from(b))
-    });
-    &FINGERPRINTS[hash as usize % FINGERPRINTS.len()]
+impl Fingerprint {
+    /// The product token a `User-agent:` line answers to, and the token a
+    /// robots.txt `User-agent:` group names.
+    pub fn agent_token(self) -> &'static str {
+        "ravyra"
+    }
 }
 
 /// Bounds for one fetch: wall-clock budget and decoded-body byte cap.
@@ -151,10 +150,10 @@ pub async fn fetch(
     opts: &FetchOptions,
 ) -> Result<HttpResponse> {
     validate_url(&url)?;
-    let fingerprint = pick_fingerprint(url.host_str().unwrap_or(""));
+    let echo = redacted(&url);
     match tokio::time::timeout(
         opts.timeout,
-        fetch_with_redirects(client, url.clone(), opts, fingerprint),
+        fetch_with_redirects(client, url.clone(), opts),
     )
     .await
     {
@@ -165,7 +164,7 @@ pub async fn fetch(
         Err(_) => Err(anyhow::Error::new(ClassifiedFailure {
             kind: FailureKind::Path,
             detail: format!(
-                "fetch of {url} timed out after {} s — the target may be slow or the Tor \
+                "fetch of {echo} timed out after {} s — the target may be slow or the Tor \
                  circuit still building; the retry uses a fresh circuit, or raise the timeout",
                 opts.timeout.as_secs()
             ),
@@ -200,19 +199,29 @@ fn validate_url(url: &Url) -> Result<()> {
     }
 }
 
+/// The URL as it is safe to print.
+///
+/// Every message in this module becomes an error string, and error strings land
+/// in the tool result and the append-only transcript. A `?api_key=` URL is a
+/// legitimate target, so it reaches this layer with its secret intact — a
+/// redactor sitting only at the tool's entry point would leave the same secret on
+/// disk through the first failure that happens to mention the URL.
+fn redacted(url: &Url) -> String {
+    crate::net::redact_url(url.as_str())
+}
+
 /// Fetches `url`, following redirects up to [`MAX_REDIRECTS`] times.
 async fn fetch_with_redirects(
     client: &TorClient<PreferredRuntime>,
     url: Url,
     opts: &FetchOptions,
-    fingerprint: &Fingerprint,
 ) -> Result<HttpResponse> {
     let mut url = url;
     for _ in 0..=MAX_REDIRECTS {
         validate_url(&url)?;
-        let (status, headers, body) = fetch_once(client, &url, opts, fingerprint)
+        let (status, headers, body) = fetch_once(client, &url, opts)
             .await
-            .with_context(|| format!("fetching {url} through Tor"))?;
+            .with_context(|| format!("fetching {} through Tor", redacted(&url)))?;
         if !is_redirect(status) {
             // Tag the failure where we still know the URL and the status, so
             // the retry layer can tell a broken exit from a target that simply
@@ -231,9 +240,12 @@ async fn fetch_with_redirects(
             .get("location")
             .context("redirect response without a Location header — cannot follow")?
             .clone();
-        url = url
-            .join(&location)
-            .with_context(|| format!("resolving redirect target {location:?} from {url}"))?;
+        url = url.join(&location).with_context(|| {
+            format!(
+                "resolving redirect target {location:?} from {}",
+                redacted(&url)
+            )
+        })?;
     }
     bail!("more than {MAX_REDIRECTS} redirects — giving up (the URL probably loops)")
 }
@@ -244,19 +256,36 @@ async fn fetch_with_redirects(
 /// whose fault a bad status is. The retry layer reads [`FailureKind`], and a
 /// divergence would mean one transport retrying what the other refuses.
 fn verdict_or_error(status: u16, url: &Url) -> Result<()> {
+    // Every message here becomes an error string, and error strings land in the
+    // tool result and the append-only transcript — so the URL is redacted on the
+    // way out, not just at the tool's entry point.
+    let echo = redacted(url);
     match classify_status(status) {
         StatusVerdict::Endpoint => Err(anyhow::Error::new(ClassifiedFailure {
             kind: FailureKind::Exit,
             detail: format!(
-                "HTTP {status} from {url} — the Tor exit {}; a retry may land on a \
+                "HTTP {status} from {echo} — the Tor exit {}; a retry may land on a \
                  different one",
                 StatusVerdict::Endpoint.phrase()
+            ),
+        })),
+        // A 429 is the target speaking, not a broken relay: it is healthy enough
+        // to answer and has asked us to slow down. Retrying on a fresh circuit
+        // would answer that request louder from a different address, which is
+        // precisely the circumvention phase 4 exists to remove — so this stops.
+        StatusVerdict::RateLimited => Err(anyhow::Error::new(ClassifiedFailure {
+            kind: FailureKind::Target,
+            detail: format!(
+                "HTTP 429 from {echo} — {phrase}, and ravyra stops here rather than \
+                 asking again on a new circuit; wait it out, or ask the site owner for \
+                 access",
+                phrase = StatusVerdict::RateLimited.phrase()
             ),
         })),
         StatusVerdict::Refused => Err(anyhow::Error::new(ClassifiedFailure {
             kind: FailureKind::Target,
             detail: format!(
-                "HTTP {status} from {url} — {phrase}; retrying on another circuit \
+                "HTTP {status} from {echo} — {phrase}; retrying on another circuit \
                  would not change its answer",
                 phrase = StatusVerdict::Refused.phrase()
             ),
@@ -293,10 +322,10 @@ pub async fn fetch_to_file(
     file: &mut tokio::fs::File,
 ) -> Result<StreamedResponse> {
     validate_url(&url)?;
-    let fingerprint = pick_fingerprint(url.host_str().unwrap_or(""));
+    let echo = redacted(&url);
     match tokio::time::timeout(
         opts.timeout,
-        fetch_to_file_with_redirects(client, url.clone(), opts, fingerprint, file),
+        fetch_to_file_with_redirects(client, url.clone(), opts, file),
     )
     .await
     {
@@ -304,7 +333,7 @@ pub async fn fetch_to_file(
         Err(_) => Err(anyhow::Error::new(ClassifiedFailure {
             kind: FailureKind::Path,
             detail: format!(
-                "download of {url} timed out after {} s — the target may be slow or the \
+                "download of {echo} timed out after {} s — the target may be slow or the \
                  Tor circuit still building; the retry uses a fresh circuit, or raise the timeout",
                 opts.timeout.as_secs()
             ),
@@ -317,15 +346,14 @@ async fn fetch_to_file_with_redirects(
     client: &TorClient<PreferredRuntime>,
     url: Url,
     opts: &FetchOptions,
-    fingerprint: &Fingerprint,
     file: &mut tokio::fs::File,
 ) -> Result<StreamedResponse> {
     let mut url = url;
     for _ in 0..=MAX_REDIRECTS {
         validate_url(&url)?;
-        let (status, headers, bytes) = fetch_to_file_once(client, &url, opts, fingerprint, file)
+        let (status, headers, bytes) = fetch_to_file_once(client, &url, opts, file)
             .await
-            .with_context(|| format!("fetching {url} through Tor"))?;
+            .with_context(|| format!("fetching {} through Tor", redacted(&url)))?;
         if !is_redirect(status) {
             verdict_or_error(status, &url)?;
             return Ok(StreamedResponse {
@@ -339,9 +367,12 @@ async fn fetch_to_file_with_redirects(
             .get("location")
             .context("redirect response without a Location header — cannot follow")?
             .clone();
-        url = url
-            .join(&location)
-            .with_context(|| format!("resolving redirect target {location:?} from {url}"))?;
+        url = url.join(&location).with_context(|| {
+            format!(
+                "resolving redirect target {location:?} from {}",
+                redacted(&url)
+            )
+        })?;
     }
     bail!("more than {MAX_REDIRECTS} redirects — giving up (the URL probably loops)")
 }
@@ -351,13 +382,12 @@ async fn fetch_to_file_once(
     client: &TorClient<PreferredRuntime>,
     url: &Url,
     opts: &FetchOptions,
-    fingerprint: &Fingerprint,
     file: &mut tokio::fs::File,
 ) -> Result<(u16, HashMap<String, String>, usize)> {
     let host = url.host_str().context("URL has no host")?;
     let port = url
         .port_or_known_default()
-        .with_context(|| format!("URL {url} has no usable port"))?;
+        .with_context(|| format!("URL {} has no usable port", redacted(url)))?;
     let stream = client
         .connect((host, port))
         .await
@@ -365,9 +395,9 @@ async fn fetch_to_file_once(
     let plain = Box::pin(stream);
     if url.scheme() == "https" {
         let tls = tls_connect(host, plain).await?;
-        exchange_to_file(Box::pin(tls), url, opts, fingerprint, file).await
+        exchange_to_file(Box::pin(tls), url, opts, file).await
     } else {
-        exchange_to_file(plain, url, opts, fingerprint, file).await
+        exchange_to_file(plain, url, opts, file).await
     }
 }
 
@@ -376,14 +406,13 @@ async fn exchange_to_file<S>(
     stream: Pin<Box<S>>,
     url: &Url,
     opts: &FetchOptions,
-    fingerprint: &Fingerprint,
     file: &mut tokio::fs::File,
 ) -> Result<(u16, HashMap<String, String>, usize)>
 where
     S: AsyncRead + AsyncWrite,
 {
     let mut reader = tokio::io::BufReader::new(stream);
-    write_request(reader.get_mut(), url, fingerprint).await?;
+    write_request(reader.get_mut(), url).await?;
     let (status, headers) = read_head(&mut reader).await?;
     let gzip = headers
         .get("content-encoding")
@@ -482,12 +511,11 @@ async fn fetch_once(
     client: &TorClient<PreferredRuntime>,
     url: &Url,
     opts: &FetchOptions,
-    fingerprint: &Fingerprint,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
     let host = url.host_str().context("URL has no host")?;
     let port = url
         .port_or_known_default()
-        .with_context(|| format!("URL {url} has no usable port"))?;
+        .with_context(|| format!("URL {} has no usable port", redacted(url)))?;
     let stream = client
         .connect((host, port))
         .await
@@ -497,9 +525,9 @@ async fn fetch_once(
     let plain = Box::pin(stream);
     if url.scheme() == "https" {
         let tls = tls_connect(host, plain).await?;
-        exchange(Box::pin(tls), url, opts, fingerprint).await
+        exchange(Box::pin(tls), url, opts).await
     } else {
-        exchange(plain, url, opts, fingerprint).await
+        exchange(plain, url, opts).await
     }
 }
 
@@ -512,7 +540,6 @@ async fn exchange<S>(
     stream: Pin<Box<S>>,
     url: &Url,
     opts: &FetchOptions,
-    fingerprint: &Fingerprint,
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>)>
 where
     S: AsyncRead + AsyncWrite,
@@ -520,7 +547,7 @@ where
     // BufReader supplies `read_until` (AsyncBufReadExt). `Pin<Box<_>>` is
     // always Unpin, so the buffered reader is too, whatever S turns out to be.
     let mut reader = tokio::io::BufReader::new(stream);
-    write_request(reader.get_mut(), url, fingerprint).await?;
+    write_request(reader.get_mut(), url).await?;
     let (status, headers) = read_head(&mut reader).await?;
     let body = read_body(&mut reader, &headers, opts.max_bytes).await?;
     Ok((status, headers, body))
@@ -563,9 +590,9 @@ fn tls_config() -> rustls::ClientConfig {
         .clone()
 }
 
-/// Writes a browser-like GET (HTTP/1.1, `Connection: close` so the body ends
-/// at EOF — no keep-alive bookkeeping).
-async fn write_request<S>(stream: &mut Pin<Box<S>>, url: &Url, fp: &Fingerprint) -> Result<()>
+/// Writes an honest GET (HTTP/1.1, `Connection: close` so the body ends at EOF
+/// — no keep-alive bookkeeping) under ravyra's own user agent.
+async fn write_request<S>(stream: &mut Pin<Box<S>>, url: &Url) -> Result<()>
 where
     S: AsyncWrite,
 {
@@ -588,7 +615,7 @@ where
          Accept-Encoding: gzip\r\n\
          Connection: close\r\n\
          \r\n",
-        fp.user_agent, fp.accept, fp.accept_language
+        FINGERPRINT.user_agent, FINGERPRINT.accept, FINGERPRINT.accept_language
     );
     stream
         .write_all(request.as_bytes())
@@ -835,16 +862,35 @@ mod tests {
         assert_eq!(classify(&err).label(), "the target refused us");
     }
 
-    /// The exit verdict is the shared endpoint verdict: a broken relay or a
-    /// rate-limited range blames the exit, a refusal about our request does not.
+    /// Phase 4: a broken relay or exit blames the exit and is worth another
+    /// circuit. A rate limit does not — the target is healthy and has asked us
+    /// to stop, so it is classified as the target's decision.
     #[test]
-    fn only_broken_or_rate_limiting_exits_blame_the_exit() {
+    fn a_broken_exit_blames_the_exit_but_a_rate_limit_blames_the_target() {
         assert_eq!(classify_status(500), StatusVerdict::Endpoint);
         assert_eq!(classify_status(503), StatusVerdict::Endpoint);
-        assert_eq!(classify_status(429), StatusVerdict::Endpoint);
+        assert_eq!(classify_status(429), StatusVerdict::RateLimited);
         assert_eq!(classify_status(403), StatusVerdict::Refused);
         assert_eq!(classify_status(404), StatusVerdict::Refused);
         assert_eq!(classify_status(200), StatusVerdict::Success);
+    }
+
+    /// Phase 5: the request must name ravyra, not a browser it is not. A fake
+    /// UA is bot-detection evasion, and it also makes a 403 impossible to
+    /// interpret — the site would be refusing something that was never sent.
+    #[test]
+    fn the_request_identifies_itself_as_ravyra_and_not_as_a_browser() {
+        let ua = FINGERPRINT.user_agent;
+        assert!(ua.starts_with("ravyra/"), "not honest: {ua}");
+        assert!(
+            !ua.contains("Mozilla") && !ua.contains("Chrome") && !ua.contains("Firefox"),
+            "still impersonating a browser: {ua}"
+        );
+        // The repo URL is what makes a block actionable rather than mysterious.
+        assert!(
+            ua.contains("github.com/ToolzOfTheRaven/ravyra"),
+            "got: {ua}"
+        );
     }
 
     /// The wire-level guard: a redirect can hand us credentials the caller never
@@ -883,6 +929,163 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// Writes a request to one half of an in-memory duplex pipe and hands back
+    /// the bytes that came out the other end — the actual wire text, with no
+    /// socket and no unstable `Pin` API.
+    async fn wire_text(url: &Url) -> String {
+        let (sink, mut source) = tokio::io::duplex(4096);
+        let mut pinned = Box::pin(sink);
+        write_request(&mut pinned, url).await.unwrap();
+        // Closing the write half is what lets the reader reach EOF instead of
+        // blocking forever on a pipe that is merely quiet.
+        drop(pinned);
+        let mut wire = String::new();
+        source.read_to_string(&mut wire).await.unwrap();
+        wire
+    }
+
+    /// Phases 4 and 5, asserted on the bytes that actually leave the process.
+    ///
+    /// A test on `FINGERPRINT.user_agent` only proves a constant is honest; this
+    /// proves the constant is the thing that gets *written*.
+    #[tokio::test]
+    async fn the_wire_request_names_ravyra_and_carries_no_credentials() {
+        let url = Url::parse("https://example.com/a/b?q=rust").unwrap();
+        let wire = wire_text(&url).await;
+        let mut lines = wire.lines();
+        assert_eq!(lines.next(), Some("GET /a/b?q=rust HTTP/1.1"));
+        assert_eq!(lines.next(), Some("Host: example.com"));
+        let ua = lines.find(|l| l.starts_with("User-Agent: ")).unwrap();
+        assert!(ua.contains("ravyra/"), "not honest: {ua}");
+        // Phase 5: no browser impersonation anywhere in the request.
+        for banned in ["Mozilla", "Chrome", "Firefox", "Safari"] {
+            assert!(
+                !wire.contains(banned),
+                "{banned} is still on the wire: {wire}"
+            );
+        }
+        // One identity, one UA line — rotation would mean several or a per-host cache.
+        // Counted over the whole text: `lines` was already advanced past the UA
+        // by the `find` above, so filtering it again would count the remainder.
+        assert_eq!(
+            wire.lines()
+                .filter(|l| l.starts_with("User-Agent: "))
+                .count(),
+            1,
+            "more than one identity went out: {wire}"
+        );
+    }
+
+    /// The userinfo never reaches the wire — the fact that makes the refusal in
+    /// `parse_url` a real protection rather than a message. `write_request` sends
+    /// only the Host header and the target, so credentials would be inert *and* leaked.
+    #[tokio::test]
+    async fn credentials_are_not_ever_written_to_the_wire() {
+        const PASSWORD: &str = "Zz9qX7pLmR2v";
+        let url = Url::parse(&format!("https://demo:{PASSWORD}@example.com/")).unwrap();
+        let wire = wire_text(&url).await;
+        assert!(
+            !wire.contains(PASSWORD),
+            "the password went on the wire: {wire}"
+        );
+        assert!(
+            !wire.contains("demo"),
+            "the username went on the wire: {wire}"
+        );
+        assert!(wire.contains("Host: example.com"), "got: {wire}");
+    }
+
+    /// Phase 4, on the classified failure the retry layer actually reads: a 429
+    /// is the target's decision, so it is not retryable and does not buy a fresh
+    /// circuit to answer the same request louder.
+    #[test]
+    fn a_rate_limit_is_blamed_on_the_target_and_is_not_retried() {
+        let url = Url::parse("https://example.com/").unwrap();
+        let error = verdict_or_error(429, &url).expect_err("a 429 must stop");
+        let failure = error
+            .downcast_ref::<ClassifiedFailure>()
+            .expect("the failure must be tagged");
+        assert_eq!(failure.kind, FailureKind::Target);
+        assert!(
+            !failure.kind.is_retryable(),
+            "a 429 must not buy a fresh circuit"
+        );
+        assert!(
+            failure.detail.contains("stops here rather than"),
+            "the remedy does not say we stopped: {}",
+            failure.detail
+        );
+    }
+
+    /// The other side of phase 4: a 5xx is genuinely the exit's fault and stays
+    /// retryable, or the fix would have cost us every transient relay failure.
+    #[test]
+    fn a_broken_exit_still_buys_a_fresh_circuit() {
+        let url = Url::parse("https://example.com/").unwrap();
+        let error = verdict_or_error(503, &url).expect_err("a 503 must fail");
+        let failure = error
+            .downcast_ref::<ClassifiedFailure>()
+            .expect("the failure must be tagged");
+        assert_eq!(failure.kind, FailureKind::Exit);
+        assert!(failure.kind.is_retryable());
+    }
+
+    /// The status messages echo the URL into the tool result and the transcript,
+    /// so they redact it too — a redactor that only guards the entry point leaves
+    /// the same secret on disk via the error path.
+    #[test]
+    fn the_status_error_redacts_the_url_it_echoes() {
+        const KEY: &str = "Zz9qX7pLmR2v";
+        let url = Url::parse(&format!("https://api.example.com/?api_key={KEY}")).unwrap();
+        let err = verdict_or_error(403, &url).unwrap_err().to_string();
+        assert!(!err.contains(KEY), "the key leaked into the error: {err}");
+        assert!(err.contains("api_key=[redacted]"), "got: {err}");
+        assert!(err.contains("api.example.com"), "lost the host: {err}");
+    }
+
+    /// No message in this module interpolates a raw URL.
+    ///
+    /// A source-level guard, on purpose. The leak is not reachable from a unit
+    /// test — it lives in the `.context(...)` strings of a fetch that needs a
+    /// live Tor client — so the rule is asserted where it can actually be seen:
+    /// eight sites were echoing `{url}` into the transcript before this existed,
+    /// and a ninth is one careless commit away. Revert any of them and this goes
+    /// red, which is the only reason it is worth having.
+    ///
+    /// `include_str!` resolves relative to this file, so naming the file itself
+    /// is the portable way to read our own source.
+    #[test]
+    fn no_message_in_this_module_interpolates_a_raw_url() {
+        let source = include_str!("http.rs");
+        let offenders: Vec<&str> = source
+            .lines()
+            .filter(|line| {
+                // Strip trailing comments: prose about a URL is not a leak.
+                let code = line.split("//").next().unwrap_or(line);
+                let builds_a_message = code.contains("format!(")
+                    || code.contains("bail!(")
+                    || code.contains("anyhow!(");
+                builds_a_message && (code.contains("{url}") || code.contains("{url:?}"))
+            })
+            .map(str::trim)
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "these messages echo a raw URL into the transcript, secret and all:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// The other half of the same coin: `redacted` must leave an ordinary URL
+    /// byte-identical. A redactor that mangled `?q=rust` would be worse than
+    /// none, because it looks like coverage while destroying the useful part of
+    /// every log line.
+    #[test]
+    fn redacted_leaves_an_ordinary_url_untouched() {
+        let plain = Url::parse("https://example.com/a/b?q=rust&page=3").unwrap();
+        assert_eq!(redacted(&plain), plain.as_str());
     }
 
     /// The gzip ceiling is the shared one, so this stack cannot quietly allow a
