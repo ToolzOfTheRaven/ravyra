@@ -19,7 +19,7 @@ behavior, find which half owns it before you edit.
 
 ## Docs
 
-- [README](README.md): install, quickstart, feature tour, comparison table, and a "good fit" note.
+- [README](README.md): the pitch — what ravyra is, one-line install, plain-language feature list, comparison table, "good fit" note. Marketing only; no flags or keybindings.
 - [AGENTS.md](AGENTS.md): the short version for an agent starting work — the build/test loop, the two rules that bite, the conventions. Read this first; it points at the rest.
 - [docs/architecture.md](docs/architecture.md): the engineering spec — two-halves diagram, crate layout, module map, data flow, tool protocol, invariants and conventions. Read this before changing code.
 - [CHANGELOG](CHANGELOG.md): version history.
@@ -30,7 +30,7 @@ behavior, find which half owns it before you edit.
 ## Install
 
 - [install.sh](install.sh): downloads the release binary for your platform into `~/.local/bin`, verifying it against the published `.sha256`. No sudo, no package manager.
-- [README — install](README.md#install): prerequisites and building from source.
+- [docs/usage.md](docs/usage.md): the manual — install flags, keys, slash commands, configuration, tool list, network policy.
 - Releases are **Linux only**: `x86_64-linux` and `aarch64-linux`, each built on a native runner with a sibling `.sha256`. macOS is not published — the installer and updater detect it and point at `cargo build --release`.
 
 ## Core concepts

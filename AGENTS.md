@@ -85,9 +85,13 @@ are in [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-tool).
 
 ## docs
 
-[README.md](README.md) is the pitch and the install path.
-[CONTRIBUTING.md](CONTRIBUTING.md) is the PR bar. [CHANGELOG.md](CHANGELOG.md)
+[README.md](README.md) is the pitch — plain language, no engineering detail.
+[docs/usage.md](docs/usage.md) is the manual: every flag, key, slash command and
+setting. [CONTRIBUTING.md](CONTRIBUTING.md) is the PR bar. [CHANGELOG.md](CHANGELOG.md)
 tracks behavior. [llms.txt](llms.txt) is the machine-readable map.
+
+User-facing detail belongs in usage.md, not the README. If you find yourself adding
+a flag table or a keybinding list to the README, move it.
 
 If you change behavior, update the README, the CHANGELOG and — if the shape of
 the program moved — [docs/architecture.md](docs/architecture.md) in the same PR.
