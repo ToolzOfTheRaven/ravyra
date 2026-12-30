@@ -4,7 +4,7 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.3.5] — 2026-12-30
 
 The release that made `internet` behave like a guest on someone else's network.
 Everything here comes from one audit of the tool. The behaviour changes were
@@ -115,6 +115,8 @@ recorded where the behaviour lives — the module that implements it.
   running agent is the pre-fix binary, and editing sources does not restart it.
   The plan file says so explicitly rather than claiming a phase live on a green
   test suite.
+- 1104 tests pass, 5 ignored; `fmt` clean; `clippy --workspace --all-targets
+  -D warnings` clean; release build green and `ravyra --version` reports 0.3.5.
 
 ## [0.3.4] — 2026-12-30
 
@@ -799,6 +801,7 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.3.5]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.5
 [0.3.4]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.4
 [0.3.3]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.3
 [0.3.2]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.2
