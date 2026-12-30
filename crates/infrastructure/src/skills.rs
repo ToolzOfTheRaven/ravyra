@@ -17,8 +17,10 @@
 //! The folder is scanned recursively for directories containing `SKILL.md`.
 //! Malformed files and skills without a description are skipped with a
 //! warning, never fatal: one broken skill must not take the harness down.
-//! Name collisions keep the first discovered skill.
+//! Name collisions keep the shallowest skill: a top-level skill beats a copy
+//! nested below it, and alphabetical order breaks ties inside one directory.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -217,25 +219,35 @@ fn scan_root(root: &Path, set: &mut SkillSet) {
     }
 }
 
-/// Every `SKILL.md` under `root`, recursing into subdirectories. Symlinked
-/// directories are not followed (a skill tree must not be able to escape via a
-/// loop), and unreadable directories contribute nothing rather than failing
-/// the scan.
+/// Every `SKILL.md` under `root`, breadth-first and alphabetical within each
+/// directory. Symlinked directories are not followed (a skill tree must not be
+/// able to escape via a loop), and unreadable directories contribute nothing
+/// rather than failing the scan.
+///
+/// The order is part of the contract, not an implementation detail: `add_skill`
+/// keeps the first skill on a name collision, and a depth-first walk over
+/// `read_dir` hands that decision to the filesystem's listing order — the same
+/// tree could load the top-level skill or a nested copy depending on inode
+/// layout, which is how this test went red on CI and green on a laptop.
+/// Breadth-first makes "shallower wins" true; sorting makes two runs of one
+/// tree agree.
 fn find_skill_files(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    queue.push_back(root.to_path_buf());
+    while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
         };
-        for entry in entries.flatten() {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
             let path = entry.path();
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
             if file_type.is_dir() {
-                stack.push(path);
+                queue.push_back(path);
             } else if file_type.is_file() && entry.file_name() == "SKILL.md" {
                 found.push(path);
             }
@@ -277,13 +289,15 @@ fn parse_skill_file(path: &Path) -> Result<Skill, String> {
 }
 
 /// Add a skill, keeping the first on a name collision and warning about the
-/// loser.
+/// loser. Both paths go into the warning: naming only the winner leaves the
+/// user knowing a skill vanished but not which one to go delete.
 fn add_skill(skill: Skill, set: &mut SkillSet) {
     if let Some(existing) = set.get(&skill.name) {
         set.warnings.push(format!(
-            "skill `{}` skipped: a skill with that name is already loaded (from {})",
+            "skill `{}` skipped: a skill with that name is already loaded from {}; ignoring {}",
             skill.name,
-            existing.dir.display()
+            existing.dir.display(),
+            skill.skill_md_path().display()
         ));
         return;
     }
@@ -487,6 +501,41 @@ mod tests {
         assert!(set.get("nested").is_some());
         assert_eq!(set.warnings.len(), 1);
         assert!(set.warnings[0].contains("top"));
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn a_name_tie_inside_one_directory_is_broken_alphabetically() {
+        // Depth is not the whole rule: two skills at the same level sharing a
+        // name must resolve identically on every filesystem, so the scan sorts
+        // each directory. `zzz` is written first on purpose — creation order
+        // must not decide this.
+        let home = temp_root("tiebreak");
+        let skills = home.join("skills");
+        for (dir_name, description) in [("zzz", "Written first."), ("aaa", "Written second.")] {
+            let dir = skills.join(dir_name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: dup\ndescription: {description}\n---\n"),
+            )
+            .unwrap();
+        }
+
+        let set = discover(&home);
+        assert_eq!(set.skills.len(), 1);
+        assert_eq!(
+            set.get("dup").unwrap().dir,
+            skills.join("aaa"),
+            "alphabetically first directory wins: {:?}",
+            set.skills
+        );
+        assert_eq!(set.warnings.len(), 1);
+        assert!(
+            set.warnings[0].contains("zzz"),
+            "names the copy that was dropped: {}",
+            set.warnings[0]
+        );
         fs::remove_dir_all(&home).ok();
     }
 
