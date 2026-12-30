@@ -52,8 +52,8 @@ futures-util = "0.3"
 # that 400s on the injected `stream_options` gets one transparent retry
 # without the field (usage goes blind on that stream only).
 scoville = { version = "0.2.2", features = ["streaming", "local"] }
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23"
