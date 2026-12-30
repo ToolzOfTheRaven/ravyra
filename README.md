@@ -29,19 +29,16 @@ No sudo, no package manager, no compiling. The program lands in `~/.local/bin`, 
 Start her:
 
 ```sh
-ravyra --base-url http://127.0.0.1:1234/v1 --model <your-model-id>
+ravyra
 ```
 
-Swap those two `<...>` parts for your server address and your model name:
+A chat window opens. The first time, she asks your name and writes a short profile for herself.
 
-| Your server | Address |
-|---|---|
-| LM Studio | `http://127.0.0.1:1234/v1` |
-| Ollama | `http://127.0.0.1:11434/v1` |
-| llama.cpp | `http://127.0.0.1:8080/v1` |
-| vLLM | `http://127.0.0.1:8000/v1` |
+Now type `/customprovider`. That form is where you point her at your AI server: the address, the model name, and a key if your server insists on one. The rest can stay as it is.
 
-Not sure what to put there? Type `/doctor` inside ravyra and it will tell you. Updating later is just `ravyra update`.
+If you are not sure what to enter, `/doctor` goes looking for the usual local servers on their normal ports and tells you what it found.
+
+Updating later is just `ravyra update`.
 
 > **Linux only for now.** Prebuilt downloads exist for normal and ARM machines. On a Mac the installer says so and points at `cargo build --release`, which works fine. Only the ready-made download is missing.
 
