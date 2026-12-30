@@ -2,7 +2,7 @@
 //!
 //! Every outgoing request goes through the embedded Arti Tor client in
 //! [`tor`]; nothing else in the harness touches the network. The tool takes
-//! an `action` (`search` / `fetch` / `download`) plus action-specific
+//! an `action` (`fetch` / `download`) plus action-specific
 //! arguments; the wire protocol lives in [`http`].
 
 pub mod connectivity;
@@ -11,7 +11,6 @@ pub mod download;
 pub mod html;
 pub mod http;
 pub mod page;
-pub mod search;
 pub mod tor;
 
 pub use connectivity::internet_available;
@@ -33,7 +32,7 @@ pub struct TorStatus {
     pub bootstrapped: bool,
     /// Human-readable bootstrap/lifecycle state.
     pub bootstrap_state: String,
-    /// Last internet action attempted (search/fetch/download).
+    /// Last internet action attempted (fetch/download).
     pub last_action: String,
     /// Last target (query or URL) seen by the internet tool.
     pub last_target: String,
@@ -154,16 +153,11 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
     let action = call
         .get("action")
         .and_then(Value::as_str)
-        .unwrap_or("search");
-    if !matches!(action, "search" | "fetch" | "download") {
-        bail!("unknown internet action '{action}' — use one of: search, fetch, download");
+        .unwrap_or("fetch");
+    if !matches!(action, "fetch" | "download") {
+        bail!("unknown internet action '{action}' — use one of: fetch, download");
     }
     let target = match action {
-        "search" => call
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
         "fetch" | "download" => call
             .get("url")
             .and_then(Value::as_str)
@@ -185,7 +179,7 @@ pub async fn run_internet(ctx: &mut ToolContext, call: &Value) -> Result<Value> 
     // `seek` reports `elapsed_ms` on every call; the network tools reported
     // none, which left Tor latency invisible and therefore unoptimizable
     // (ToDo P1-3). Injected here rather than inside each handler so one clock
-    // times all three actions and they cannot drift apart.
+    // times both actions and they cannot drift apart.
     match result {
         Ok(Value::Object(mut map)) => {
             map.insert(
@@ -232,7 +226,6 @@ async fn run_on_fresh_circuits(
     let mut client = Arc::clone(client);
     for attempt in 0..=MAX_CIRCUIT_RETRIES {
         let result = match action {
-            "search" => run_search(&client, call).await,
             "fetch" => run_fetch(&client, call).await,
             "download" => run_download(&client, ctx, call).await,
             _ => unreachable!("action validated above"),
@@ -267,22 +260,6 @@ fn note_rotation(kind: http::FailureKind, attempt: u64) {
     crate::notify::note(format!(
         "ravyra: internet {kind:?} — retrying on a fresh Tor circuit ({attempt}/{MAX_CIRCUIT_RETRIES})"
     ));
-}
-
-async fn run_search(
-    client: &arti_client::TorClient<tor_rtcompat::PreferredRuntime>,
-    call: &Value,
-) -> Result<Value> {
-    let query = call
-        .get("query")
-        .and_then(Value::as_str)
-        .context("`search` needs a `query` string argument")?;
-    if query.trim().is_empty() {
-        bail!("`search` needs a non-empty `query` string");
-    }
-    let fetch = call.get("fetch").and_then(Value::as_bool).unwrap_or(false);
-    let output = search::search(client, query, fetch).await?;
-    Ok(json!({ "ok": true, "content": search::format(&output) }))
 }
 
 async fn run_fetch(
@@ -455,7 +432,7 @@ mod tests {
     fn parse_url_accepts_https_and_onion_http() {
         assert!(parse_url("https://example.com").is_ok());
         assert!(
-            parse_url("http://examplegg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/")
+            parse_url("http://ravyraoniontest00000000000000000000000000000000000000.onion/")
                 .is_ok()
         );
     }

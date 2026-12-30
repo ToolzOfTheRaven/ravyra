@@ -100,8 +100,8 @@ pub struct Fingerprint {
     pub accept_language: &'static str,
 }
 
-/// Ported from the pi `tor-search.ts` cascade — rotate per host so one
-/// fingerprint doesn't accumulate reputation across a whole session.
+/// Rotates per host so one fingerprint doesn't accumulate reputation across a
+/// whole session.
 const FINGERPRINTS: &[Fingerprint] = &[
     Fingerprint {
         user_agent: "Mozilla/5.0 (X11; Linux x86_64; rv:139.0) Gecko/20100101 Firefox/139.0",
