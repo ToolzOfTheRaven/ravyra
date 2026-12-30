@@ -4,6 +4,43 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
+## [0.3.4] — 2026-12-30
+
+A release that only removes. Nothing was added and no behaviour changed for
+anyone who was already using `fetch` or `download`; what went is code that had
+no caller, and documentation that described a surface the tool no longer had.
+
+### Removed
+
+- **Unused HTML helpers.** `html.rs` went from 432 lines to 90. `anchors`,
+  `extract_attributes`, `attr`, `class_tokens`, `strip_markup`,
+  `strip_hidden_blocks`, `percent_decode`, `normalize_result_url`,
+  `normalize_display_url`, `is_usable_target_url`, `extract_readable_text`,
+  `has_plausible_host` and `authority_of` are gone. They survived earlier
+  cleanups only because they are `pub`, so the compiler never reported them as
+  unused — dead code that is reachable in principle is dead code that is
+  invisible to every warning you have. What remains is what `fetch` actually
+  calls: `decode_entities` and `collapse_ws`.
+
+### Changed
+
+- **The schema, prompt policy and docs now match the dispatcher.** They
+  describe `fetch` and `download`, and `prompt.rs`, `README.md`,
+  `docs/architecture.md` and `llms.txt` had drifted from what the tool
+  implements. A schema advertising more than the tool does is worse than a
+  short one: the agent trusts it, builds a call against it, and the call is
+  refused at runtime — so the mistake surfaces as a failed tool call instead of
+  as documentation nobody read.
+- `http.rs` lost a stale provenance comment. `FINGERPRINTS` and
+  `pick_fingerprint` stay — that rotation is live for `fetch`.
+
+### Notes
+
+- 1034 tests pass, 5 ignored; `fmt` clean; `clippy --workspace --all-targets
+  -D warnings` clean; release build green and `ravyra --version` reports 0.3.4.
+- No `.rs` behaviour changed: 30 insertions against 397 deletions, and every
+  deletion is inside the removed helpers.
+
 ## [0.3.3] — 2026-12-29
 
 The release that made the tool surface smaller and sharper. `seek` arrived as
@@ -650,6 +687,7 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.3.4]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.4
 [0.3.3]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.3
 [0.3.2]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.2
 [0.3.1]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.1
