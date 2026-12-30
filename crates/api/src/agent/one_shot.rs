@@ -35,6 +35,11 @@ pub(crate) async fn run(config: Config, mut ctx: ToolContext, message: String) -
     ctx.config.model_supports_images =
         ravyra_infrastructure::models::resolve_image_support(config.vision, vision_probe);
 
+    // Reachability is measured before the prompt is built, for the same reason
+    // the vision probe is: the prompt carries the network rule, and this path
+    // seeds exactly once, so probing after seeding would never be seen.
+    ctx.config.network = ravyra_infrastructure::network::probe().await;
+
     // The transcript must exist before the use case can load it; the repository
     // loads by id rather than accepting a session it did not create.
     let session = Session::new(&ctx.config)?;

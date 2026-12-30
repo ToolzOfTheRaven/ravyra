@@ -188,18 +188,28 @@ errors as prompts, successes carrying their own evidence — is in
 
 ## network policy
 
-**No tool reaches the network.** There is no `internet` tool and no embedded client.
-The prompt states this as a rule rather than leaving it implied by an absent tool,
-because an absent tool with no rule reads as an invitation to reach for `bash`
-instead.
+**Reachability is measured, not assumed.** At startup `network::probe()` opens a TCP
+connection to two public resolvers and records the verdict on `Config::network`,
+and the prompt renders the matching rule from it. This used to be a hardcoded
+claim of "no network access" — a guess about the machine rather than a fact about
+it, and a costly one: it refused a `git push` that would have succeeded.
 
-The one outbound connection left in the tree is `ravyra update`, which fetches a new
-release. If a task needs something from the web, the answer is an MCP server you
-configure — not a workaround.
+- **Online** — fetching, installing and `git clone/fetch/pull/push` are allowed.
+  The rule carries its own bound: report what a command actually printed, and ask
+  before pushing anywhere new.
+- **Offline** — the old wording survives, named workarounds included, because an
+  absent capability with no rule reads as an invitation to reach for `bash`.
+- **Unknown** — nothing probed, so the verdict is a test harness or a probe that
+  never ran. It claims neither direction and asks for caution.
 
-> **Policy, not sandbox.** Other tools — `bash` included — are *expected* not to make
-> network calls, and the prompt says so. Nothing blocks `bash` from doing it anyway.
-> The one standing exception is `git push`.
+There is still no `internet` tool and no embedded client; `ravyra update` remains
+the one outbound connection in the tree. When the verdict is offline and a task
+needs the web, the answer is an MCP server you configure — not a workaround.
+
+> **Policy, not sandbox.** The verdict changes what the prompt *says*; nothing
+> enforces it. `bash` and `git push` can reach the network in every state. The
+> rule is a statement of what the model believes about this machine, and the
+> probe is what makes that belief true.
 
 ## the TUI
 

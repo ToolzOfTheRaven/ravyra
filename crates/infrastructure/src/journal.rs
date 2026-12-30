@@ -723,6 +723,7 @@ mod tests {
             vision: Default::default(),
             model_supports_images: false,
             vision_probe: None,
+            network: Default::default(),
             token_profile: Default::default(),
             api_key: None,
             workdir: std::env::temp_dir(),

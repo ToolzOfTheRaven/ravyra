@@ -1102,6 +1102,7 @@ pub(crate) fn test_tool_context() -> (ToolContext, std::path::PathBuf) {
         vision: Default::default(),
         model_supports_images: false,
         vision_probe: None,
+        network: Default::default(),
         token_profile: Default::default(),
         api_key: None,
         workdir: dir.clone(),

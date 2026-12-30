@@ -21,14 +21,32 @@ All notable changes to ravyra. The format follows
   turn does not restart the same sweep from round one. Volatile argument keys
   (`limit`, `offset`, `max_hits`, `char_offset`, `context`, `max_bytes`) are
   dropped from the call signature, or pagination alone would read as progress.
+- **Internet reachability is measured at startup, not asserted.** The system
+  prompt used to state plainly that ravyra has no network access — whether or not
+  the machine had a route out. That is a guess about the machine dressed as a
+  rule, and an expensive one: a `git push` or a `curl` that would have succeeded
+  was refused on paper. `network::probe()` now opens a TCP connection to two
+  public resolvers before the session is seeded, and the verdict selects which
+  network rule the prompt renders.
+
+  Three properties carry the weight. The probe targets **hostnames rather than
+  raw IPs**, because `curl` and `git` need resolution as well as routing, and a
+  connect to `1.1.1.1` proves only the first. It runs **before seeding** on both
+  boot paths (`tui/startup.rs` and `agent/one_shot.rs`), because seeding first
+  freezes the verdict into every turn of the run — the ordering the vision probe
+  already pays for. And the default is **`Unknown`, never `Offline`**: an unprobed
+  session must not claim a capability it never checked, and guessing "offline" is
+  the error this replaces. `apply_model_config` deliberately keeps the verdict,
+  since reachability is a property of this machine and not of the endpoint just
+  swapped in — clearing it would re-seed a real measurement back to "not probed".
 
 ### Removed
 
-- **The internet stack is gone.** No tool reaches the network: `internet` (fetch
-  and download), the embedded Arti client, the robots.txt etiquette layer and the
-  HTML/DOM extraction are deleted, along with `--no-internet` and
-  `--ignore-robots`. This was a deliberate ethical and legal decision, not a
-  refactor for its own sake.
+- **The internet stack is gone.** No built-in tool is a network client:
+  `internet` (fetch and download), the embedded Arti client, the robots.txt
+  etiquette layer and the HTML/DOM extraction are deleted, along with
+  `--no-internet` and `--ignore-robots`. This was a deliberate ethical and legal
+  decision, not a refactor for its own sake.
 - Seven dependencies existed only for that stack and are gone with it:
   `arti-client`, `tor-rtcompat`, `rustls`, `tokio-rustls`, `webpki-roots`, `sha2`
   and `url`. `flate2` stays — the drawing encoder uses it.
@@ -37,12 +55,16 @@ All notable changes to ravyra. The format follows
 
 ### Changed
 
-- **The no-network rule is stated in the prompt, not implied by a missing tool.**
+- **The network rule is stated in the prompt, not implied by a missing tool.**
   An absent tool with no rule reads as an invitation to reach for `bash` instead,
-  so the system prompt says plainly that ravyra has no network access, names the
-  workarounds, and points at what a user can do about it: configure an MCP server
-  that provides the capability. A test pins that wording and asserts the old
-  policy is gone.
+  so the prompt says plainly which side of the network ravyra is on, names the
+  workarounds when there is no route out, and points at what a user can do about
+  it: configure an MCP server that provides the capability. The rule is rendered
+  from the startup probe rather than hardcoded, and a test pins that exactly one
+  of the three states renders, with the other two unable to leak in beside it.
+  The online rule carries its own bound — report what a command actually printed,
+  ask before pushing anywhere new — because permission without that is how a
+  networked agent invents output.
 - `ravyra update` is now the only outbound connection in the tree.
 
 ## [0.3.5] — 2026-12-30

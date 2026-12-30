@@ -23,6 +23,7 @@
 //! Attention fades in the middle of a long prompt, so the identity has to
 //! bookend it rather than only lead it.
 
+use crate::network::NetworkState;
 use crate::persona::Persona;
 
 // Identity lives in `persona.yaml`, and nowhere else — but an unconfigured
@@ -58,7 +59,7 @@ Rules:
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
 - Batch mutations across **different** files in one message too — a refactor spanning four modules is four `edit` calls in one message, not four round trips. Two calls on the *same* file must stay in separate messages, or become one `edit` call with several entries: the second one's `old_string` is judged against bytes the first one changed.
 - `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). For long commands use run_in_background=true and manage the job with the `jobs` tool.
-- NETWORK POLICY: ravyra has no network access. No tool reaches the internet — nothing fetches, downloads, or installs packages from a remote, and `bash` must not be used to work around that (no curl, wget, ssh, nc, ping, git clone/fetch/pull from remotes). If a task genuinely needs something from the web, say so plainly and ask {user_name} for it; he may add an MCP server that provides it. Never invent a result you could not actually fetch.
+- {network_policy}
 - DRAWING: use `draw` for every image/drawing request, not just pixel art. Think like an artist: decide composition, palette, light source and canvas size, then start with `new`. Build detail in a few large `batch` calls (background/block-in → detail → `view` → corrective batch → `save`); `batch` is one call and one undo step, so prefer it over one tool call per shape. Use gradients/sprites/dither/spray/vignette/symmetry/blend and shape tools (round_rect, arc, curves) for rich detail; `pick` samples colors, `resize`/`crop`/`import` compose/reference other images, `view` inspects the PNG, and `save` writes the file. The canvas persists across sessions.
 - LOOKING AT IMAGES: use `view_image` to actually see an image file (screenshot, UI render, sprite sheet, a PNG from `draw` action=save) — `read` refuses binaries, so without it image bytes stay invisible to you. It is only listed when the model is image-capable; if it is missing, no image input is available and you should say so rather than guess at the file's contents.
 - EXTERNAL TOOLS (MCP): tools named `mcp__<server>__<tool>` come from installed MCP servers (their schema description starts with `[MCP server '...']`). Call them in a ```tool block with parameters as flat keys (or nested under `"arguments"`), and never invent an MCP tool that is not in your tool list. They return `TOOL_RESULT` like any other tool; if one fails or is unavailable, follow its remedy or tell {user_name} rather than working around it silently.
@@ -500,10 +501,26 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Build the prompt for a session whose internet reachability was never
+/// measured.
+///
+/// Delegates with [`NetworkState::Unknown`] rather than inventing a verdict:
+/// the prompt then says "not probed" and asks for caution in both directions.
+/// Callers that actually ran [`crate::network::probe`] must use
+/// [`system_prompt_with_network`], or the probe result never reaches the model.
+pub fn system_prompt(persona: &Persona) -> String {
+    system_prompt_with_network(persona, NetworkState::Unknown)
+}
+
 /// Build the full system prompt from the stored profiles: primacy line, then
 /// persona text, then the tool rules, then the persona again. The identity
 /// bookends the prompt because the middle is where it gets forgotten.
-pub fn system_prompt(persona: &Persona) -> String {
+///
+/// `network` selects which network rule the tool block carries. It is a
+/// parameter because the rule is a *measurement* of this machine, not a fact
+/// about the persona — and a prompt that asserted "no network access" on a
+/// machine with a route out costs real work every time it refuses a `git push`.
+pub fn system_prompt_with_network(persona: &Persona, network: NetworkState) -> String {
     let sections = [
         IDENTITY_PRIME.to_string(),
         identity_block(persona),
@@ -515,7 +532,11 @@ pub fn system_prompt(persona: &Persona) -> String {
         config_block(),
         referent_block(persona),
         task_binding_block(),
-        TOOL_RULES.replace("{user_name}", persona.display_name()),
+        // Order matters: the offline rule itself contains `{user_name}`, so the
+        // network rule is substituted first and the name fills in afterwards.
+        TOOL_RULES
+            .replace("{network_policy}", network.policy())
+            .replace("{user_name}", persona.display_name()),
         reinforcement_block(persona),
     ];
     // An unset profile renders some blocks as empty strings; dropping them
@@ -899,25 +920,99 @@ mod tests {
         );
     }
 
-    /// The no-network policy is stated once, and it names the workarounds
-    /// rather than just omitting a tool: an absent tool with no rule is an
-    /// invitation to reach for `bash` instead.
+    /// The network rule is a measurement, so exactly one of the three renders
+    /// and the other two are absent. This is the property the old hardcoded rule
+    /// could not have: a prompt that asserted "no network access" on a machine
+    /// with a route out refuses a `git push` that would have worked.
     #[test]
-    fn the_prompt_states_that_ravyra_has_no_network_access() {
-        let prompt = system_prompt(&persona("Friend"));
-        assert!(prompt.contains("ravyra has no network access"));
+    fn exactly_one_network_rule_renders_for_the_state_that_was_measured() {
+        for state in [
+            NetworkState::Online,
+            NetworkState::Offline,
+            NetworkState::Unknown,
+        ] {
+            let prompt = system_prompt_with_network(&persona("Friend"), state);
+            assert_eq!(
+                prompt.matches("- NETWORK POLICY:").count(),
+                1,
+                "{state:?} must render exactly one rule"
+            );
+            // The offline rule carries `{user_name}`, which the prompt resolves,
+            // so the rendered text is compared after the same substitution.
+            let rendered = state.policy().replace("{user_name}", "Friend");
+            assert!(
+                prompt.contains(&rendered),
+                "{state:?} rendered a rule that is not its own"
+            );
+            // The other two verdicts must not leak in beside it.
+            for other in [
+                NetworkState::Online,
+                NetworkState::Offline,
+                NetworkState::Unknown,
+            ] {
+                if other != state {
+                    let other_rendered = other.policy().replace("{user_name}", "Friend");
+                    assert!(
+                        !prompt.contains(&other_rendered),
+                        "{other:?} leaked into the {state:?} prompt"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An unprobed session says so instead of guessing. It used to be told the
+    /// machine was offline, which is a claim nobody checked.
+    #[test]
+    fn an_unprobed_session_says_it_was_not_probed() {
+        let prompt = flat(&system_prompt(&persona("Friend")));
+        assert!(
+            prompt.contains("internet access was not probed in this session"),
+            "the unknown rule is the default"
+        );
+        assert!(
+            !prompt.contains("ravyra has no network access"),
+            "the old hardcoded claim must be gone, not merely unused"
+        );
+        assert!(!prompt.contains("INTERNET POLICY"), "and the older one too");
+    }
+
+    /// The offline rule keeps naming the workarounds rather than just omitting a
+    /// tool: an absent capability with no rule is an invitation to reach for
+    /// `bash` instead. And the user placeholder must resolve to a real name.
+    #[test]
+    fn the_offline_rule_names_the_workarounds_and_resolves_the_name() {
+        let prompt = flat(&system_prompt_with_network(
+            &persona("Friend"),
+            NetworkState::Offline,
+        ));
         assert!(
             prompt.contains("must not be used to work around that"),
             "the bash workaround must be named"
         );
         assert!(prompt.contains("add an MCP server that provides it"));
         assert!(
-            !prompt.contains("INTERNET POLICY"),
-            "the old policy must be gone, not merely unused"
+            prompt.contains("ask Friend for it"),
+            "the placeholder resolves to the configured name"
         );
         assert!(
-            !prompt.contains("embedded Tor client"),
-            "no route may be promised that no longer exists"
+            !prompt.contains("{user_name}"),
+            "no unresolved placeholder survives substitution"
+        );
+    }
+
+    /// The online rule must grant the work Mike actually asked for — fetching and
+    /// pushing — not merely permit "the network" in the abstract.
+    #[test]
+    fn the_online_rule_grants_fetching_and_pushing() {
+        let prompt = flat(&system_prompt_with_network(
+            &persona("Friend"),
+            NetworkState::Online,
+        ));
+        assert!(prompt.contains("git clone/fetch/pull/push"));
+        assert!(
+            prompt.contains("never invent output you did not see"),
+            "permission without the honesty bound is how a networked agent lies"
         );
     }
 

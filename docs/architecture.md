@@ -107,7 +107,7 @@ crates/
                    `DispatchToolExecutor`, so eight ports live in seven files
     tools/         tool implementations, `dispatch`, and `fanout`
     mcp/           MCP servers: config, client, manager, registry
-    llm.rs net.rs tokens.rs compaction.rs models.rs config.rs persona.rs
+    llm.rs net.rs network.rs tokens.rs compaction.rs models.rs config.rs persona.rs
     settings.rs skills.rs prompt.rs plan.rs memory.rs notify.rs journal.rs
     session.rs context.rs update.rs
 
@@ -147,6 +147,8 @@ llm.rs       LlmClient: registers the local provider, folds its stream events,
 net.rs       Shared HTTP policy: the timeout ladder, the redirect budget, status
              verdicts and `redact_url`. Written when two stacks shared it; the
              `internet` stack is gone and `llm` is the only consumer left
+network.rs   Startup reachability probe: NetworkState::{Online, Offline,
+             Unknown} and the network rule each one renders into the prompt
  tokens.rs   Character-class token estimation + live calibration against the
              server's own usage.prompt_tokens
 compaction.rs Layered compaction: hysteresis trigger, L1 tombstones, 10-section
@@ -155,7 +157,8 @@ update.rs    `ravyra update` — the only outbound connection left in the tree
 context.rs   The window onto the session's own context, published by the worker
 
 ── prompt & persistence ──────────────────────────────────────────────────────
-prompt.rs    system_prompt(&Persona): identity reinforcement + tool rules
+prompt.rs    system_prompt(&Persona) / system_prompt_with_network(&Persona,
+             NetworkState): identity reinforcement + tool rules
 plan.rs      Planning mode: PLAN.md parser, progress math, <plan_reminder>
 memory.rs    Durable facts + episodes from memory.jsonl for prompt injection
 notify.rs    stderr router: while the TUI owns the screen, warnings are diverted
@@ -302,12 +305,32 @@ advertised count differ on purpose:
   snapshot the worker publishes each turn: tokens used, window size, what
   compaction has dropped.
 
-**No tool reaches the network.** There is no `internet` tool and no embedded
-client. The prompt states this as a rule rather than leaving it implied by an
-absent tool, because an absent tool with no rule reads as an invitation to reach
-for `bash` instead. The one outbound connection left in the tree is
-`ravyra update`, which fetches a new release. If a task needs something from the
-web, the answer is an MCP server the user configures — not a workaround.
+**Reachability is measured at startup, not asserted.** `network::probe()` opens a
+TCP connection to two public resolvers and the verdict lands on `Config::network`,
+which selects the network rule the prompt renders. It used to be a hardcoded
+claim of "no network access" — a guess about the machine rather than a fact about
+it, and one that refused a `git push` which would have worked.
+
+Three properties are load-bearing:
+
+- **The probe runs before the session is seeded**, on both boot paths
+  (`tui/startup.rs` and `agent/one_shot.rs`). Seeding first freezes the verdict
+  into every turn of the run — the same ordering the vision probe already pays
+  for, and for the same reason.
+- **The verdict targets hostnames, not raw IPs.** Connecting to `1.1.1.1` proves
+  routing and nothing else; `curl` and `git` also need resolution. Two targets,
+  because one provider's outage must not read as this machine having no route.
+- **The default is `Unknown`, never `Offline`.** An unprobed session must not
+  claim a capability it never checked, and guessing "offline" is the exact error
+  this replaced. `apply_model_config` deliberately does *not* reset it:
+  reachability is a property of this machine, not of the endpoint just swapped
+  in, and clearing it would re-seed a real verdict back to "not probed".
+
+There is still no `internet` tool and no embedded client; `ravyra update` remains
+the one outbound connection in the tree. The verdict is **policy, not sandbox** —
+it changes what the prompt says, and nothing blocks `bash` or `git push` in any
+state. If the verdict is offline and a task needs the web, the answer is an MCP
+server the user configures — not a workaround.
 
 ## Invariants worth not rediscovering
 

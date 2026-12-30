@@ -312,6 +312,7 @@ pub(super) fn session_config(home: &Path, workdir: &Path) -> ravyra_infrastructu
         vision: ravyra_infrastructure::models::VisionMode::Auto,
         model_supports_images: false,
         vision_probe: None,
+        network: Default::default(),
         token_profile: Default::default(),
         api_key: None,
         workdir: workdir.to_path_buf(),

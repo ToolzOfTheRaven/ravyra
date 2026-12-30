@@ -72,6 +72,16 @@ pub async fn boot(
     tools.config.vision_probe = vision_probe;
     tools.config.model_supports_images = config.model_supports_images;
 
+    // Measure internet reachability before the session is seeded, for the same
+    // reason the vision probe runs first: the system message carries the network
+    // rule, and seeding first would freeze "not probed" into every turn of this
+    // run. Bounded at two seconds, so a machine with no route out costs startup
+    // a moment rather than a hang.
+    config.network = ravyra_infrastructure::network::probe().await;
+    // The worker owns its own `Config` clone, and it re-seeds the system message
+    // from that clone on a model switch — so the verdict has to land on both.
+    tools.config.network = config.network;
+
     let session = agent::init_session(&config)?;
 
     // The TUI owns the cancel flag so quit can interrupt a stuck stream from

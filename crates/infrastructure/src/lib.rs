@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod memory;
 pub mod models;
 pub mod net;
+pub mod network;
 pub mod notify;
 pub mod persona;
 pub mod plan;

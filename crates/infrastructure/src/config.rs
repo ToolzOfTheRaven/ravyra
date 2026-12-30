@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 
 use crate::models::{self, ModelConfig, ThinkingMode, ThinkingStyle, VisionMode};
+use crate::network::NetworkState;
 use crate::persona::Persona;
 use crate::settings::Settings;
 use crate::skills::SkillSet;
@@ -22,6 +23,16 @@ pub struct Config {
     /// Most recent server probe for the current model's image capability
     /// (None = never probed). Invalidated whenever the model config changes.
     pub vision_probe: Option<bool>,
+    /// Internet reachability measured at startup (see [`crate::network`]).
+    ///
+    /// A probe result rather than a constant, because the old prompt asserted
+    /// "no network access" whether or not the machine had a route out. It travels
+    /// on the config so the system message can render the matching policy — and
+    /// so the worker's re-seed on a model switch keeps stating the same truth.
+    ///
+    /// Not invalidated by [`Config::apply_model_config`]: reachability is a
+    /// property of this machine, not of the endpoint it happens to be talking to.
+    pub network: NetworkState,
     /// Which character-class weights estimate this endpoint's token count (M11).
     /// Carried with the endpoint, because a tokenizer is a property of the
     /// server, not of the harness.
@@ -165,6 +176,10 @@ impl Config {
             // Auto with no probe yet resolves through the shared vision rule.
             model_supports_images: models::resolve_image_support(model_config.vision, None),
             vision_probe: None,
+            // Measured at startup, not assumed here: `boot` and the one-shot path
+            // probe before the session is seeded and overwrite this. Unknown
+            // until then, so a config that never probed claims no route.
+            network: NetworkState::default(),
             token_profile: model_config.token_profile,
             api_key: model_config.api_key.clone(),
             workdir,
@@ -193,6 +208,10 @@ impl Config {
         // refreshes both slots through the shared vision rule.
         self.vision_probe = None;
         self.model_supports_images = models::resolve_image_support(self.vision, None);
+        // `network` deliberately survives: reachability is a property of this
+        // machine, not of the endpoint just swapped in. Resetting it here would
+        // drop a real probe back to Unknown and re-seed the prompt with "not
+        // probed" on a machine that was demonstrably online.
         Ok(())
     }
 
@@ -248,6 +267,7 @@ mod tests {
             vision: VisionMode::Auto,
             model_supports_images: true,
             vision_probe: Some(true),
+            network: NetworkState::Online,
             token_profile: TokenProfile::default(),
             api_key: None,
             workdir: home.clone(),
@@ -274,6 +294,16 @@ mod tests {
         config.apply_model_config(&auto).unwrap();
         assert!(!config.model_supports_images);
         assert_eq!(config.vision_probe, None);
+
+        // The vision probe is cleared because it describes the old endpoint; the
+        // network verdict is not, because it describes this machine. Losing it
+        // here would re-seed the prompt with "not probed" after a `/model` swap
+        // on a machine that had already been measured online.
+        assert_eq!(
+            config.network,
+            NetworkState::Online,
+            "reachability must survive an endpoint swap"
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }
