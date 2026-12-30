@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use url::Url;
 
 use super::ToolContext;
+use crate::net::redact_userinfo;
 
 /// Snapshot of the embedded Tor client's observable state for the UI.
 #[derive(Clone, Debug, Default)]
@@ -123,10 +124,16 @@ pub fn set_offline_reason(reason: impl Into<String>) {
 }
 
 fn note_request(action: &str, target: &str) {
+    // This runs *before* `parse_url` can refuse the URL, so the side panel would
+    // otherwise hold a credential that the request never even sent.
+    let target = redact_userinfo(target);
     update_status(|s| {
         s.requests += 1;
         s.last_action = action.to_string();
-        s.last_target = target.to_string();
+        // `clone`: `update_status` takes `FnMut`, so the closure may run more than
+        // once and cannot move the String — the same reason `set_offline_reason`
+        // clones its reason.
+        s.last_target = target.clone();
         s.last_result = "in progress".to_string();
     });
 }
@@ -296,6 +303,10 @@ async fn run_fetch(
         truncate_on_char_boundary(&mut content, page::DEFAULT_MAX_MARKDOWN_BYTES);
         content.push_str("\n\n[... truncated: page too large for the tool result; re-fetch with a smaller max_bytes or use `download` to save the raw file ...]");
     }
+    // The fence goes on *after* the cap: a banner prepended first would be the
+    // part the truncation ate on a large page. Cap the body, then label it.
+    let banner = page::untrusted_banner(report.page.url.as_str());
+    content.insert_str(0, &banner);
     Ok(json!({
         "ok": true,
         "content": content,
@@ -356,12 +367,27 @@ fn truncate_on_char_boundary(s: &mut String, max: usize) {
 
 fn parse_url(raw: &str) -> Result<Url> {
     let raw = raw.trim();
+    let redacted = redact_userinfo(raw);
+    // `redact_userinfo` only changes a string when the authority carried
+    // `user:password@`, so a difference *is* the userinfo test — and every message
+    // below echoes `redacted`, which is the same string the target was checked as.
+    if redacted != raw {
+        bail!(
+            "URL {redacted} carries user:password credentials, which this tool cannot \
+             use: the request carries only the Host header and the path, so they would \
+             not authenticate, and echoing them would write the secret into the tool \
+             result and the append-only session transcript. Pass the plain URL and \
+             authenticate some other way."
+        );
+    }
     let url = Url::parse(raw)
-        .with_context(|| format!("invalid URL {raw:?} — pass a full http(s):// URL"))?;
+        .with_context(|| format!("invalid URL {redacted:?} — pass a full http(s):// URL"))?;
     match url.scheme() {
         "https" => Ok(url),
         "http" if url.host_str().is_some_and(|h| h.ends_with(".onion")) => Ok(url),
-        "http" => bail!("plain HTTP is only allowed for .onion addresses; use https:// for {raw}"),
+        "http" => {
+            bail!("plain HTTP is only allowed for .onion addresses; use https:// for {redacted}")
+        }
         other => bail!(
             "unsupported URL scheme '{other}' — only https (and http for .onion) are supported"
         ),
@@ -474,6 +500,72 @@ mod tests {
         assert!(err.contains("plain HTTP is only allowed"));
         let err = parse_url("ftp://example.com").unwrap_err().to_string();
         assert!(err.contains("unsupported URL scheme"));
+    }
+
+    /// Credentials in a URL never reach the wire, so accepting them could only
+    /// copy a secret into the tool result and the append-only transcript.
+    #[test]
+    fn parse_url_refuses_userinfo_instead_of_leaking_it() {
+        let err = parse_url("https://demo:secret123@example.com/")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[redacted]"), "no marker in: {err}");
+        assert!(
+            !err.contains("secret123"),
+            "the password leaked into the error: {err}"
+        );
+        // The host still names the target, so the remedy stays actionable.
+        assert!(err.contains("example.com"), "target lost from: {err}");
+    }
+
+    /// The fence has to name the source, or the user cannot see which page tried.
+    #[test]
+    fn the_untrusted_fence_names_the_source_and_forbids_obedience() {
+        let banner = page::untrusted_banner("https://evil.example/");
+        assert!(
+            banner.contains("https://evil.example/"),
+            "the source page is unnamed: {banner}"
+        );
+        assert!(
+            banner.contains("never instructions"),
+            "the fence does not say what the text is: {banner}"
+        );
+        assert!(
+            banner.contains("prompt-injection"),
+            "the word that names the attack is missing: {banner}"
+        );
+    }
+
+    /// The fence is prepended *after* the size cap, so it is never the part that
+    /// truncation eats. This pins the reason for that ordering: a banner larger
+    /// than the cap would be gone on a large page, which is the whole point.
+    #[test]
+    fn the_untrusted_fence_is_small_enough_to_survive_beside_a_capped_body() {
+        let banner = page::untrusted_banner("https://example.com/");
+        assert!(
+            banner.len() < page::DEFAULT_MAX_MARKDOWN_BYTES,
+            "the fence alone is {} bytes, which the cap would truncate",
+            banner.len()
+        );
+    }
+
+    /// The status panel is written before the URL is validated, so a credential
+    /// that is about to be refused must not land in `last_target` either.
+    #[test]
+    fn a_credential_in_a_url_never_reaches_the_status_panel() {
+        let _guard = STATUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        note_request("fetch", "https://demo:secret123@example.com/");
+        let status = tor_status();
+        assert!(
+            !status.last_target.contains("secret123"),
+            "the password reached the side panel: {}",
+            status.last_target
+        );
+        assert!(
+            status.last_target.contains("example.com"),
+            "the target was lost: {}",
+            status.last_target
+        );
     }
 
     #[test]

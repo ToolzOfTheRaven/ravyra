@@ -75,6 +75,36 @@ pub fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// Replaces `user:password@` userinfo in a URL string with a redaction marker.
+///
+/// Both HTTP stacks echo URLs into error messages, the side panel and the tool
+/// result, and the session transcript is append-only — so a credential in a URL
+/// would be copied to disk with no way to take it back. This is deliberately
+/// string-level rather than `Url`-level: it has to work on input that failed to
+/// parse, which is exactly when the error message is built from the raw string.
+///
+/// Only the authority counts, so an `@` in a path or query (`/users/42@site`)
+/// survives untouched. The last `@` is the delimiter, matching how `Url` reads it.
+pub fn redact_userinfo(raw: &str) -> String {
+    const SCHEME: &str = "://";
+    let Some(offset) = raw.find(SCHEME).map(|i| i + SCHEME.len()) else {
+        return raw.to_string();
+    };
+    let rest = &raw[offset..];
+    // Userinfo only exists inside the authority, so the host ends at the first
+    // '/', '?' or '#'.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rfind('@') {
+        Some(at) => format!(
+            "{}[redacted]@{}{tail}",
+            &raw[..offset],
+            &authority[at + 1..]
+        ),
+        None => raw.to_string(),
+    }
+}
+
 /// True for the statuses that blame the *endpoint* rather than the request:
 /// a broken server, or one rate-limiting the whole address range. Both are
 /// worth retrying somewhere else; a 4xx verdict about our request is not.
@@ -205,5 +235,46 @@ mod tests {
     fn the_timeouts_are_ordered_from_headers_to_stream_silence() {
         assert!(RESPONSE_HEADER_TIMEOUT < STREAM_IDLE_TIMEOUT);
         assert!(METADATA_TIMEOUT < RESPONSE_HEADER_TIMEOUT);
+    }
+
+    #[test]
+    fn userinfo_is_redacted_from_a_url_string() {
+        assert_eq!(
+            redact_userinfo("https://demo:secret@example.com/"),
+            "https://[redacted]@example.com/"
+        );
+        // A username with no password is still userinfo, and still redacted.
+        assert_eq!(
+            redact_userinfo("https://demo@example.com"),
+            "https://[redacted]@example.com"
+        );
+    }
+
+    #[test]
+    fn redaction_leaves_urls_without_userinfo_alone() {
+        for url in [
+            "https://example.com/",
+            "https://example.com/users/42@site",
+            "https://example.com/?q=a@b",
+            "https://example.com:8443/x",
+            "example.com/no-scheme",
+        ] {
+            assert_eq!(redact_userinfo(url), url, "{url} was changed");
+        }
+    }
+
+    /// The redactor has to work on text that never parsed, because that is the
+    /// case where the error message is built from the raw string — and it must
+    /// keep the host, or the remedy stops naming the target.
+    #[test]
+    fn redaction_works_on_unparseable_input_and_keeps_the_host() {
+        assert_eq!(
+            redact_userinfo("https://u:p@exa mple.com/\n"),
+            "https://[redacted]@exa mple.com/\n"
+        );
+        assert_eq!(
+            redact_userinfo("https://u:p@[::1]/"),
+            "https://[redacted]@[::1]/"
+        );
     }
 }

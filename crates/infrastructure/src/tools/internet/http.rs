@@ -28,7 +28,7 @@ use url::Url;
 // cannot drift apart on policy. Only the transport itself stays here.
 use crate::net::{
     MAX_HEAD_BYTES, MAX_REDIRECTS, StatusVerdict, classify_status, compressed_body_limit,
-    is_redirect,
+    is_redirect, redact_userinfo,
 };
 
 /// What a failed request tells us about *where* it died.
@@ -177,6 +177,16 @@ pub async fn fetch(
 /// (there TLS termination is the hidden service's own choice), HTTPS for
 /// everything else, no other schemes.
 fn validate_url(url: &Url) -> Result<()> {
+    // A `Location` header can introduce credentials part-way through a redirect
+    // chain, so this guard belongs at the wire as well as at the tool entry point.
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!(
+            "URL {} carries user:password credentials, which are never put on the \
+             wire — they would not authenticate, and echoing them would write the \
+             secret into the session transcript. Follow the plain URL instead.",
+            redact_userinfo(url.as_str())
+        );
+    }
     match url.scheme() {
         "https" => Ok(()),
         "http" if url.host_str().is_some_and(|h| h.ends_with(".onion")) => Ok(()),
@@ -835,6 +845,44 @@ mod tests {
         assert_eq!(classify_status(403), StatusVerdict::Refused);
         assert_eq!(classify_status(404), StatusVerdict::Refused);
         assert_eq!(classify_status(200), StatusVerdict::Success);
+    }
+
+    /// The wire-level guard: a redirect can hand us credentials the caller never
+    /// typed, and this is the last point that can refuse them before the request
+    /// goes out.
+    ///
+    /// The password is a token that cannot occur in prose. An earlier version
+    /// asserted `!err.contains("secret")` and failed against this very message,
+    /// which explains that echoing credentials "would write the secret into the
+    /// session transcript" — a leak check has to test for the secret itself.
+    #[test]
+    fn a_url_with_credentials_is_refused_at_the_wire() {
+        const PASSWORD: &str = "Zz9qX7pLmR2v";
+        let err =
+            validate_url(&Url::parse(&format!("https://demo:{PASSWORD}@example.com/")).unwrap())
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("never put on the wire"), "got: {err}");
+        assert!(
+            !err.contains(PASSWORD),
+            "the password leaked into the error: {err}"
+        );
+        // The marker replaces the credentials, and the host still names the target.
+        assert!(err.contains("[redacted]@example.com"), "got: {err}");
+    }
+
+    /// A URL without credentials must still pass this guard untouched, or every
+    /// fetch would be refused.
+    #[test]
+    fn a_plain_url_passes_the_credential_guard() {
+        assert!(validate_url(&Url::parse("https://example.com/").unwrap()).is_ok());
+        assert!(
+            validate_url(
+                &Url::parse("http://ravyraoniontest00000000000000000000000000000000000000.onion/")
+                    .unwrap()
+            )
+            .is_ok()
+        );
     }
 
     /// The gzip ceiling is the shared one, so this stack cannot quietly allow a
