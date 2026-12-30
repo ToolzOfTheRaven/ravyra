@@ -1,9 +1,8 @@
 //! Politeness for the `internet` tool: robots.txt and request pacing.
 //!
-//! Phases 6 and 7 of `docs/web-tools-plan.md`. Tor exits are shared
-//! infrastructure, so hammering one target is antisocial to the whole network
-//! and not only to the site — which is why this is a gate on the way *out*,
-//! rather than advice in a prompt.
+//! Tor exits are shared infrastructure, so hammering one target is antisocial
+//! to the whole network and not only to the site — which is why this is a gate
+//! on the way *out*, rather than advice in a prompt.
 //!
 //! Two rules live here:
 //!

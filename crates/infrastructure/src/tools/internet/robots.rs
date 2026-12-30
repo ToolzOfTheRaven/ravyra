@@ -1,7 +1,7 @@
 //! A robots.txt parser, small enough to audit.
 //!
-//! Phase 6 of `docs/web-tools-plan.md`. This implements the part of
-//! <https://www.rfc-editor.org/rfc/rfc9309> that decides a real request:
+//! This implements the part of <https://www.rfc-editor.org/rfc/rfc9309> that
+//! decides a real request:
 //! `User-agent` groups, `Allow`/`Disallow` prefixes, the `*` wildcard, the `$`
 //! end anchor, and longest-match-wins with Allow breaking ties.
 //!

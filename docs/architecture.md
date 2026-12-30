@@ -298,9 +298,9 @@ It is also the only tool with an *etiquette layer* — `tools/internet/etiquette
 fetches and caches each host's `robots.txt` for 24 h, paces requests to one host
 (`MIN_HOST_INTERVAL`, raised by `Crawl-delay`) and spends a session budget. The
 gate runs once per tool call, not per circuit attempt, so a retry does not pay the
-pace twice. Everything it decides is recorded in `docs/web-tools-plan.md`, which is
-the file to read before changing how the tool treats a target: those are the
-choices a site can observe, and they were made deliberately.
+pace twice. The rules it applies — and why — are documented at the top of
+`etiquette.rs` and `robots.rs`. Read them before changing how the tool treats a
+target: those are the choices a site can observe, and they were made deliberately.
 
 ## Invariants worth not rediscovering
 

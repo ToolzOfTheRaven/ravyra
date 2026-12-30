@@ -7,9 +7,9 @@ All notable changes to ravyra. The format follows
 ## [Unreleased]
 
 The release that made `internet` behave like a guest on someone else's network.
-Everything here comes from one audit of the tool (`docs/web-tools-plan.md`), and
-the four behaviour changes were held for a decision rather than patched quietly —
-each one is recorded there with the reasoning that produced it.
+Everything here comes from one audit of the tool. The behaviour changes were
+held for a decision rather than patched quietly, and each one's reasoning is
+recorded where the behaviour lives — the module that implements it.
 
 ### Changed
 

@@ -96,8 +96,8 @@ pub fn classify(error: &anyhow::Error) -> FailureKind {
 
 /// The identity this client presents: one honest user agent, never rotated.
 ///
-/// Phase 5 of `docs/web-tools-plan.md`. This used to cycle three fake
-/// Firefox/Chrome fingerprints per host, with the comment "so one fingerprint
+/// This used to cycle three fake Firefox/Chrome fingerprints per host, with the
+/// comment "so one fingerprint
 /// doesn't accumulate reputation" — which is bot-detection evasion, and it
 /// contradicted `download.rs`, which claims to avoid impersonation theatre.
 /// A site that blocks an honest agent has made a decision about us; the remedy
