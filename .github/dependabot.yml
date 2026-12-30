@@ -25,6 +25,36 @@ updates:
     # The real fix is ratatui 0.30, which drops the lru 0.12 dependency.
     # Until that lands, dismiss the alert rather than patching around it.
     #
+    # Second known transitive alert — rsa (Marvin Attack timing sidechannel).
+    # Dependabot says "the earliest fixed version is 0.10.0" and offers nothing.
+    # That offer is empty, for three reasons verified against the tree:
+    #
+    #   - rsa is not a direct dependency. It arrives through arti-client
+    #     0.49 -> tor-hscrypto -> tor-key-forge -> ssh-key-fork-arti -> rsa,
+    #     and tor-llcrypto 0.49 declares `rsa = "^0.9.10"` as a *non-optional*
+    #     normal dependency. We cannot drop it by feature selection: building
+    #     with `onion-service-client` removed still resolves rsa 0.9.10, because
+    #     Arti's key manager needs it independently of onion services.
+    #   - rsa 0.10.0 does exist, but it is a rewrite, not a bump. Arti's caret
+    #     range cannot resolve to it, and a [patch] to force it would not
+    #     compile against Arti's 0.9-era call sites.
+    #   - arti-client 0.49.0 is the newest release. There is no upstream version
+    #     to move to yet; this resolves when Arti migrates, not when we do.
+    #
+    # Reachability, which is why dismissing is safe rather than merely tidy:
+    # the Marvin attack leaks key material through the *timing of RSA private
+    # key operations*. ravyra runs Arti strictly as a client — TorClient plus
+    # DataStream for the `internet` tool. There is no onion-service or
+    # hidden-service code anywhere in the workspace (grep for onion_service /
+    # hidden_service / HsDesc returns zero hits), so we hold no RSA identity
+    # key and perform no private-key RSA operation on a path an attacker could
+    # observe. The advisory's own workaround — "avoid the rsa crate where
+    # attackers can observe timing" — is satisfied by the call shape, not by a
+    # version.
+    #
+    # Revisit when arti-client ships an rsa 0.10 migration; until then, dismiss
+    # with this rationale rather than patching around it.
+    #
     # Grouped so a routine week is three PRs, not fifteen. Patterns are
     # deliberately non-overlapping: dependabot rejects a crate in two groups.
     groups:
