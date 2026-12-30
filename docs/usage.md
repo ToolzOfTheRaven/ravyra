@@ -32,8 +32,7 @@ Downloads the newest release, verifies it against the published `.sha256`, renam
 over the binary you are running, and starts over as the new version. Arguments after
 `update` are passed through. It swaps by **renaming**, never by writing over a running
 executable, so the swap is atomic. This is the one command that talks to `github.com`
-directly instead of through Tor — bootstrapping a circuit to ask for a version number
-would be slow, and the payload is checksum-verified either way.
+at all — the payload is checksum-verified against the published `.sha256` either way.
 
 ## what you need
 
@@ -111,7 +110,6 @@ Everything else typed with a leading `/` goes to the model.
 | `--api-key` / `RAVYRA_API_KEY` | unset | Optional bearer token for the local endpoint |
 | `--workdir` | `.` | Directory the agent works in |
 | `--home` / `RAVYRA_HOME` | `~/.ravyra` | Sessions, memory, config |
-| `--no-internet` / `RAVYRA_OFFLINE` | unset | Skip the probe and Tor entirely |
 
 Everything persists under `~/.ravyra/`:
 
@@ -152,7 +150,8 @@ rejects unknown body keys. So `thinking_style` picks exactly **one** shape per r
 
 ## the tools
 
-Thirteen dispatch arms. The model emits them as **text**, not native function-calling:
+Twelve dispatch arms — eleven built-ins plus any MCP server you configure. The model
+emits them as **text**, not native function-calling:
 
 ```tool {"tool": "edit", "file_path": "crates/domain/src/ports.rs", "old_string": "…"}
 ```
@@ -168,7 +167,6 @@ Thirteen dispatch arms. The model emits them as **text**, not native function-ca
 | 🧠 | `remember` | durable facts into `~/.ravyra/memory.jsonl`, namespaced by project, with ranked `recall` |
 | 📓 | `journal` | Ravyra's own journal — hers, or the project's |
 | 📊 | `context` | her own budget: tokens used, window size, what compaction dropped |
-| 🧅 | `internet` | fetch / download, all through embedded Tor |
 | 🎨 | `draw` | a persistent RGBA raster studio, 48 actions, undo, palettes |
 | 👁️ | `view_image` | show an image to the model — only advertised to vision models |
 
@@ -184,17 +182,14 @@ errors as prompts, successes carrying their own evidence — is in
 
 ## network policy
 
-`internet` is the **only** network-facing tool, and it routes every byte through an
-**embedded Arti Tor client** — no external tor service, no curl, no SOCKS daemon you
-have to install first.
+**No tool reaches the network.** There is no `internet` tool and no embedded client.
+The prompt states this as a rule rather than leaving it implied by an absent tool,
+because an absent tool with no rule reads as an invitation to reach for `bash`
+instead.
 
-- `fetch` — a page turned into readable markdown plus asset buckets
-- `download` — a file to disk, bounded by size and time
-
-Startup is a *pure decision*: `--no-internet` skips the probe, no reachability means
-Offline Mode, and a Tor bootstrap failure degrades to Offline Mode carrying the real
-cause instead of aborting. Only `internet` goes dark — file editing and local-model
-chat keep working.
+The one outbound connection left in the tree is `ravyra update`, which fetches a new
+release. If a task needs something from the web, the answer is an MCP server you
+configure — not a workaround.
 
 > **Policy, not sandbox.** Other tools — `bash` included — are *expected* not to make
 > network calls, and the prompt says so. Nothing blocks `bash` from doing it anyway.
