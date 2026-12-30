@@ -434,7 +434,7 @@ where
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
     if gzip {
         // Buffered fallback — see `fetch_to_file`.
-        let body = read_body(&mut reader, &headers, opts.max_bytes).await?;
+        let body = read_body(&mut reader, &headers, opts.max_bytes, status, url).await?;
         let bytes = body.len();
         file.write_all(&body)
             .await
@@ -448,6 +448,10 @@ where
         opts.max_bytes,
     )
     .await?;
+    // The streamed path never buffers, so nothing downstream can verify the
+    // promise — it is checked here, on the raw count. Chunked responses return
+    // `None` from `promised_body_len` and skip this.
+    reject_short_body(promised_body_len(status, &headers), bytes, url)?;
     Ok((status, headers, bytes))
 }
 
@@ -564,7 +568,7 @@ where
     let mut reader = tokio::io::BufReader::new(stream);
     write_request(reader.get_mut(), url).await?;
     let (status, headers) = read_head(&mut reader).await?;
-    let body = read_body(&mut reader, &headers, opts.max_bytes).await?;
+    let body = read_body(&mut reader, &headers, opts.max_bytes, status, url).await?;
     Ok((status, headers, body))
 }
 
@@ -713,12 +717,70 @@ fn parse_headers(lines: impl Iterator<Item = String>) -> HashMap<String, String>
     headers
 }
 
+/// The body length the head promised, when it promised one.
+///
+/// `None` means there is nothing to verify against, for three reasons that must
+/// stay distinct:
+///
+/// - **Chunked.** The framing carries its own terminator, and RFC 9110 says to
+///   ignore a `Content-Length` on a chunked response anyway. Policing a
+///   mismatch there would reject servers that are merely sloppy.
+/// - **204 / 304 / 1xx.** These carry no body by definition. A 304 in
+///   particular echoes the `Content-Length` of the entity it refers to, so
+///   reading that as a promise would refuse every conditional request we make.
+/// - **Absent or unparseable.** No promise was made, so none can be broken.
+///   An unparseable value is skipped rather than rejected: failing a download
+///   outright over a header quirk is worse than an unverifiable body.
+fn promised_body_len(status: u16, headers: &HashMap<String, String>) -> Option<usize> {
+    if status == 204 || status == 304 || status / 100 == 1 {
+        return None;
+    }
+    if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        return None;
+    }
+    headers.get("content-length")?.trim().parse().ok()
+}
+
+/// Fails when fewer bytes arrived than the head promised.
+///
+/// EOF is *not* proof of a complete body. A circuit that dies mid-transfer, or
+/// an exit that hangs up early, ends the stream exactly the way a finished
+/// download does — `read` returns 0 — so the count alone cannot tell the two
+/// apart. Without this check a half-written file was renamed into place, hashed
+/// and reported as a success: silent corruption, and the kind that surfaces
+/// weeks later when an archive refuses to unpack.
+///
+/// The count compared is always the *raw* one. Under gzip, `Content-Length`
+/// describes the compressed bytes, so checking the decoded length would compare
+/// two different things and reject healthy responses.
+fn reject_short_body(expected: Option<usize>, written: usize, url: &Url) -> Result<()> {
+    if let Some(want) = expected
+        && written < want
+    {
+        bail!(
+            "the body ended after {written} of the {want} bytes {} promised — the \
+             connection closed early, so what landed is incomplete; a retry uses a \
+             fresh circuit, or the target is cutting transfers short on purpose",
+            redacted(url)
+        );
+    }
+    Ok(())
+}
+
 /// Reads the body (chunked or until EOF) under the byte cap, then gunzips if
 /// the response said so.
+///
+/// `status` and `url` serve the completeness check, not the parsing: the raw
+/// length has to be verified before decoding, which only happens in here.
 async fn read_body<R>(
     stream: &mut R,
     headers: &HashMap<String, String>,
     max_bytes: usize,
+    status: u16,
+    url: &Url,
 ) -> Result<Vec<u8>>
 where
     R: AsyncBufRead + Unpin,
@@ -735,6 +797,7 @@ where
     } else {
         read_until_eof(stream, raw_limit).await?
     };
+    reject_short_body(promised_body_len(status, headers), raw.len(), url)?;
     if gzip {
         gunzip(&raw, max_bytes)
     } else {
@@ -1217,6 +1280,192 @@ mod tests {
         let (result, out) = stream("wrap", &[b'y'; 100], None, usize::MAX).await;
         assert_eq!(result.unwrap(), 100);
         tokio::fs::remove_file(&out).await.ok();
+    }
+
+    // ---- body completeness ----
+
+    fn head_with(status: u16, extra: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut headers = HashMap::new();
+        for (name, value) in extra {
+            headers.insert(name.to_string(), value.to_string());
+        }
+        let _ = status;
+        headers
+    }
+
+    /// A 304 echoes the `Content-Length` of the entity it refers to while
+    /// carrying no body at all. Reading that as a promise would refuse every
+    /// conditional request, so these statuses promise nothing.
+    #[test]
+    fn a_304_and_a_204_promise_no_body() {
+        let headers = head_with(304, &[("content-length", "48213")]);
+        assert_eq!(promised_body_len(304, &headers), None);
+        assert_eq!(promised_body_len(204, &headers), None);
+        // 1xx carries no body either.
+        assert_eq!(promised_body_len(101, &headers), None);
+        // The same header on a 200 is a real promise.
+        assert_eq!(promised_body_len(200, &headers), Some(48213));
+    }
+
+    /// Chunked framing terminates itself, and RFC 9110 says to ignore a
+    /// `Content-Length` on a chunked response regardless of what it says.
+    #[test]
+    fn a_chunked_response_ignores_content_length() {
+        let headers = head_with(
+            200,
+            &[("transfer-encoding", "chunked"), ("content-length", "99")],
+        );
+        assert_eq!(promised_body_len(200, &headers), None);
+    }
+
+    /// No header, or one we cannot parse, means no promise to break.
+    #[test]
+    fn an_absent_or_malformed_content_length_promises_nothing() {
+        assert_eq!(promised_body_len(200, &head_with(200, &[])), None);
+        let junk = head_with(200, &[("content-length", "many bytes, trust me")]);
+        assert_eq!(promised_body_len(200, &junk), None);
+    }
+
+    /// The regression itself: a body that stopped short of its promise is an
+    /// error, not a success. Before this check a short count was indistinguishable
+    /// from a finished download, and the half-file was renamed into place with a
+    /// valid hash of incomplete data.
+    #[test]
+    fn a_short_body_is_refused_rather_than_accepted() {
+        let url = Url::parse("https://example.com/big.tar.zst").unwrap();
+        let err = reject_short_body(Some(1_000_000), 40_960, &url).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("40960 of the 1000000"), "got: {text}");
+        // The remedy has to name the retry, or the caller has nothing to act on.
+        assert!(text.contains("fresh circuit"), "got: {text}");
+        assert!(text.contains("example.com"), "lost the host: {text}");
+    }
+
+    /// An exact-length body passes, and so does one with nothing to check.
+    #[test]
+    fn a_complete_body_and_an_unpromised_body_both_pass() {
+        let url = Url::parse("https://example.com/f").unwrap();
+        reject_short_body(Some(100), 100, &url).unwrap();
+        reject_short_body(None, 0, &url).unwrap();
+        // Over-long is a cap violation, not a completeness one; that is caught
+        // upstream, so this must not double-report it as truncation.
+        reject_short_body(Some(100), 101, &url).unwrap();
+    }
+
+    /// The URL in a truncation error is redacted like every other message here.
+    #[test]
+    fn a_truncation_error_redacts_the_url_it_echoes() {
+        const KEY: &str = "Zz9qX7pLmR2v";
+        let url = Url::parse(&format!("https://cdn.example.com/f?api_key={KEY}")).unwrap();
+        let text = reject_short_body(Some(500), 10, &url)
+            .unwrap_err()
+            .to_string();
+        assert!(!text.contains(KEY), "the key leaked into the error: {text}");
+        assert!(text.contains("api_key=[redacted]"), "got: {text}");
+    }
+
+    /// A stream that answers with canned bytes and swallows whatever is written
+    /// to it.
+    ///
+    /// A `duplex` cannot express this: `exchange_to_file` writes its request
+    /// before reading, and the only way to give it EOF is to drop the write half
+    /// — which lands the request on a closed pipe. Canned bytes answer both
+    /// halves without a race, so the exchange runs to completion every time.
+    struct Canned {
+        body: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl AsyncRead for Canned {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let mut tmp = [0u8; 1024];
+            // Qualified: `AsyncReadExt` is in scope for this module and also
+            // matches a `Cursor`, so the bare method is ambiguous.
+            let read = std::io::Read::read(&mut self.body, &mut tmp)?;
+            if read > 0 {
+                buf.put_slice(&tmp[..read]);
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Canned {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Runs one real `exchange_to_file` against `response` and reports what
+    /// happened plus the bytes that reached disk.
+    async fn exchange_canned(
+        tag: &str,
+        response: Vec<u8>,
+    ) -> (Result<(u16, usize)>, std::path::PathBuf) {
+        let url = Url::parse("https://example.com/payload.bin").unwrap();
+        let opts = FetchOptions {
+            timeout: Duration::from_secs(5),
+            max_bytes: 1024 * 1024,
+        };
+        let out = tmp(tag);
+        let mut file = tokio::fs::File::create(&out).await.unwrap();
+        let stream = Canned {
+            body: std::io::Cursor::new(response),
+        };
+        let result = exchange_to_file(Box::pin(stream), &url, &opts, &mut file)
+            .await
+            .map(|(status, _headers, bytes)| (status, bytes));
+        drop(file);
+        (result, out)
+    }
+
+    /// Drives the real `exchange_to_file`: a head promising N bytes, fewer than
+    /// N delivered, then a clean EOF. This is the shape a dying Tor circuit
+    /// produces, and the case the unit tests above cannot reach.
+    #[tokio::test]
+    async fn a_truncated_stream_from_the_real_exchange_is_refused() {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec();
+        response.extend_from_slice(&[b'z'; 40]);
+        let (result, out) = exchange_canned("truncated-exchange", response).await;
+
+        let err = result.expect_err("a truncated body must not pass as a download");
+        let text = err.to_string();
+        assert!(text.contains("40 of the 100"), "got: {text}");
+        tokio::fs::remove_file(&out).await.ok();
+    }
+
+    /// The same exchange with a complete body must still succeed — the check has
+    /// to leave healthy downloads alone or it is worse than no check at all.
+    #[tokio::test]
+    async fn a_complete_stream_from_the_real_exchange_succeeds() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        let (result, out) = exchange_canned("complete-exchange", response).await;
+
+        let (status, bytes) = result.expect("a complete body must pass");
+        let landed = tokio::fs::read(&out).await.unwrap();
+        tokio::fs::remove_file(&out).await.ok();
+
+        assert_eq!(status, 200);
+        assert_eq!(bytes, 5);
+        assert_eq!(landed, b"hello");
     }
 }
 

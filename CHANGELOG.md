@@ -82,6 +82,29 @@ recorded where the behaviour lives — the module that implements it.
   explicit close must still win over the implicit rules. They pass against the
   current builder, so the rules were right and simply unverified.
 
+### Fixed
+
+- **A truncated download is an error, not a success.** `Content-Length` was never
+  compared against the bytes that landed, and EOF is not proof of a complete body:
+  a circuit that dies mid-transfer, or an exit that hangs up early, ends the stream
+  exactly the way a finished download does — `read` returns `0`. So a 40 KB file
+  that arrived as 7 KB was renamed into place, hashed and reported as complete,
+  with a valid SHA-256 of incomplete data. That is the worst shape a bug can take,
+  because nothing looks wrong until an archive refuses to unpack weeks later. Both
+  transports now verify the promise against the raw count — the buffered path in
+  `read_body`, before gunzipping, since `Content-Length` describes compressed bytes
+  there; the streamed path in `exchange_to_file`, which never buffers and so has
+  nothing downstream to check it. Chunked responses are exempt: their framing
+  carries its own terminator and RFC 9110 says to ignore `Content-Length` anyway.
+  So are 204/304/1xx, which carry no body by definition — a 304 echoes the length
+  of the entity it refers to, and reading that as a promise would have refused
+  every conditional request. An absent or unparseable header promises nothing, so
+  nothing is rejected over a header quirk. The failure is an untagged error and so
+  counts as `FailureKind::Path`: a short transfer is the network's fault, and it is
+  worth one more circuit. Pinned by eight tests, including two that drive the real
+  `exchange_to_file` over a canned stream — the truncated one was confirmed to fail
+  with the check removed, which is the only reason it is worth having.
+
 ### Notes
 
 - The DOM change alone altered no behaviour: `parse_html` returned
