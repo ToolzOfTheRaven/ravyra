@@ -91,7 +91,8 @@ crates/
                    SUMMARY_SECTIONS and the sticky list
     tokens.rs      TokenProfile and the estimation rules
     session.rs     SessionId, transcript invariants
-    turn.rs        turn rules: tool-call pairing, loop-guard vocabulary
+    turn.rs        turn rules: LoopGuard state machine, LoopObservation,
+                   LoopVerdict, escalation policy, MAX_TOOL_ROUNDS
     model.rs       model capability rules, incl. the loopback URL policy
     error.rs       DomainError — typed; `anyhow` never enters here
 
@@ -107,6 +108,8 @@ crates/
                    `DispatchToolExecutor`, so eight ports live in seven files
     tools/         tool implementations, `dispatch`, and `fanout`
     mcp/           MCP servers: config, client, manager, registry
+    loop_guard.rs  canonical tool-call observation for loop detection:
+                   volatile-arg normalization, exemptions, diagnostic labels
     llm.rs net.rs network.rs tokens.rs compaction.rs models.rs config.rs persona.rs
     settings.rs skills.rs prompt.rs plan.rs memory.rs notify.rs journal.rs
     session.rs context.rs update.rs
@@ -170,8 +173,9 @@ session.rs   Append-only JSONL transcripts scoped by working directory
 agent/mod.rs      WorkerCommand enum, run(): one-shot | TUI
 agent/worker.rs   The interactive worker: command handling, worker state
 agent/turn.rs     One turn: stream → parse → dispatch or finish, compaction gate
-agent/loop_guard  No-progress repetition detection; the round ceiling is
-                  `domain::turn::MAX_TOOL_ROUNDS`, not this
+agent/loop_guard  Thin bridge from the streaming worker to
+                  `infrastructure::loop_guard` + `domain::turn::LoopGuard`;
+                  the round ceiling is `domain::turn::MAX_TOOL_ROUNDS`
 agent/prompt.rs   init_session(): system message assembly
 agent/one_shot.rs Buffered single-message conversation
 agent/diff.rs     Old/new edit previews (neutral `EditPreview`)

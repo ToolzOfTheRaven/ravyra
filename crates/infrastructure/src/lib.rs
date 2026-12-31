@@ -12,6 +12,7 @@ pub mod config;
 pub mod context;
 pub mod journal;
 pub mod llm;
+pub mod loop_guard;
 pub mod mcp;
 pub mod memory;
 pub mod models;
