@@ -6,6 +6,8 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+## [0.3.7] — 2026-12-31
+
 ### Fixed
 
 - **The loop guard now behaves the same on both turn loops.** The `RunTurn`
@@ -22,6 +24,30 @@ All notable changes to ravyra. The format follows
   allocations**, keeping its bounded history limited to two `u64` fingerprints
   and a diagnostic label per observation. Cycle detection now computes the
   period and repeat count in one pass instead of allocating temporary slices.
+
+### Changed
+
+- **The system prompt's tool rules are rendered from real capability.** They named
+  `view_image` and the MCP namespace unconditionally, so a session with neither was
+  told to reach for tools it could not dispatch. They now come from
+  `ToolCapabilities`, passed in by the caller that owns `Config` and the registry -
+  the same reason `NetworkState` is a parameter, not discovered inside the builder.
+- **Code search is steered to `seek` by rule, not by schema.** The `seek` schema
+  already preferred itself over `grep`, but a schema description competes with
+  `TOOL_RULES` and loses to them every turn. Naming the preference as a rule is the
+  only route that changes behaviour, so the rules now say: find code with `seek`,
+  not bash + grep/rg/find.
+
+### Notes
+
+- The prompt no longer renders `- - NETWORK POLICY:`. `NetworkState::policy()`
+  already returns a leading dash and the template added another; the test counting
+  that string matched inside the broken line and passed green. The new test anchors
+  on the newline boundary so it cannot hide there again.
+- Prompt size now has a budget test. Nothing previously asserted it, so growth was
+  silent: 10,268 -> 8,580 characters by default, 9,155 worst case.
+- 1037 tests pass, 2 ignored; `fmt` clean; `clippy --all --all-targets
+  -D warnings` clean.
 
 ## [0.3.6] — 2026-12-30
 
@@ -896,6 +922,7 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.3.7]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.7
 [0.3.6]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.6
 [0.3.5]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.5
 [0.3.4]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.4
