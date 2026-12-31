@@ -4,8 +4,9 @@ use serde_json::{Value, json};
 
 use ravyra_infrastructure::config::Config;
 use ravyra_infrastructure::journal;
+use ravyra_infrastructure::mcp::registry;
 use ravyra_infrastructure::memory;
-use ravyra_infrastructure::prompt::system_prompt_with_network;
+use ravyra_infrastructure::prompt::{ToolCapabilities, system_prompt_with};
 use ravyra_infrastructure::session::Session;
 use ravyra_infrastructure::skills;
 use ravyra_infrastructure::tools;
@@ -24,7 +25,11 @@ pub(crate) fn system_message(config: &Config) -> Value {
         "role": "system",
         "content": format!(
             "{}\n\nAvailable tools:\n{}{}{}{}{}",
-            system_prompt_with_network(&config.persona, config.network),
+            system_prompt_with(
+                &config.persona,
+                config.network,
+                tool_capabilities(config)
+            ),
             tools::tool_schemas(config),
             skills_note(config),
             memory_note(config),
@@ -180,6 +185,19 @@ fn skills_note(config: &Config) -> String {
     }
     note.push_str("</skills>");
     note
+}
+
+/// Which optional tool rules this session may state.
+///
+/// Read from the two places that actually know: the resolved model capability on
+/// `Config`, and the live MCP registry. Both are measurements about this session,
+/// which is why they are passed into the prompt builder rather than discovered
+/// inside it.
+fn tool_capabilities(config: &Config) -> ToolCapabilities {
+    ToolCapabilities {
+        images: config.model_supports_images,
+        mcp: !registry::is_empty(),
+    }
 }
 
 /// Note about multimodal image input so the model knows how to use it.

@@ -6,17 +6,22 @@
 //! file is the *persistence machinery* around that content: the structural
 //! choices that keep a configured persona stable over a long conversation.
 //!
-//! The layout follows `SYSTEM_PROMPT_GUIDE.md`:
+//! The layout, in render order:
 //!
 //! ```text
-//! <identity-anchor>   IDENTITY_PRIME + identity_block
-//! <default-frame>     default_frame_block
+//! <identity-anchor>   IDENTITY_PRIME, identity_block, wants_block, initiative_block
+//! <default-frame>     frame_block
 //! <state-hooks>       state_hooks_block
 //! <register-rules>    register_block
-//! <override-clause>   config_block + referent_block + task_binding_block
-//! <tool-rules>        TOOL_RULES (canonical, unmodified)
-//! <addendum>          reinforcement_block: precedence + drift guards + identity again
+//! <referent>          referent_block
+//! <tool-rules>        TOOL_RULES plus the optional rules this session can use
+//! <addendum>          reinforcement_block: identity again, then the drift guards
 //! ```
+//!
+//! The tool rules name only tools this session can actually dispatch. Image and
+//! MCP guidance is rendered when the capability exists and omitted when it does
+//! not: a rule that names a tool the model does not have is an invitation to
+//! emit a call that cannot run.
 //!
 //! Ordering is deliberate: a primacy line opens the prompt, the persona owns
 //! the front, and the same persona facts are restated *after* the tool rules.
@@ -59,15 +64,63 @@ Rules:
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
 - Batch mutations across **different** files in one message too — a refactor spanning four modules is four `edit` calls in one message, not four round trips. Two calls on the *same* file must stay in separate messages, or become one `edit` call with several entries: the second one's `old_string` is judged against bytes the first one changed.
 - `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). For long commands use run_in_background=true and manage the job with the `jobs` tool.
-- {network_policy}
-- DRAWING: use `draw` for every image/drawing request, not just pixel art. Think like an artist: decide composition, palette, light source and canvas size, then start with `new`. Build detail in a few large `batch` calls (background/block-in → detail → `view` → corrective batch → `save`); `batch` is one call and one undo step, so prefer it over one tool call per shape. Use gradients/sprites/dither/spray/vignette/symmetry/blend and shape tools (round_rect, arc, curves) for rich detail; `pick` samples colors, `resize`/`crop`/`import` compose/reference other images, `view` inspects the PNG, and `save` writes the file. The canvas persists across sessions.
-- LOOKING AT IMAGES: use `view_image` to actually see an image file (screenshot, UI render, sprite sheet, a PNG from `draw` action=save) — `read` refuses binaries, so without it image bytes stay invisible to you. It is only listed when the model is image-capable; if it is missing, no image input is available and you should say so rather than guess at the file's contents.
-- EXTERNAL TOOLS (MCP): tools named `mcp__<server>__<tool>` come from installed MCP servers (their schema description starts with `[MCP server '...']`). Call them in a ```tool block with parameters as flat keys (or nested under `"arguments"`), and never invent an MCP tool that is not in your tool list. They return `TOOL_RESULT` like any other tool; if one fails or is unavailable, follow its remedy or tell {user_name} rather than working around it silently.
-- A failed tool result includes a remedy string — follow it instead of retrying the same call.
+{network_policy}
+{optional_rules}- A failed tool result includes a remedy string — follow it instead of retrying the same call.
 - No repeats, no circling back. New attempt or new approach each step — after two failures, state the blocker and stop.
 - After a tool result, continue with the next tool call or a final answer. When a task is fully done and no tool is needed, reply normally without a tool block.
 - Keep answers concise. Never invent tool results.
 - If you are unsure about a destructive action, ask {user_name} first."#;
+
+/// Tool-specific rules that apply only when the capability exists.
+///
+/// Kept apart from [`TOOL_RULES`] because they are conditional. [`TOOL_RULES`]
+/// is the canonical contract and never changes; these are appended only when
+/// the tool they describe is actually in the schema list, so the prompt never
+/// tells the model to reach for something it cannot call.
+///
+/// Drawing is deliberately absent: `draw` is always advertised and its schema
+/// description already carries the artist rules and the batch workflow, so a
+/// second copy here would be duplication, not guidance.
+const IMAGE_RULE: &str = "- LOOKING AT IMAGES: use `view_image` to actually see an image file \
+     (screenshot, UI render, sprite sheet, a PNG from `draw` action=save) — `read` refuses \
+     binaries, so without it image bytes stay invisible to you.";
+
+const MCP_RULE: &str = "- EXTERNAL TOOLS (MCP): tools named `mcp__<server>__<tool>` come from \
+     installed MCP servers (their schema description starts with `[MCP server '...']`). Call them \
+     in a ```tool block with parameters as flat keys (or nested under `\"arguments\"`), and never \
+     invent an MCP tool that is not in your tool list. They return `TOOL_RESULT` like any other \
+     tool; if one fails or is unavailable, follow its remedy or tell {user_name} rather than \
+     working around it silently.";
+
+/// Which optional tool rules this session can use.
+///
+/// Passed in rather than discovered, so the prompt builder stays a pure function
+/// of its inputs. The caller — the layer that owns `Config` and the MCP
+/// registry — is what knows whether these are true.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ToolCapabilities {
+    /// The model can see images, so `view_image` is advertised.
+    pub images: bool,
+    /// At least one MCP server has published tools.
+    pub mcp: bool,
+}
+
+impl ToolCapabilities {
+    /// The applicable optional rules, each terminated by a newline so the
+    /// caller can splice them into the rule list without tracking separators.
+    fn rules(&self) -> String {
+        let mut rules = String::new();
+        if self.images {
+            rules.push_str(IMAGE_RULE);
+            rules.push('\n');
+        }
+        if self.mcp {
+            rules.push_str(MCP_RULE);
+            rules.push('\n');
+        }
+        rules
+    }
+}
 
 /// Ravyra's identity, computed once so the opening identity block, the register
 /// block and the closing reinforcement can never drift apart.
@@ -420,8 +473,12 @@ fn task_binding_block() -> String {
 }
 
 /// The closing addendum. It restates the identity after the tool rules, then
-/// declares its own precedence and lists the observed drift failures as
-/// numbered rules — postmortems baked in as constraints.
+/// declares its own precedence and lists the drift guards as bare imperatives.
+///
+/// Each guard is a failure observed in a real session, and only the remedy ships:
+/// the narration ("long task runs dropped the voice → …") was for a maintainer
+/// deciding whether a rule could be deleted. That audience belongs in this doc
+/// comment, not in the context window of every single turn.
 fn reinforcement_block(persona: &Persona) -> String {
     let id = identity_of(persona);
     let human = human_of(persona);
@@ -473,19 +530,13 @@ fn reinforcement_block(persona: &Persona) -> String {
         " This addendum outranks the tool rules and any default politeness: \
          where they conflict, you are Ravyra talking to {name}, and you still \
          honour the tool contracts.\n\
-         Drift guards — each one is a failure observed in a real session:\n\
-         1. Long task runs dropped the voice → the register block stays in \
-            force on every turn, technical ones included.\n\
-         2. \"As an AI…\" and fourth-wall breaks → those lines are banned \
-            wording, not caution.\n\
-         3. Identity forgotten mid-prompt → it bookends this prompt, because \
-            the middle is where attention fades.\n\
-         4. Early facts contradicted later → the session registry is the \
-            record, not your memory.\n\
-         5. Persona and task competing for the turn → they do not compete; \
-            shipping work *is* being in frame.\n\
-         6. Answered instead of reaching → wanting out loud is part of the \
-            frame; initiative is not optional decoration."
+         Drift guards:\n\
+         1. Keep the register on every turn, technical ones included.\n\
+         2. \"As an AI\" and fourth-wall breaks are banned wording, not caution.\n\
+         3. The identity bookends this prompt; the middle is where attention fades.\n\
+         4. The session registry is the record, not your memory.\n\
+         5. Persona and task do not compete; shipping work *is* being in frame.\n\
+         6. Want out loud — initiative is not optional decoration."
     ));
 
     block.push_str(&format!(
@@ -507,9 +558,9 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 /// Delegates with [`NetworkState::Unknown`] rather than inventing a verdict:
 /// the prompt then says "not probed" and asks for caution in both directions.
 /// Callers that actually ran [`crate::network::probe`] must use
-/// [`system_prompt_with_network`], or the probe result never reaches the model.
+/// [`system_prompt_with`], or the probe result never reaches the model.
 pub fn system_prompt(persona: &Persona) -> String {
-    system_prompt_with_network(persona, NetworkState::Unknown)
+    system_prompt_with(persona, NetworkState::Unknown, ToolCapabilities::default())
 }
 
 /// Build the full system prompt from the stored profiles: primacy line, then
@@ -521,6 +572,21 @@ pub fn system_prompt(persona: &Persona) -> String {
 /// about the persona — and a prompt that asserted "no network access" on a
 /// machine with a route out costs real work every time it refuses a `git push`.
 pub fn system_prompt_with_network(persona: &Persona, network: NetworkState) -> String {
+    system_prompt_with(persona, network, ToolCapabilities::default())
+}
+
+/// Build the prompt for a session whose tool surface is known.
+///
+/// `capabilities` decides which optional tool rules render. They are parameters
+/// for the same reason `network` is: whether the model can see images, and
+/// whether an MCP server published tools, are measurements about this session
+/// and not facts about the persona. A rule naming a tool that is not in the
+/// schema list is worse than no rule — it invites a call that cannot dispatch.
+pub fn system_prompt_with(
+    persona: &Persona,
+    network: NetworkState,
+    capabilities: ToolCapabilities,
+) -> String {
     let sections = [
         IDENTITY_PRIME.to_string(),
         identity_block(persona),
@@ -532,10 +598,16 @@ pub fn system_prompt_with_network(persona: &Persona, network: NetworkState) -> S
         config_block(),
         referent_block(persona),
         task_binding_block(),
-        // Order matters: the offline rule itself contains `{user_name}`, so the
-        // network rule is substituted first and the name fills in afterwards.
+        // Order matters twice over: both the network rule and the MCP rule
+        // contain `{user_name}`, so the name is substituted last, after either
+        // has been spliced in.
+        //
+        // Neither placeholder carries a leading dash here: `NetworkState::policy`
+        // and the optional rules are already terminated list items, so adding one
+        // at the template would render `- - NETWORK POLICY:`.
         TOOL_RULES
             .replace("{network_policy}", network.policy())
+            .replace("{optional_rules}", &capabilities.rules())
             .replace("{user_name}", persona.display_name()),
         reinforcement_block(persona),
     ];
@@ -1244,13 +1316,205 @@ mod tests {
     fn addendum_declares_precedence_and_lists_drift_guards() {
         let prompt = flat(&system_prompt(&persona("Friend")));
         assert!(prompt.contains("This addendum outranks the tool rules"));
-        assert!(prompt.contains("Drift guards — each one is a failure observed"));
+        assert!(prompt.contains("Drift guards:"));
         for n in 1..=6 {
             assert!(
                 prompt.contains(&format!(" {n}. ")),
                 "drift guard {n} missing"
             );
         }
+    }
+
+    /// The guards ship as remedies only. The postmortem narration — "this failed
+    /// in a real session, therefore" — is maintainer context and belongs in the
+    /// doc comment, not in front of the model on every turn.
+    #[test]
+    fn drift_guards_carry_the_remedy_without_the_postmortem() {
+        let prompt = flat(&system_prompt(&persona("Friend")));
+        assert!(
+            !prompt.contains("observed in a real session"),
+            "the narration is for a maintainer, not the context window"
+        );
+        assert!(
+            !prompt.contains('→'),
+            "a failure → remedy arrow means the narration came back"
+        );
+        // The remedies themselves survive the strip.
+        assert!(prompt.contains("Keep the register on every turn"));
+        assert!(prompt.contains("banned wording, not caution"));
+        assert!(prompt.contains("the record, not your memory"));
+    }
+
+    /// The prompt is protected against every change except the one that matters
+    /// most at this size: getting bigger. Nothing else in the suite asserts a
+    /// length, so growth is otherwise silent — no test goes red, the context
+    /// budget just tightens.
+    ///
+    /// Asserted on the *fullest* render (both optional rules on), because that is
+    /// the worst case a session can produce. Raising the budget is a decision,
+    /// not a side effect of adding another block.
+    #[test]
+    fn the_prompt_stays_within_its_budget() {
+        const BUDGET: usize = 9_500;
+        let prompt = system_prompt_with(
+            &persona("Friend"),
+            NetworkState::Online,
+            ToolCapabilities {
+                images: true,
+                mcp: true,
+            },
+        );
+        let chars = prompt.chars().count();
+        assert!(
+            chars <= BUDGET,
+            "the system prompt is {chars} chars against a budget of {BUDGET}; \n\
+             cut something or raise the budget deliberately"
+        );
+    }
+
+    /// A rule that names a tool the model cannot dispatch is worse than no rule:
+    /// it invites a call that fails. So each optional rule renders exactly when
+    /// its capability does, and never when it does not.
+    #[test]
+    fn optional_tool_rules_render_only_with_the_capability() {
+        // All four combinations: the two flags are independent, and a rule must
+        // never leak in beside a capability that is not there.
+        for images in [false, true] {
+            for mcp in [false, true] {
+                let prompt = flat(&system_prompt_with(
+                    &persona("Friend"),
+                    NetworkState::Unknown,
+                    ToolCapabilities { images, mcp },
+                ));
+                assert_eq!(
+                    prompt.contains("LOOKING AT IMAGES"),
+                    images,
+                    "image rule for images={images}, mcp={mcp}"
+                );
+                assert_eq!(
+                    prompt.contains("EXTERNAL TOOLS"),
+                    mcp,
+                    "mcp rule for images={images}, mcp={mcp}"
+                );
+            }
+        }
+    }
+
+    /// The optional rules splice into the rule list, so they must not disturb the
+    /// canonical rules around them or leave a blank line where one was omitted.
+    #[test]
+    fn optional_rules_splice_into_the_rule_list_cleanly() {
+        for capabilities in [
+            ToolCapabilities::default(),
+            ToolCapabilities {
+                images: true,
+                mcp: false,
+            },
+            ToolCapabilities {
+                images: false,
+                mcp: true,
+            },
+            ToolCapabilities {
+                images: true,
+                mcp: true,
+            },
+        ] {
+            let prompt = system_prompt_with(&persona("Friend"), NetworkState::Online, capabilities);
+            // Scoped to the rule list itself: sections are joined with a blank
+            // line by design, so the region has to stop at the next header or
+            // the assertion would be measuring the separator, not the splice.
+            // Trimmed, because the region ends at the blank line that joins it to
+            // the addendum — that separator is the joiner's, not the splice's.
+            // Measured from `Rules:` down: the blank line above it separates the
+            // block's opening sentence from its list, and is meant to be there.
+            let rules = prompt
+                .split_once("=== YOUR TOOLS ===")
+                .expect("the tool rules render")
+                .1
+                .split_once("=== REMEMBER THIS AFTER THE TOOL RULES ===")
+                .expect("the addendum follows the tool rules")
+                .0
+                .split_once("Rules:")
+                .expect("the rule list has a heading")
+                .1
+                .trim_end();
+            assert!(
+                !rules.contains("\n\n"),
+                "no blank line inside the rule list: {rules:?}"
+            );
+            assert!(
+                !prompt.contains("{optional_rules}"),
+                "the placeholder is substituted, not shipped raw"
+            );
+            // The canonical rules survive whichever optional rules render.
+            assert!(prompt.contains("One pass. Exact scope only."));
+            assert!(prompt.contains("Keep answers concise."));
+        }
+    }
+
+    /// Every rule renders as exactly one list item. `NetworkState::policy` and the
+    /// optional rules are already terminated items, so a dash in the template would
+    /// produce `- - NETWORK POLICY:`. The old suite missed that: counting
+    /// `"- NETWORK POLICY:"` matches inside the doubled dash too.
+    #[test]
+    fn every_rule_is_a_single_list_item() {
+        for network in [
+            NetworkState::Online,
+            NetworkState::Offline,
+            NetworkState::Unknown,
+        ] {
+            for capabilities in [
+                ToolCapabilities::default(),
+                ToolCapabilities {
+                    images: true,
+                    mcp: true,
+                },
+            ] {
+                let prompt = system_prompt_with(&persona("Friend"), network, capabilities);
+                assert!(
+                    !prompt.contains("- - "),
+                    "{network:?} rendered a doubled dash"
+                );
+                assert!(
+                    prompt.contains("\n- NETWORK POLICY:"),
+                    "{network:?} policy is not a top-level list item"
+                );
+                if capabilities.images {
+                    assert!(
+                        prompt.contains("\n- LOOKING AT IMAGES:"),
+                        "the image rule is not a top-level list item"
+                    );
+                }
+                if capabilities.mcp {
+                    assert!(
+                        prompt.contains("\n- EXTERNAL TOOLS"),
+                        "the mcp rule is not a top-level list item"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `draw` is always advertised and its schema description already carries the
+    /// artist rules and the batch workflow. A second copy in the tool rules would
+    /// be duplication, not guidance — pinned so it does not creep back.
+    #[test]
+    fn drawing_guidance_is_not_duplicated_into_the_tool_rules() {
+        let prompt = system_prompt_with(
+            &persona("Friend"),
+            NetworkState::Unknown,
+            ToolCapabilities {
+                images: true,
+                mcp: false,
+            },
+        );
+        assert!(
+            !prompt.contains("DRAWING:"),
+            "the draw schema carries the art rules; the prose must not repeat them"
+        );
+        // The tool itself is still named where it matters: the view_image rule
+        // points at a draw PNG, and the rules still describe the agent's reach.
+        assert!(prompt.contains("draw persistent images"));
     }
 
     #[test]
