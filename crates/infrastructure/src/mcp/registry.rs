@@ -35,6 +35,17 @@ pub fn contains(name: &str) -> bool {
         .any(|tool| tool.name == name)
 }
 
+/// True when no MCP server has published tools.
+///
+/// The prompt uses this to decide whether the MCP rule may render: naming a
+/// tool namespace with nothing behind it invites a call that cannot dispatch.
+pub fn is_empty() -> bool {
+    registry()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+}
+
 /// All currently published MCP tool names, for unknown-tool remedies.
 pub fn names() -> Vec<String> {
     registry()
