@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::config::Config;
+use crate::loop_guard;
 use crate::tools::{self, ToolContext};
 
 use super::message_codec::image_header;
@@ -85,8 +86,8 @@ impl ToolExecutor for DispatchToolExecutor {
         })
     }
 
-    fn is_repetition_exempt(&self, call: &ToolCall) -> bool {
-        repetition_exempt(call.as_str())
+    fn observe(&self, call: &ToolCall) -> ravyra_domain::turn::LoopObservation {
+        loop_guard::observe_call_json(call.as_str())
     }
 }
 
@@ -120,21 +121,6 @@ fn tool_result(mut value: Value) -> ToolResult {
     ToolResult {
         json: value.to_string(),
         image,
-    }
-}
-
-/// Mirrors the API-layer loop guard's exemption list (`loop_guard_exempt`):
-/// `jobs` polling and the canvas `view` action are *supposed* to repeat, so
-/// the loop guard must ignore them. An unparseable call is never exempt —
-/// failing closed keeps the guard strict where it matters.
-fn repetition_exempt(call_json: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(call_json) else {
-        return false;
-    };
-    match value["tool"].as_str() {
-        Some("jobs") => true,
-        Some("draw") => value["action"].as_str() == Some("view"),
-        _ => false,
     }
 }
 
@@ -182,16 +168,59 @@ mod tests {
         (config, dir)
     }
 
+    /// `RunTurn` classifies calls through `ToolExecutor::observe`. Feed that
+    /// port into the domain guard to prove the two loops catch the same stalls:
+    /// `jobs list` spam and reads widened with a growing `limit`.
     #[test]
-    fn polling_and_canvas_view_are_exempt_everything_else_is_not() {
-        assert!(repetition_exempt(
-            r#"{"tool":"jobs","action":"poll","id":"1"}"#
-        ));
-        assert!(repetition_exempt(r#"{"tool":"draw","action":"view"}"#));
-        assert!(!repetition_exempt(r#"{"tool":"draw","action":"draw"}"#));
-        assert!(!repetition_exempt(r#"{"tool":"read","file_path":"a.rs"}"#));
+    fn executor_observe_drives_the_domain_guard_on_both_stall_shapes() {
+        use ravyra_domain::turn::{LoopGuard, LoopVerdict};
+
+        let (config, dir) = temp_config();
+        let executor = DispatchToolExecutor::new(config);
+        let result_fingerprint = 42u64;
+
+        let mut guard = LoopGuard::default();
+        let list = ToolCall(r#"{"tool":"jobs","action":"list"}"#.to_string());
+        let mut stopped = false;
+        for _ in 0..8 {
+            if matches!(
+                guard.observe(&executor.observe(&list), result_fingerprint),
+                LoopVerdict::Stop(_)
+            ) {
+                stopped = true;
+            }
+        }
+        assert!(stopped, "an unchanged jobs list must trip the guard");
+        assert!(
+            executor
+                .observe(&ToolCall(
+                    r#"{"tool":"jobs","action":"poll","id":"1"}"#.to_string()
+                ))
+                .exempt,
+            "jobs poll stays exempt"
+        );
+
+        let mut guard = LoopGuard::default();
+        let mut warned = false;
+        for limit in [40, 80, 120, 160] {
+            let call = ToolCall(format!(
+                r#"{{"tool":"read","file_path":"src/main.rs","limit":{limit}}}"#
+            ));
+            if matches!(
+                guard.observe(&executor.observe(&call), result_fingerprint),
+                LoopVerdict::Warn(_)
+            ) {
+                warned = true;
+            }
+        }
+        assert!(
+            warned,
+            "widening the same read must not reset the run counter"
+        );
+
         // Fail closed: garbage is not exempt.
-        assert!(!repetition_exempt("not json"));
+        assert!(!executor.observe(&ToolCall("not json".to_string())).exempt);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

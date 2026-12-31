@@ -231,6 +231,10 @@ working directory get no preview rather than an unconfined read.
   about to run is refused instead of executing after the interrupt.
 - Guardrails are enforced by the harness, not by the model: read-before-write, match
   uniqueness, and paths confined to the working directory all fail *closed*.
+- Repetition is checked on every completed tool call in both modes: identical calls
+  with unchanged results (or short repeating cycles of them) earn a warning, then
+  stop the turn when they persist. Job polling and repeated canvas views are exempt;
+  widening a read's `limit` or `offset` does not reset the count.
 
 What that does **not** buy you is listed in the
 [disclaimer](../DISCLAIMER.md).

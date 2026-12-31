@@ -113,7 +113,7 @@ What you do get:
 
 - Your AI server has to be on your own machine (`127.0.0.1`). Anything else is refused.
 - Nothing is uploaded anywhere. No telemetry, no account to phone home to.
-- She reads before she writes, and `Esc` stops her for real.
+- She reads before she writes, `Esc` stops her for real, and if she gets stuck repeating the same call she stops instead of spinning forever.
 
 Read the [disclaimer](DISCLAIMER.md) before you point her at something you care about, and keep her in a git repo you can roll back.
 

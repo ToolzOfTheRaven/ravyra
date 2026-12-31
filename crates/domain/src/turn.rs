@@ -23,23 +23,36 @@ pub enum LoopVerdict {
     Stop(String),
 }
 
-/// One recorded tool call, kept whole so its label never has to be re-derived.
+/// The loop-guard view of one tool call.
 ///
-/// The label travels *with* the entry instead of being parsed back out of the
-/// signature afterwards. Re-deriving it is how the api fork ended up labelling
-/// every cycle warning `"?"`: a stored signature is call JSON followed by a
-/// result hash, and that whole string never parses as JSON. Storing the label
-/// also keeps JSON out of this `no_std` module entirely.
+/// Adapters own the JSON/tool semantics (normalizing volatile args, choosing a
+/// label, deciding exemption); the domain owns the state machine. Carrying the
+/// observation as one value keeps those concerns separated and prevents the two
+/// call sites from drifting.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Recorded {
-    call: String,
-    fingerprint: u64,
-    label: String,
+pub struct LoopObservation {
+    /// Normalized identity of the call; volatile paging args are removed by the
+    /// adapter so a widened re-issue compares equal to the original.
+    pub signature: String,
+    /// Short human-readable name of the call, used in diagnostics.
+    pub label: String,
+    /// True when repeating this call with an unchanged result is expected
+    /// behavior (e.g. job polling), so the guard ignores it.
+    pub exempt: bool,
 }
 
-/// Two entries are the same observation when the call and its result match.
-fn same_observation(a: &Recorded, b: &Recorded) -> bool {
-    a.call == b.call && a.fingerprint == b.fingerprint
+/// One recorded tool call.
+///
+/// Both the normalized signature and the result are stored as 64-bit FNV-1a
+/// fingerprints, so the bounded history holds integers instead of unbounded
+/// tool JSON. The label travels with the entry so cycle diagnostics name the
+/// calls without parsing a fingerprint back into JSON (which is what made the
+/// old api fork label every cycle `"?"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Recorded {
+    call: u64,
+    result: u64,
+    label: String,
 }
 
 /// Guard against a model stuck repeating the same tool call pattern.
@@ -57,13 +70,27 @@ impl LoopGuard {
     pub const CYCLE_REPEATS: usize = 3;
     /// Entries kept for repetition analysis.
     ///
-    /// Derived, not chosen: `cycle_repeats` can only count a repeat once the
-    /// window holds `(repeats + 1) * period`, so a 12-entry window capped
-    /// period 4 at exactly `CYCLE_REPEATS` — one short of the `CYCLE_REPEATS + 1`
-    /// that `Stop` demands. Sizing the window from the widest period it must
-    /// serve keeps that invariant true when either number changes.
+    /// Derived, not chosen: `stop` on a cycle of `period` calls needs
+    /// `(CYCLE_REPEATS + 1) * period` observations to *see* that fourth repeat,
+    /// so the window must hold that many for the widest period. That invariant
+    /// is what lets a persisting 4-call cycle escalate to `Stop` instead of
+    /// warning forever.
     pub const WINDOW: usize =
         (Self::CYCLE_REPEATS + 1) * Self::CYCLE_PERIODS[Self::CYCLE_PERIODS.len() - 1];
+
+    /// Record one completed tool call and return a verdict.
+    pub fn observe(
+        &mut self,
+        observation: &LoopObservation,
+        result_fingerprint: u64,
+    ) -> LoopVerdict {
+        self.check(
+            &observation.signature,
+            result_fingerprint,
+            &observation.label,
+            observation.exempt,
+        )
+    }
 
     /// Record one completed tool call and return a verdict.
     ///
@@ -82,8 +109,8 @@ impl LoopGuard {
             return LoopVerdict::Ok;
         }
         self.recent.push_back(Recorded {
-            call: call_signature.to_string(),
-            fingerprint: result_fingerprint,
+            call: fingerprint(call_signature.as_bytes()),
+            result: result_fingerprint,
             label: label.to_string(),
         });
         while self.recent.len() > Self::WINDOW {
@@ -106,26 +133,28 @@ impl LoopGuard {
             ));
         }
 
-        if let Some(period) = self.repeating_cycle_period() {
-            let repeats = self.cycle_repeats(period);
-            if repeats >= Self::CYCLE_REPEATS {
-                let names = self.cycle_label(period);
-                if repeats > Self::CYCLE_REPEATS {
-                    return LoopVerdict::Stop(format!(
-                        "model loop protection: detected a repeating {period}-call cycle ({names}) \
-                         with unchanged results, repeated {repeats} times. Stopping to avoid an infinite \
-                         loop. Try a different approach or report what is blocking progress."
-                    ));
-                }
-                return LoopVerdict::Warn(format!(
-                    "SYSTEM_NOTE: Model loop protection: detected a repeating {period}-call cycle ({names}) \
-                     with unchanged results, repeated {repeats} times. Do not keep repeating this pattern. \
-                     Change your approach, or answer the user with what is blocking you."
+        if let Some((period, repeats)) = self.repeating_cycle() {
+            let names = self.cycle_label(period);
+            if repeats > Self::CYCLE_REPEATS {
+                return LoopVerdict::Stop(format!(
+                    "model loop protection: detected a repeating {period}-call cycle ({names}) \
+                     with unchanged results, repeated {repeats} times. Stopping to avoid an infinite \
+                     loop. Try a different approach or report what is blocking progress."
                 ));
             }
+            return LoopVerdict::Warn(format!(
+                "SYSTEM_NOTE: Model loop protection: detected a repeating {period}-call cycle ({names}) \
+                 with unchanged results, repeated {repeats} times. Do not keep repeating this pattern. \
+                 Change your approach, or answer the user with what is blocking you."
+            ));
         }
 
         LoopVerdict::Ok
+    }
+
+    /// Entry `offset` positions back from the newest observation.
+    fn entry_from_back(&self, offset: usize) -> &Recorded {
+        &self.recent[self.recent.len() - 1 - offset]
     }
 
     /// Length of the trailing run of identical observations.
@@ -133,84 +162,65 @@ impl LoopGuard {
         let Some(last) = self.recent.back() else {
             return 0;
         };
-        let mut n = 0usize;
-        for entry in self.recent.iter().rev() {
-            if same_observation(entry, last) {
-                n += 1;
-            } else {
-                break;
-            }
-        }
-        n
+        self.recent
+            .iter()
+            .rev()
+            .take_while(|entry| same_observation(entry, last))
+            .count()
     }
 
-    fn repeating_cycle_period(&self) -> Option<usize> {
+    /// The shortest alternating cycle repeating at least [`Self::CYCLE_REPEATS`]
+    /// times at the tail, as `(period, repeats)`.
+    fn repeating_cycle(&self) -> Option<(usize, usize)> {
         for period in Self::CYCLE_PERIODS {
-            let needed = period * Self::CYCLE_REPEATS;
-            if self.recent.len() < needed {
-                continue;
+            let repeats = self.repeats_of_period(period);
+            if repeats >= Self::CYCLE_REPEATS && !self.constant_period(period) {
+                return Some((period, repeats));
             }
-            let tail: Vec<&Recorded> = self.recent.iter().rev().take(needed).collect();
-            let mut ok = true;
-            for i in 0..(needed - period) {
-                if !same_observation(tail[i], tail[i + period]) {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            // A constant run is handled by trailing_run_len; require actual
-            // alternation here so the two detectors don't overlap.
-            if tail
-                .iter()
-                .take(period)
-                .all(|e| same_observation(e, tail[0]))
-            {
-                continue;
-            }
-            return Some(period);
         }
         None
     }
 
-    fn cycle_repeats(&self, period: usize) -> usize {
+    /// Number of consecutive repeats of a `period`-long block at the tail.
+    fn repeats_of_period(&self, period: usize) -> usize {
         if self.recent.len() < period {
             return 0;
         }
-        let tail: Vec<&Recorded> = self.recent.iter().rev().collect();
         let mut repeats = 1usize;
-        while tail.len() >= (repeats + 1) * period {
-            let mut same = true;
-            for i in 0..period {
-                if !same_observation(tail[repeats * period + i], tail[i]) {
-                    same = false;
-                    break;
-                }
-            }
-            if same {
-                repeats += 1;
-            } else {
+        while self.recent.len() >= (repeats + 1) * period {
+            let matches = (0..period).all(|i| {
+                same_observation(
+                    self.entry_from_back(repeats * period + i),
+                    self.entry_from_back(i),
+                )
+            });
+            if !matches {
                 break;
             }
+            repeats += 1;
         }
         repeats
     }
 
+    /// True when the newest `period` observations are all identical, in which
+    /// case the run detector owns the shape and the cycle detector stays quiet.
+    fn constant_period(&self, period: usize) -> bool {
+        (1..period).all(|i| same_observation(self.entry_from_back(0), self.entry_from_back(i)))
+    }
+
     /// The labels of the last `period` entries, joined in order.
-    ///
-    /// Reads the stored label rather than parsing a signature back apart, so the
-    /// caller decides how readable it is and this module stays free of JSON.
     fn cycle_label(&self, period: usize) -> String {
-        let start = self.recent.len().saturating_sub(period);
-        self.recent
-            .iter()
-            .skip(start)
-            .map(|entry| entry.label.as_str())
+        (0..period)
+            .rev()
+            .map(|offset| self.entry_from_back(offset).label.as_str())
             .collect::<Vec<_>>()
             .join(" -> ")
     }
+}
+
+/// Two entries are the same observation when the call and its result match.
+fn same_observation(a: &Recorded, b: &Recorded) -> bool {
+    a.call == b.call && a.result == b.result
 }
 
 /// Heuristic: model produced a visible reply after tool work, but it reads like
@@ -527,6 +537,38 @@ mod tests {
             "cycle warning should name the stored labels, got: {msg}"
         );
         assert!(!msg.contains('"'), "labels must not be raw JSON: {msg}");
+    }
+
+    #[test]
+    fn observation_carries_signature_label_and_exemption() {
+        let mut guard = LoopGuard::default();
+        let call = LoopObservation {
+            signature: "{\"tool\":\"read\",\"file_path\":\"a.rs\"}".into(),
+            label: "read a.rs".into(),
+            exempt: false,
+        };
+        let poll = LoopObservation {
+            signature: call.signature.clone(),
+            label: "jobs poll".into(),
+            exempt: true,
+        };
+        // Exempt calls leave no trace, even with an identical signature.
+        for _ in 0..8 {
+            assert_eq!(guard.observe(&poll, 42), LoopVerdict::Ok);
+        }
+        for _ in 0..3 {
+            assert_eq!(guard.observe(&call, 42), LoopVerdict::Ok);
+        }
+        match guard.observe(&call, 42) {
+            LoopVerdict::Warn(msg) => {
+                assert!(msg.contains("read a.rs"));
+                assert!(
+                    !msg.contains('{'),
+                    "diagnostics must use the label, not JSON: {msg}"
+                );
+            }
+            other => panic!("expected Warn, got {other:?}"),
+        }
     }
 
     #[test]

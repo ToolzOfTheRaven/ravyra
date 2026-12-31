@@ -193,10 +193,18 @@ pub trait ToolExecutor: Send + Sync {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<ToolResult, DomainError>>;
 
-    /// True when repeating this exact call is the intended behavior (e.g. job
-    /// polling or opening the same canvas view), so the loop guard ignores it.
-    fn is_repetition_exempt(&self, _call: &ToolCall) -> bool {
-        false
+    /// Classify a tool call for loop detection.
+    ///
+    /// The default is conservative (no exemption, the raw call as signature and
+    /// label) so an adapter that does not know a tool's semantics still gets a
+    /// working guard. Adapters should override to normalize volatile arguments
+    /// and to mark intentionally-repeatable calls exempt.
+    fn observe(&self, call: &ToolCall) -> crate::turn::LoopObservation {
+        crate::turn::LoopObservation {
+            signature: call.as_str().into(),
+            label: call.as_str().chars().take(80).collect(),
+            exempt: false,
+        }
     }
 }
 

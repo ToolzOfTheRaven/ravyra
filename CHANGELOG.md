@@ -4,6 +4,25 @@ All notable changes to ravyra. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **The loop guard now behaves the same on both turn loops.** The `RunTurn`
+  use case used a different tool-call classification than the interactive
+  worker: `DispatchToolExecutor` exempted *every* `jobs` action (so a model
+  spamming `jobs list` with an unchanged result could never trip the guard),
+  and `RunTurn` passed raw call JSON as the signature (so widening a `read`
+  with a growing `limit` reset the repetition counter forever). Canonical
+  classification now lives in one place, `infrastructure::loop_guard`, reached
+  through `domain::ports::ToolExecutor::observe` by `RunTurn` and directly by
+  the api worker. Only `jobs poll` and `draw view` are exempt; paging/limit
+  arguments are normalized away before comparison.
+- **The domain guard stores hashed call signatures and avoids per-check
+  allocations**, keeping its bounded history limited to two `u64` fingerprints
+  and a diagnostic label per observation. Cycle detection now computes the
+  period and repeat count in one pass instead of allocating temporary slices.
+
 ## [0.3.6] — 2026-12-30
 
 The release that stopped guessing about the machine. Ravyra asserted it had no

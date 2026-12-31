@@ -1,24 +1,19 @@
 //! No-progress repetition detection: the loop-guard adapter.
 //!
-//! The rules live in [`ravyra_domain::turn`]. This module only reduces a
-//! `serde_json::Value` tool call and result to the four things the domain needs
-//! — a call signature, a result fingerprint, a human label and an exemption flag
-//! — and delegates. The domain is `#![no_std]` with no JSON, so the reduction is
-//! the only part that belongs here.
+//! The rules live in [`ravyra_domain::turn`], and the reduction from a tool
+//! call's JSON shape to a [`ravyra_domain::turn::LoopObservation`] lives in
+//! [`ravyra_infrastructure::loop_guard`]. This module is the thin bridge for the
+//! interactive worker, so its classification is identical to the `RunTurn` use
+//! case's — one implementation of the tool semantics, one state machine.
 //!
-//! This used to be a second copy of the whole state machine. Two copies of a
-//! safety-critical detector drift: the domain copy re-derived cycle labels by
-//! parsing stored signatures back apart, which never parses (the trailing result
-//! hash is not JSON), so every cycle warning read `"?"` while the api copy
-//! labelled correctly. One implementation, one set of numbers.
-//!
-//! The nudge budgets are re-exported rather than redefined. The worker spends
+//! The nudge budgets are re-exported rather than redefined: the worker spends
 //! them by pushing the rejected block back into the session — an adapter
 //! concern — but the numbers themselves are a single definition.
 
 use serde_json::Value;
 
 use ravyra_domain::turn::{LoopGuard as DomainLoopGuard, fingerprint};
+use ravyra_infrastructure::loop_guard;
 
 pub(crate) use ravyra_domain::turn::{
     LoopVerdict, MAX_MID_TASK_NUDGES, MAX_TOOL_ROUNDS, MAX_UNPARSABLE_TOOL_BLOCKS,
@@ -40,69 +35,13 @@ impl LoopGuard {
     /// Record one completed tool call and return a verdict about whether the
     /// model is looping. Calls whose results change are progress, not a loop.
     pub(crate) fn check(&mut self, call: &Value, result: &Value) -> LoopVerdict {
-        self.inner.check(
-            &tool_call_signature(call),
-            tool_result_signature(result),
-            &short_call_label(call),
-            loop_guard_exempt(call),
-        )
+        self.inner
+            .observe(&loop_guard::observe(call), tool_result_signature(result))
     }
-}
-
-/// Calls where repetition is the intended behavior, not a loop: polling a
-/// background job or re-viewing a canvas after an edit can legitimately
-/// return the same result several times while the world outside the tool
-/// changes.
-fn loop_guard_exempt(call: &Value) -> bool {
-    match call["tool"].as_str() {
-        // Only `poll`. That is the one call whose result genuinely changes as
-        // the job outside the tool finishes. `jobs list` spammed with an
-        // unchanged result is a stuck poll under another name, and exempting
-        // every action made that shape uncatchable.
-        Some("jobs") => call["action"].as_str() == Some("poll"),
-        Some("draw") => call["action"].as_str() == Some("view"),
-        _ => false,
-    }
-}
-
-/// Argument keys that tune *how much* of a target you look at without changing
-/// which target it is.
-///
-/// `read` with `limit: 200` after `read` with `limit: 40` is one observation
-/// widened, not new work: the model did not go look anywhere else, it asked for
-/// more of the same place. Counting the widening as a fresh call let a
-/// page-by-page stall restart the run counter forever.
-const VOLATILE_ARG_KEYS: [&str; 6] = [
-    "limit",
-    "max_hits",
-    "max_bytes",
-    "char_offset",
-    "context",
-    "offset",
-];
-
-/// Stable signature for a tool call, used by loop detection.
-///
-/// Volatile keys are dropped first, so a call and its widened re-issue collapse
-/// to one observation. Everything else stays byte-exact: a different path, a
-/// different command or a different query is still a different observation, and
-/// collapsing those would flag legitimate work.
-pub(crate) fn tool_call_signature(call: &Value) -> String {
-    let mut normalized = call.clone();
-    if let Some(object) = normalized.as_object_mut() {
-        for key in VOLATILE_ARG_KEYS {
-            object.remove(key);
-        }
-    }
-    serde_json::to_string(&normalized).unwrap_or_else(|_| format!("{call:?}"))
 }
 
 /// Stable fingerprint of a tool result. Hashed so a large image payload
 /// never gets copied into the guard's history.
-///
-/// Uses the domain's FNV-1a rather than `DefaultHasher`: the domain documents
-/// why a seeded hasher is the wrong tool for a value that has to compare equal
-/// across processes, and two hashes for one concept is its own small fork.
 fn tool_result_signature(result: &Value) -> u64 {
     fingerprint(
         serde_json::to_string(result)
@@ -111,33 +50,10 @@ fn tool_result_signature(result: &Value) -> u64 {
     )
 }
 
-/// Short human label for a tool call (tool name + key arg) for diagnostics.
-fn short_call_label(call: &Value) -> String {
-    let tool = call["tool"].as_str().unwrap_or("?");
-    let arg = [
-        "file_path",
-        "path",
-        "command",
-        "query",
-        "url",
-        "action",
-        "name",
-    ]
-    .iter()
-    .find_map(|k| call.get(*k).and_then(Value::as_str))
-    .unwrap_or("");
-    if arg.is_empty() {
-        tool.to_string()
-    } else {
-        let arg = if arg.chars().count() > 80 {
-            let mut s: String = arg.chars().take(80).collect();
-            s.push('…');
-            s
-        } else {
-            arg.to_string()
-        };
-        format!("{tool} {arg}")
-    }
+/// Stable signature for a tool call, used by loop detection.
+#[cfg(test)]
+fn tool_call_signature(call: &Value) -> String {
+    loop_guard::observe(call).signature
 }
 
 #[cfg(test)]

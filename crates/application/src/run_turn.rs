@@ -373,12 +373,8 @@ impl RunTurn {
                 )
                 .await?;
                 let mut result = self.tools.execute(&call, cancel.clone()).await?;
-                let verdict = guard.check(
-                    call.as_str(),
-                    fingerprint(result.json.as_bytes()),
-                    &call_label(&call),
-                    self.tools.is_repetition_exempt(&call),
-                );
+                let observation = self.tools.observe(&call);
+                let verdict = guard.observe(&observation, fingerprint(result.json.as_bytes()));
                 self.append(
                     &id,
                     &mut messages,
@@ -543,36 +539,6 @@ fn tool_result_message(json: String, image: Option<ImageRef>, image_capable: boo
     }
 }
 
-/// Short diagnostic label for a canonical tool-call JSON string, without
-/// parsing JSON in the application layer.
-fn call_label(call: &ravyra_domain::message::ToolCall) -> String {
-    let text = call.as_str();
-    let mut label = String::new();
-    for key in [
-        "file_path",
-        "path",
-        "command",
-        "query",
-        "url",
-        "action",
-        "name",
-    ] {
-        let needle = format!("\"{key}\":\"");
-        if let Some(pos) = text.find(&needle) {
-            let rest = &text[pos + needle.len()..];
-            if let Some(end) = rest.find('"') {
-                label = rest[..end].chars().take(60).collect();
-                break;
-            }
-        }
-    }
-    if label.is_empty() {
-        text.chars().take(80).collect()
-    } else {
-        label
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,7 +695,40 @@ mod tests {
 
     struct FixedTools {
         result: String,
-        exempt: bool,
+        /// `None` observes each call by its own text (varied calls); `Some`
+        /// collapses every call to one observation (loop tests).
+        fixed: Option<ravyra_domain::turn::LoopObservation>,
+    }
+
+    impl FixedTools {
+        fn varied(result: &str) -> Self {
+            Self {
+                result: result.to_string(),
+                fixed: None,
+            }
+        }
+
+        fn repeating(result: &str) -> Self {
+            Self {
+                result: result.to_string(),
+                fixed: Some(ravyra_domain::turn::LoopObservation {
+                    signature: "call".to_string(),
+                    label: "read main.rs".to_string(),
+                    exempt: false,
+                }),
+            }
+        }
+
+        fn exempt(result: &str) -> Self {
+            Self {
+                result: result.to_string(),
+                fixed: Some(ravyra_domain::turn::LoopObservation {
+                    signature: "call".to_string(),
+                    label: "jobs poll".to_string(),
+                    exempt: true,
+                }),
+            }
+        }
     }
 
     impl ToolExecutor for FixedTools {
@@ -745,8 +744,17 @@ mod tests {
                 })
             })
         }
-        fn is_repetition_exempt(&self, _call: &ravyra_domain::message::ToolCall) -> bool {
-            self.exempt
+        fn observe(
+            &self,
+            call: &ravyra_domain::message::ToolCall,
+        ) -> ravyra_domain::turn::LoopObservation {
+            self.fixed
+                .clone()
+                .unwrap_or_else(|| ravyra_domain::turn::LoopObservation {
+                    signature: call.as_str().to_string(),
+                    label: call.as_str().chars().take(80).collect(),
+                    exempt: false,
+                })
         }
     }
 
@@ -875,10 +883,7 @@ mod tests {
             sessions,
             codec,
             gateway: gateway.clone(),
-            tools: Arc::new(FixedTools {
-                result: "{}".to_string(),
-                exempt: false,
-            }),
+            tools: Arc::new(FixedTools::repeating("{}")),
             compaction: Compaction::on(CompactionPolicy::for_window(32_768).unwrap(), compaction),
             sink: Arc::new(NullProgressSink),
             profile: TokenProfile::Generic,
@@ -929,10 +934,7 @@ mod tests {
             sessions,
             codec,
             gateway: gateway.clone(),
-            tools: Arc::new(FixedTools {
-                result: "{}".to_string(),
-                exempt: false,
-            }),
+            tools: Arc::new(FixedTools::repeating("{}")),
             compaction: Compaction::on(CompactionPolicy::for_window(32_768).unwrap(), compaction),
             sink: Arc::new(NullProgressSink),
             profile: TokenProfile::Generic,
@@ -1131,10 +1133,7 @@ mod tests {
                 },
             ])),
         });
-        let tools = Arc::new(FixedTools {
-            result: "{\"ok\":true}".to_string(),
-            exempt: false,
-        });
+        let tools = Arc::new(FixedTools::repeating("{\"ok\":true}"));
         let sink = Arc::new(crate::testutil::CollectingSink::default());
         let result = use_case(sessions.clone(), gateway, tools, sink.clone())
             .execute(
@@ -1203,10 +1202,7 @@ mod tests {
         let gateway = Arc::new(ScriptedGateway {
             replies: std::sync::Mutex::new(replies),
         });
-        let tools = Arc::new(FixedTools {
-            result: "{\"ok\":true}".to_string(),
-            exempt: false,
-        });
+        let tools = Arc::new(FixedTools::repeating("{\"ok\":true}"));
         let sink = Arc::new(crate::testutil::CollectingSink::default());
         let error = use_case(sessions, gateway, tools, sink.clone())
             .execute(
@@ -1244,10 +1240,7 @@ mod tests {
         let gateway = Arc::new(ScriptedGateway {
             replies: std::sync::Mutex::new(replies),
         });
-        let tools = Arc::new(FixedTools {
-            result: "{\"ok\":true}".to_string(),
-            exempt: true,
-        });
+        let tools = Arc::new(FixedTools::exempt("{\"ok\":true}"));
         let result = use_case(sessions, gateway, tools, Arc::new(NullProgressSink))
             .execute(
                 SessionId::new("session-1").unwrap(),
@@ -1284,10 +1277,7 @@ mod tests {
         let error = use_case(
             sessions,
             gateway,
-            Arc::new(FixedTools {
-                result: "{\"ok\":true}".to_string(),
-                exempt: false,
-            }),
+            Arc::new(FixedTools::varied("{\"ok\":true}")),
             Arc::new(NullProgressSink),
         )
         .execute(
@@ -1322,10 +1312,7 @@ mod tests {
         let error = use_case(
             sessions,
             gateway,
-            Arc::new(FixedTools {
-                result: "{}".to_string(),
-                exempt: false,
-            }),
+            Arc::new(FixedTools::repeating("{}")),
             Arc::new(NullProgressSink),
         )
         .execute(
@@ -1361,10 +1348,7 @@ mod tests {
         let result = use_case(
             sessions.clone(),
             gateway,
-            Arc::new(FixedTools {
-                result: "{}".to_string(),
-                exempt: false,
-            }),
+            Arc::new(FixedTools::repeating("{}")),
             Arc::new(NullProgressSink),
         )
         .execute(
@@ -1410,10 +1394,7 @@ mod tests {
             Arc::new(ScriptedGateway {
                 replies: std::sync::Mutex::new(replies),
             }),
-            Arc::new(FixedTools {
-                result: "{}".to_string(),
-                exempt: false,
-            }),
+            Arc::new(FixedTools::repeating("{}")),
             Arc::new(NullProgressSink),
         )
         .execute(
@@ -1449,10 +1430,7 @@ mod tests {
             sessions: sessions.clone(),
             codec: Arc::new(JsonCodec),
             gateway,
-            tools: Arc::new(FixedTools {
-                result: "{}".to_string(),
-                exempt: false,
-            }),
+            tools: Arc::new(FixedTools::repeating("{}")),
             // No policy means no compaction use case: one state, not two Options
             // that have to agree.
             compaction: Compaction::off(),
@@ -1488,10 +1466,7 @@ mod tests {
             Arc::new(ScriptedGateway {
                 replies: std::sync::Mutex::new(VecDeque::new()),
             }),
-            Arc::new(FixedTools {
-                result: "{}".to_string(),
-                exempt: false,
-            }),
+            Arc::new(FixedTools::repeating("{}")),
             Arc::new(NullProgressSink),
         )
         .execute(
