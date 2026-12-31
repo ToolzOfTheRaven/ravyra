@@ -10,10 +10,12 @@
 //!
 //! ```text
 //! <identity-anchor>   IDENTITY_PRIME, identity_block, wants_block, initiative_block
-//! <default-frame>     frame_block
+//! <default-frame>     default_frame_block
 //! <state-hooks>       state_hooks_block
 //! <register-rules>    register_block
+//! <config>            config_block
 //! <referent>          referent_block
+//! <task-binding>      task_binding_block
 //! <tool-rules>        TOOL_RULES plus the optional rules this session can use
 //! <addendum>          reinforcement_block: identity again, then the drift guards
 //! ```
@@ -63,6 +65,7 @@ Rules:
 - Read before mutating: `write` and `edit` fail on files you have not read this session. Copy `old_string` for `edit` verbatim from read output.
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
 - Batch mutations across **different** files in one message too — a refactor spanning four modules is four `edit` calls in one message, not four round trips. Two calls on the *same* file must stay in separate messages, or become one `edit` call with several entries: the second one's `old_string` is judged against bytes the first one changed.
+- SEARCH: find code with `seek`, not `bash` + grep/rg/find — it ranks hits, `def` locates a definition, and output is budgeted.
 - `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). For long commands use run_in_background=true and manage the job with the `jobs` tool.
 {network_policy}
 {optional_rules}- A failed tool result includes a remedy string — follow it instead of retrying the same call.
@@ -1343,6 +1346,22 @@ mod tests {
         assert!(prompt.contains("Keep the register on every turn"));
         assert!(prompt.contains("banned wording, not caution"));
         assert!(prompt.contains("the record, not your memory"));
+    }
+
+    /// Finding code has one advertised route, and the rule list is where it has
+    /// to be said: the `seek` schema already prefers itself over `grep`, but a
+    /// schema description competes with the rules and loses to them.
+    #[test]
+    fn searching_points_at_seek_not_bash() {
+        let prompt = flat(&system_prompt(&persona("Friend")));
+        assert!(
+            prompt.contains("find code with `seek`, not `bash`"),
+            "the search preference must be a rule, not only a schema description"
+        );
+        assert!(
+            !prompt.contains("grep -r"),
+            "the prompt must not teach the bash search it steers away from"
+        );
     }
 
     /// The prompt is protected against every change except the one that matters
