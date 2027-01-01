@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{
-    JobRecord, ToolContext, compose_prompt_output, own_process_group, read_bounded_output,
+    JobRecord, ToolContext, compose_prompt_output, read_bounded_output, shell,
     truncate_output_report,
 };
 
@@ -97,24 +97,22 @@ pub async fn run_bash(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     // shell's final cwd so the working directory persists across calls.
     let (out_file, pwd_file) = temp_paths();
     let background = call["run_in_background"].as_bool().unwrap_or(false);
+    // Translate common Unix commands on Windows so existing agent habits keep
+    // working. On Unix this is identity.
+    let command = shell::translate_command(command);
     // Pwd capture is a foreground concern: `run_foreground` reads the file to
-    // adopt the shell's final cwd, while background jobs never read it. This
-    // flag used to be inverted (`background.then_some`), which handed exactly
-    // the jobs whose stdout runs unbounded to a /tmp artifact the pwd-capture
-    // script shape, and starved foreground of its capture. Keeping the flag
-    // correct also stops background jobs from racing the pwd-file deletion
-    // below.
-    let script = job_script(
+    // adopt the shell's final cwd, while background jobs never read it.
+    let script = shell::build_script(
         cwd,
         workdir,
-        command,
+        &command,
         (!background).then_some(pwd_file.as_path()),
     )?;
 
     if background {
         // Background jobs don't need the pwd capture file.
         let _ = std::fs::remove_file(&pwd_file);
-        return start_background(ctx, command, &script, out_file);
+        return start_background(ctx, &command, &script, out_file);
     }
     run_foreground(ctx, &script, out_file, pwd_file, timeout_ms, raised_shape).await
 }
@@ -129,17 +127,17 @@ fn start_background(
 ) -> Result<Value> {
     // M6/M7: O_EXCL + 0600, no symlink follow, no predictable name reuse.
     let handle = create_private_file(&out_file)?;
-    let mut cmd = std::process::Command::new("bash");
-    // Own process group, so `jobs kill` and shutdown can reach the whole tree
-    // (Review 2.1) — not just the `bash` wrapper.
-    own_process_group(&mut cmd);
+    let prepared = shell::prepare(script);
+    let mut cmd = std::process::Command::new(&prepared.program);
+    // Own process group/tree, so `jobs kill` and shutdown can reach the whole
+    // tree (Review 2.1) — not just the shell wrapper.
+    shell::configure_process_group(&mut cmd);
     let child = cmd
-        .arg("-c")
-        .arg(script)
+        .args(&prepared.args)
         .stdout(Stdio::from(handle.try_clone()?))
         .stderr(Stdio::from(handle))
         .spawn()
-        .context("spawning background bash")?;
+        .with_context(|| format!("spawning background {}", prepared.display_name))?;
     let job_id = ctx.next_job_id();
     ctx.jobs.insert(
         job_id.clone(),
@@ -235,17 +233,17 @@ async fn run_foreground(
     raised_shape: Option<&'static str>,
 ) -> Result<Value> {
     let out_handle = create_private_file(&out_file)?;
-    let mut cmd = tokio::process::Command::new("bash");
-    // Own process group: on timeout the whole tree dies, not just `bash`.
-    own_process_group_tokio(&mut cmd);
+    let prepared = shell::prepare(script);
+    let mut cmd = tokio::process::Command::new(&prepared.program);
+    // Own process group/tree: on timeout the whole tree dies, not just the shell.
+    shell::configure_process_group_tokio(&mut cmd);
     let mut child = cmd
-        .arg("-c")
-        .arg(script)
+        .args(&prepared.args)
         // Both streams into one file: combined in order, never split (P2).
         .stdout(Stdio::from(out_handle.try_clone()?))
         .stderr(Stdio::from(out_handle))
         .spawn()
-        .context("spawning bash")?;
+        .with_context(|| format!("spawning {}", prepared.display_name))?;
 
     // Two ways to stop waiting: the command's own timeout, or the user's Esc.
     // Without the cancel race, Esc only took effect *after* the command ended —
@@ -280,15 +278,10 @@ async fn run_foreground(
     let mut group_killed = false;
     let mut group_kill_error: Option<String> = None;
     if !matches!(wait, Wait::Finished(_)) {
-        // The pid is the group leader, so TERM reaches the whole tree — not
-        // just the `bash` wrapper. Give the tree a bounded grace to flush,
-        // then SIGKILL the GROUP (not just the wrapper) and reap the handle.
-        // Only claim the group was killed after the KILL path completes (B3).
-        let pid = child.id();
-        #[cfg(unix)]
-        signal_group_tokio(pid, libc::SIGTERM);
-        #[cfg(not(unix))]
-        signal_group_tokio(pid, 15);
+        // Ask the process tree to stop, give it a bounded grace to flush, then
+        // force-kill the whole tree and reap the handle. Platform-specific
+        // details live in `shell` (process group on Unix, taskkill tree on Windows).
+        shell::terminate_process_tree_tokio(&mut child).await;
         let reaped = match tokio::time::timeout(KILL_GRACE, child.wait()).await {
             Ok(Ok(_)) => true,
             Ok(Err(e)) => {
@@ -297,9 +290,7 @@ async fn run_foreground(
             }
             Err(_) => false,
         };
-        // Even when the leader exited during grace, descendants that trapped
-        // TERM may linger in the same group, so always escalate to group KILL.
-        match kill_group_hard(pid) {
+        match shell::kill_process_tree_tokio_hard(&mut child).await {
             Ok(()) => group_killed = true,
             Err(e) => group_kill_error = Some(e.to_string()),
         }
@@ -468,87 +459,6 @@ async fn run_foreground(
     Ok(result)
 }
 
-/// Build the per-call bash script: persistent-cwd preamble, the command, and
-/// (foreground only) a trailing `pwd` capture so the cwd can be adopted.
-///
-/// Callers pass already-validated UTF-8 `cwd`/`workdir` (N5), so no lossy
-/// conversion can silently redirect the command to another directory.
-fn job_script(
-    cwd: &str,
-    workdir: &str,
-    command: &str,
-    pwd_file: Option<&std::path::Path>,
-) -> Result<String> {
-    // M8: if both cd attempts fail, exit 127 instead of running in an
-    // arbitrary inherited directory. No 2>/dev/null on either cd so the real
-    // reason survives in output.
-    let preamble = format!(
-        "cd {} || cd {} || exit 127",
-        shell_quote(cwd),
-        shell_quote(workdir),
-    );
-    // No `ulimit -f` here on purpose. It would cap every file the command
-    // writes rather than just this artifact, so a legitimate large write — a
-    // debug link, a big fixture — dies with SIGXFSZ. See the note above
-    // `run_bash` for what bounds output instead.
-    let mut script = format!("{preamble}\n{command}");
-    if let Some(path) = pwd_file {
-        let path = path
-            .to_str()
-            .context("the pwd capture path is not valid UTF-8")?;
-        script.push_str(&format!(
-            "\n__rc=$?; pwd > {} 2>/dev/null; exit $__rc",
-            shell_quote(path)
-        ));
-    }
-    Ok(script)
-}
-
-/// Signal a spawned shell's whole process group, for tokio children whose
-/// `Child` is not `std::process::Child` and so has no `kill_process_group`.
-///
-/// Delegates to [`super::signal_process_group`] rather than shelling out to
-/// `/bin/kill`: a subprocess leaks its stderr into ours, and needs the `kill`
-/// binary to exist — minimal containers do not guarantee it.
-#[cfg(unix)]
-fn signal_group_tokio(pid: Option<u32>, signal: libc::c_int) {
-    if let Some(pid) = pid {
-        let _ = super::signal_process_group(pid as i32, signal);
-    }
-}
-
-#[cfg(not(unix))]
-fn signal_group_tokio(_pid: Option<u32>, _signal: i32) {}
-
-/// SIGKILL the whole process group (B3). `ESRCH` means the group is already
-/// gone, which counts as a confirmed kill rather than a failure.
-#[cfg(unix)]
-fn kill_group_hard(pid: Option<u32>) -> std::io::Result<()> {
-    let Some(pid) = pid else {
-        return Ok(());
-    };
-    match super::signal_process_group(pid as i32, libc::SIGKILL) {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_group_hard(_pid: Option<u32>) -> std::io::Result<()> {
-    Ok(())
-}
-
-/// `process_group(0)` for a tokio child command (tokio's `Command` exposes it
-/// as an inherent method, unlike `std::process::Command`).
-#[cfg(unix)]
-fn own_process_group_tokio(command: &mut tokio::process::Command) {
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn own_process_group_tokio(_command: &mut tokio::process::Command) {}
-
 /// Delete abandoned temp artifacts left by earlier bash invocations (B2/N2).
 ///
 /// Sweeps:
@@ -674,11 +584,6 @@ fn copy_private(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
     std::io::copy(&mut reader, &mut writer)
         .with_context(|| format!("copying full output to {}", dst.display()))?;
     Ok(())
-}
-
-/// Single-quote a string for safe embedding in a bash script.
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// M4: the unexpectedly-unreapable child needs the same actionable remedy as
@@ -829,7 +734,7 @@ mod tests {
         let ready = dir.join("ready");
         let command = format!(
             "echo started; touch {}; sleep 600",
-            shell_quote(&ready.to_string_lossy())
+            super::shell::quote(&ready.to_string_lossy())
         );
         let setter = tokio::spawn(async move {
             for _ in 0..200 {
@@ -885,7 +790,7 @@ mod tests {
         // were killed, then block forever. Timeout must kill the whole group.
         let command = format!(
             "(sleep 600) & echo $! > {}; sleep 600",
-            shell_quote(&pidfile.to_string_lossy())
+            super::shell::quote(&pidfile.to_string_lossy())
         );
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
@@ -1041,7 +946,7 @@ mod tests {
     #[test]
     fn job_scripts_do_not_cap_file_size() {
         for command in ["true", "cargo test", "yes > /dev/null"] {
-            let script = job_script("/tmp", "/tmp", command, None).unwrap();
+            let script = super::shell::build_script("/tmp", "/tmp", command, None).unwrap();
             assert!(
                 !script.contains("ulimit"),
                 "job script must not cap file size: {script}"
@@ -1089,7 +994,7 @@ mod tests {
     #[test]
     fn both_cd_failures_exit_127_without_running_the_command() {
         let bogus = "/nonexistent-ravyra-cwd-for-test";
-        let script = job_script(bogus, bogus, "echo SHOULD_NOT_RUN", None).unwrap();
+        let script = super::shell::build_script(bogus, bogus, "echo SHOULD_NOT_RUN", None).unwrap();
         let output = std::process::Command::new("bash")
             .arg("-c")
             .arg(&script)
@@ -1141,7 +1046,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let first = run_bash(
             &mut ctx,
-            &json!({"command": format!("cd {}", shell_quote(&sub.to_string_lossy()))}),
+            &json!({"command": format!("cd {}", super::shell::quote(&sub.to_string_lossy()))}),
         )
         .await
         .unwrap();
@@ -1326,7 +1231,7 @@ mod tests {
 
     #[test]
     fn shell_quote_escapes_single_quotes() {
-        assert_eq!(shell_quote("a'b"), r"'a'\''b'");
+        assert_eq!(super::shell::quote("a'b"), r"'a'\''b'");
     }
 
     /// The shapes that outlive the default get the raised ceiling, including

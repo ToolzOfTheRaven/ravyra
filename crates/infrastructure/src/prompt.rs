@@ -66,7 +66,7 @@ Rules:
 - Prefer `edit` for changing existing files; use `write` only for new files or full rewrites. Batch several disjoint edits to one file in a single `edit` call via `"edits": [{"old_string": ..., "new_string": ...}, ...]`.
 - Batch mutations across **different** files in one message too — a refactor spanning four modules is four `edit` calls in one message, not four round trips. Two calls on the *same* file must stay in separate messages, or become one `edit` call with several entries: the second one's `old_string` is judged against bytes the first one changed.
 - SEARCH: find code with `seek`, not `bash` + grep/rg/find — it ranks hits, `def` locates a definition, and output is budgeted.
-- `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). For long commands use run_in_background=true and manage the job with the `jobs` tool.
+- `bash` runs in a persistent working directory, has no TTY, and times out by default after 120s (max 600s). On Windows it uses PowerShell and translates common Unix commands automatically; prefer cross-platform commands when practical. For long commands use run_in_background=true and manage the job with the `jobs` tool.
 {network_policy}
 {optional_rules}- A failed tool result includes a remedy string — follow it instead of retrying the same call.
 - No repeats, no circling back. New attempt or new approach each step — after two failures, state the blocker and stop.

@@ -13,6 +13,7 @@ pub mod fanout;
 pub mod jobs;
 pub mod read;
 pub mod seek;
+pub mod shell;
 pub mod view_image;
 pub mod write;
 
@@ -36,29 +37,8 @@ pub struct JobRecord {
     pub poll_offset: u64,
 }
 
-/// Signal a whole process group with `kill(-pgid, sig)`.
-///
-/// A child spawned via [`own_process_group`] leads its own group, so its pid *is*
-/// the group id and callers can pass it straight through.
-///
-/// This calls into `libc` rather than shelling out to `/bin/kill` on purpose: a
-/// subprocess leaks its stderr into the parent (a stale pid printed
-/// `kill: no such process` into an otherwise silent test suite), and it needs the
-/// `kill` binary to exist at all — which minimal containers do not guarantee.
-#[cfg(unix)]
-pub(crate) fn signal_process_group(pgid: i32, signal: libc::c_int) -> std::io::Result<()> {
-    // SAFETY: `kill` is async-signal-safe and takes only plain integers; a
-    // negative pgid signals the group, which is exactly the intent here.
-    let rc = unsafe { libc::kill(-pgid, signal) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
 /// The exit code as the user observes it: the process's own exit status, or
-/// 128 + signal for a process killed by a signal (the shell convention).
+/// 128 + signal for a process killed by a signal (the Unix shell convention).
 ///
 /// One owner for this convention, because a job killed by the disk cap
 /// (SIGXFSZ) or the OOM killer (SIGKILL) must report a real code — `null`
@@ -76,39 +56,19 @@ pub(crate) fn observed_exit_code(status: &std::process::ExitStatus) -> Option<i3
     status.code()
 }
 
-/// Kill a spawned shell *and its whole process group* (Review 2.1).
+/// Kill a spawned shell and its whole process tree.
 ///
-/// `Child::kill` only signals the direct `bash` child, so a `bash -c 'npm start'`
-/// kill leaves npm and its children running forever. Commands are spawned with
-/// `process_group(0)`, which makes the shell its own group leader — so the
-/// group id equals the child pid and `signal_process_group` reaches the tree.
-#[cfg(unix)]
+/// Delegates to the platform shell adapter: process groups on Unix, `taskkill /T`
+/// on Windows. This is the single owner for "stop this job" semantics.
 pub(crate) fn kill_process_group(child: &mut std::process::Child) {
-    // TERM first so children can clean up. A group that already exited is not an
-    // error worth reporting: `child.kill()` below is what guarantees the handle
-    // is reaped either way.
-    let _ = signal_process_group(child.id() as i32, libc::SIGTERM);
-    let _ = child.kill();
-    let _ = child.wait();
+    shell::kill_process_tree(child);
 }
 
-/// Non-unix fallback: signal the direct child only.
-#[cfg(not(unix))]
-pub(crate) fn kill_process_group(child: &mut std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Put a spawned shell in its own process group, so `kill_process_group` can
-/// reach the whole tree. No-op on non-unix platforms.
-#[cfg(unix)]
+/// Configure a command so its whole process tree can be terminated.
+/// Kept as a compatibility wrapper; new code should call `shell::configure_process_group`.
 pub fn own_process_group(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
+    shell::configure_process_group(command);
 }
-
-#[cfg(not(unix))]
-pub fn own_process_group(_command: &mut std::process::Command) {}
 
 /// State shared across tool calls within one agent run: the config plus the
 /// in-session read-state that read-before-write/edit guards rely on
@@ -856,7 +816,7 @@ pub fn tool_schemas(config: &Config) -> Value {
         },
         {
             "tool": "bash",
-            "description": "Run a shell command (`bash -c`, must be non-empty) in a working directory that persists across calls — `cd` sticks, verify with `pwd`. No TTY: interactive commands hang until timeout, prefer non-interactive flags. stdout+stderr are combined into one output bounded to 256KB for the model context, head+tail-truncated with a marker; when line-truncated the true full output is saved under <workdir>/.ravyra/tmp/ and returned as `full_output_path`, which the `read` tool can open. Timeout kills the whole process group (SIGTERM, then SIGKILL after a 2s grace) and returns partial output plus a remedy. Long-running commands: run_in_background=true returns a job_id immediately and ignores `timeout`. A background job's output is not capped on disk — it grows until the job ends or is killed, while `jobs poll` returns a bounded observation of it. Manage background jobs with the `jobs` tool.",
+            "description": "Run a shell command in a working directory that persists across calls — `cd` sticks, verify with `pwd`. On Unix this runs via `bash -c`; on Windows it runs via PowerShell and common Unix commands (ls/cat/rm/mkdir/grep/...) are translated automatically. No TTY: interactive commands hang until timeout, prefer non-interactive flags. stdout+stderr are combined into one output bounded to 256KB for the model context, head+tail-truncated with a marker; when line-truncated the true full output is saved under <workdir>/.ravyra/tmp/ and returned as `full_output_path`, which the `read` tool can open. Timeout kills the whole process tree (graceful stop, then forced kill after a 2s grace) and returns partial output plus a remedy. Long-running commands: run_in_background=true returns a job_id immediately and ignores `timeout`. A background job's output is not capped on disk — it grows until the job ends or is killed, while `jobs poll` returns a bounded observation of it. Manage background jobs with the `jobs` tool.",
             "parameters": {
                 "command": "string, required — shell command to run",
                 "timeout": "integer ms, default 120000, max 600000 — foreground only (ignored when run_in_background=true); must be a positive integer, rejected otherwise; kill after this long",

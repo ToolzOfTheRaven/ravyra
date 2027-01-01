@@ -383,9 +383,11 @@ server the user configures — not a workaround.
 - **Read-state for the write/edit guards lives in `ToolContext`, in memory only**:
   it resets every run and on session restore, and keys on canonicalized paths. A
   file changed by another process between read and edit is not detected.
-- **`bash` runs `bash -c` unsandboxed** — intended for a local single-user
-  harness. Working directory persists; env vars and exit codes do not. `Esc`
-  kills a running command instead of waiting out its timeout.
+- **`bash` runs the host shell unsandboxed** — `bash -c` on Unix, PowerShell on
+  Windows through the `tools::shell` compatibility layer (which also translates
+  common Unix commands on Windows). Intended for a local single-user harness.
+  Working directory persists; env vars and exit codes do not. `Esc` kills a
+  running command instead of waiting out its timeout.
 - **Process-wide state gets one lock in tests, not a retry.** `cargo test` runs
   tests in parallel threads, so two tests spending the same process-wide counter
   can zero it mid-loop and fail an assertion about arithmetic that was actually

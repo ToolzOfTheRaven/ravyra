@@ -201,19 +201,10 @@ impl McpClient {
         stdin.flush().await.context("flushing MCP server stdin")
     }
 
-    /// Terminate the server and its whole process group.
+    /// Terminate the server and its whole process tree.
     pub async fn shutdown(&self) {
-        #[cfg(unix)]
-        {
-            let pid = {
-                let child = self.child.lock().await;
-                child.id()
-            };
-            if let Some(pid) = pid {
-                let _ = crate::tools::signal_process_group(pid as i32, libc::SIGTERM);
-            }
-        }
         let mut child = self.child.lock().await;
+        crate::tools::shell::terminate_process_tree_tokio(&mut child).await;
         let _ = child.kill().await;
         let _ = child.wait().await;
     }

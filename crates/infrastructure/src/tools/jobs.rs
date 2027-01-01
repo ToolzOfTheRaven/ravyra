@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_RAW_OUTPUT_BYTES, ToolContext, compose_prompt_output, kill_process_group,
-    read_bounded_output, truncate_output,
+    MAX_RAW_OUTPUT_BYTES, ToolContext, compose_prompt_output, read_bounded_output, shell,
+    truncate_output,
 };
 
 /// Lines of job output shown per poll/list entry.
@@ -79,7 +79,7 @@ fn kill_job(ctx: &mut ToolContext, call: &Value) -> Result<Value> {
     let job = get_job_mut(ctx, &id)?;
     let (running, _) = job_status(job);
     if running {
-        kill_process_group(&mut job.child);
+        shell::kill_process_tree(&mut job.child);
     }
     let (running_after, exit_code) = job_status(job);
     Ok(json!({
