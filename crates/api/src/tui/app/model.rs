@@ -199,6 +199,12 @@ pub enum InputAction {
     RestoreSession(Session),
     /// Install, remove or toggle an MCP server on the live worker.
     Mcp(ravyra_infrastructure::mcp::McpAction),
+    /// Drop the conversation: the worker rotates onto a fresh transcript.
+    ///
+    /// Forwarded rather than handled here, because the message list lives on the
+    /// worker. Acting on the TUI alone is exactly the bug this replaces: the view
+    /// emptied while the next request still carried the whole history.
+    Clear,
     Cancel,
     Quit,
 }

@@ -9,7 +9,7 @@ use super::{App, recall};
 /// Local slash commands shown in the palette (§7).
 pub(super) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show the key & command help"),
-    ("/clear", "wipe the transcript"),
+    ("/clear", "clear the context and start over"),
     ("/forget", "clear the journal and memory stores"),
     ("/models", "pick a model from the local endpoint's list"),
     (
@@ -39,7 +39,7 @@ Type `/` and press Tab to complete a command.
 | Command | What it does |
 | --- | --- |
 | `/help` | this page |
-| `/clear` | wipe the transcript |
+| `/clear` | clear the context — the old transcript stays restorable |
 | `/forget` | clear the journal and memory stores |
 | `/models` | pick a model from the endpoint's list |
 | `/customprovider` | endpoint form: url, key, style, vision |
@@ -222,6 +222,20 @@ impl App {
             "/mcp" => Some(parse_mcp_command(arg, &mut self.transcript)),
             "/quit" => Some(InputAction::Quit),
             "/clear" => {
+                // The message list lives on the worker, so the context is rotated
+                // by `WorkerCommand::Clear`; this only wipes the view. Doing one
+                // without the other was the bug: an empty screen sitting on top of
+                // a history the next request still carried in full.
+                //
+                // Refused mid-turn for the same reason `/sessions` is refused: a
+                // turn in flight keeps appending to the transcript being abandoned,
+                // and the command channel is only drained once it has finished.
+                if self.is_busy() {
+                    self.transcript.push(TranscriptItem::Error(
+                        "finish or cancel the current turn before clearing the context".to_string(),
+                    ));
+                    return Some(InputAction::None);
+                }
                 // Wipe the view *and* the state anchored to it: a leftover
                 // selection or drag would keep highlighting rows (and routing
                 // clicks) against a transcript that is no longer there.
@@ -234,7 +248,7 @@ impl App {
                 self.view_scroll = 0;
                 self.auto_scroll = true;
                 self.new_output = false;
-                Some(InputAction::None)
+                Some(InputAction::Clear)
             }
             "/help" => {
                 self.transcript
@@ -925,6 +939,53 @@ mod tests {
             }
             _other => panic!("expected a note, got something else"),
         }
+    }
+
+    /// `/clear` must reach the worker, not only empty the screen.
+    ///
+    /// The bug this pins: the view was cleared while `session.messages` survived,
+    /// so the next turn still shipped the whole history the user had just asked
+    /// to drop — and paid for it.
+    #[test]
+    fn clear_command_forwards_to_the_worker_and_wipes_the_view() {
+        let mut app = test_app("clear-dispatch");
+        app.transcript
+            .push(TranscriptItem::Note("a turn worth clearing".to_string()));
+        assert!(
+            matches!(app.run_command("/clear"), Some(InputAction::Clear)),
+            "/clear must rotate the worker's context, not just the view"
+        );
+        assert!(app.transcript.is_empty(), "the view is wiped");
+    }
+
+    /// A clear mid-turn is refused, exactly like `/sessions`: the running turn
+    /// keeps appending to the transcript being abandoned, and the command
+    /// channel is only drained once that turn has finished.
+    #[test]
+    fn clear_is_refused_while_a_turn_is_running() {
+        let mut app = test_app("clear-busy");
+        app.begin_turn();
+        assert!(app.is_busy(), "the test needs a running turn");
+        assert!(
+            matches!(app.run_command("/clear"), Some(InputAction::None)),
+            "a mid-turn clear must not claim to have cleared anything"
+        );
+        assert!(
+            !app.transcript.is_empty(),
+            "a refused clear must leave the transcript alone"
+        );
+        let errors: Vec<&str> = app
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Error(message) => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            errors.iter().any(|message| message.contains("cancel")),
+            "the refusal must say what to do instead: {errors:?}"
+        );
     }
 
     /// An app whose home is `dir`, for the tests that seed files first.

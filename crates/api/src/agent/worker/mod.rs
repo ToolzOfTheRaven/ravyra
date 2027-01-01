@@ -22,7 +22,7 @@ use super::loop_guard::{
     LoopGuard, LoopVerdict, MAX_MID_TASK_NUDGES, MAX_TOOL_ROUNDS, MAX_UNPARSABLE_TOOL_BLOCKS,
     MAX_UNPARSABLE_TOOL_CALLS, WRAP_UP_ROUNDS, looks_incomplete_reply,
 };
-use super::prompt::system_message;
+use super::prompt::{init_session, system_message};
 use super::summarize::{describe_tool, format_tool_result_text, summarize_result};
 use super::turn::{CompactionCheck, CompactionGate, compact_if_needed};
 use super::vision::{
@@ -173,6 +173,7 @@ pub async fn worker(
                 });
             }
             WorkerCommand::RestoreSession(session) => worker.restore_session(session),
+            WorkerCommand::Clear => worker.clear_session(),
             WorkerCommand::ListModels => match worker.client.fetch_models(&worker.cancel).await {
                 // The whole catalog travels, however long it is: the picker
                 // scrolls, and a truncated list would hide the one model the
@@ -314,6 +315,51 @@ impl Worker {
 
     fn cancel_turn(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Start the context over (`/clear`).
+    ///
+    /// Rotates onto a *fresh* transcript rather than emptying this one in place.
+    /// The JSONL is append-only, so clearing `messages` alone would leave every
+    /// old line on disk while the next `push` appended after them — and a
+    /// `/sessions` restore would then replay a history the model no longer has,
+    /// paying for it in context on the very next turn. The old transcript stays
+    /// exactly as it was: clearing context is not deleting history.
+    ///
+    /// The token meter is deliberately *not* reset. Its learned correction
+    /// describes this endpoint's tokenizer, which a new conversation does not
+    /// change; discarding it would make the first turns after a clear less
+    /// accurate for no reason.
+    ///
+    /// Tool/runtime state is left alone too. `/clear` is about the conversation,
+    /// not the process: tearing the `ToolContext` down here would kill
+    /// background jobs the user may well still want running.
+    fn clear_session(&mut self) {
+        let session = match init_session(&self.tools.config) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = self.events.send(UiEvent::Error(format!(
+                    "could not clear the context: {error}"
+                )));
+                return;
+            }
+        };
+        let previous = self.session.id();
+        self.session = session;
+        // Exhaustion was decided against a transcript that no longer exists, and
+        // the eviction list describes what compaction dropped *from it*. Both
+        // would be lies about a context that is now just the system prompt.
+        self.compaction_gate = CompactionGate::default();
+        self.evicted.clear();
+        self.publish_context();
+        // Report the real size now: waiting for the first turn's ContextUsage
+        // would leave the bar claiming a full window over an empty context.
+        let _ = self.events.send(UiEvent::ContextUsage {
+            tokens: self.token_meter.messages(&self.request_messages()),
+        });
+        let _ = self.events.send(UiEvent::Note(format!(
+            "context cleared — {previous} stays on disk and can be restored with /sessions"
+        )));
     }
 
     /// Probe the endpoint and the well-known local backends at once, and

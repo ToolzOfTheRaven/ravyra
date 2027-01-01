@@ -68,6 +68,13 @@ pub enum WorkerCommand {
     Doctor,
     /// Install, remove or toggle an MCP server (`/mcp`).
     Mcp(ravyra_infrastructure::mcp::McpAction),
+    /// Drop the conversation and start the context over (`/clear`).
+    ///
+    /// The worker rotates onto a fresh transcript seeded with the system prompt
+    /// only, so the next request carries nothing the user did not say again. The
+    /// transcript being left behind stays on disk and restorable from
+    /// `/sessions` — clearing context is not deleting history.
+    Clear,
     /// Interrupt the running turn; partial output is kept.
     Cancel,
     /// Stop the worker and exit.
