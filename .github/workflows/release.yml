@@ -15,8 +15,17 @@ permissions:
   contents: write
 
 jobs:
+  # The quality gate. release.yml used to run `cargo build` and nothing else, so
+  # a red `main` could be tagged and published — which is exactly how v0.3.6 and
+  # v0.3.7 shipped a workspace whose manifests Cargo could not parse. Reuses
+  # ci.yml so the bar cannot drift between the two.
+  check:
+    name: fmt · clippy · test
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: ${{ matrix.asset }}
+    needs: check
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -61,12 +70,17 @@ jobs:
 
   publish:
     name: github release
-    needs: build
+    needs: [check, build]
     # Publish whatever the matrix produced. One leg failing must not swallow the
     # other: a release carrying one binary beats no release at all,
     # and the README already tells people to expect gaps. `!cancelled()` rather
     # than `always()`, so a cancelled workflow still stops here.
-    if: ${{ !cancelled() }}
+    #
+    # But a failed *gate* must stop the release outright. `needs: build` alone is
+    # not enough: `!cancelled()` also runs this job when a dependency failed, so
+    # without the explicit check a red clippy or a failing test would still
+    # publish. The gate is a correctness question; a partial matrix is not.
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       # The release body comes from CHANGELOG.md, so this job needs the file.

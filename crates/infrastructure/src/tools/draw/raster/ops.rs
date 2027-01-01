@@ -458,8 +458,8 @@ pub fn blur_region(canvas: &mut Canvas, rect: Rect, radius: f64) -> i32 {
                 canvas.data[index..index + 4].fill(0);
                 continue;
             }
-            for c in 0..3 {
-                let value = ((channels[c][i] as f64 / a) * 255.0).round();
+            for (c, channel) in channels.iter().enumerate().take(3) {
+                let value = ((channel[i] as f64 / a) * 255.0).round();
                 canvas.data[index + c] = value.clamp(0.0, 255.0) as u8;
             }
             canvas.data[index + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;

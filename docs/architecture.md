@@ -40,14 +40,14 @@ out.
              Shutdown)              │                  │
                             ┌───────┴──────────────────┬───────────┐
                             │           agent worker               │
-                            │  agent/worker.rs   command loop      │
+                            │  agent/worker/     command loop      │
                             │  agent/turn.rs     one turn          │
                             │  agent/loop_guard  no-progress       │
                             │  agent/prompt.rs   system message    │
                             └───────┴──────────────────┴───────────┘
                                     │                  │
                      chat/completions            tools::dispatch
-                     (SSE, llm.rs)               │
+                     (SSE, llm/)                 │
                                     │                  │
                             ┌───────▼───────┐   ┌──────▼───────────────┐
                             │ local LLM     │   │ tools/*              │
@@ -110,7 +110,7 @@ crates/
     mcp/           MCP servers: config, client, manager, registry
     loop_guard.rs  canonical tool-call observation for loop detection:
                    volatile-arg normalization, exemptions, diagnostic labels
-    llm.rs net.rs network.rs tokens.rs compaction.rs models.rs config.rs persona.rs
+    llm/ net.rs network.rs tokens.rs compaction/ models.rs config.rs persona.rs
     settings.rs skills.rs prompt.rs plan.rs memory.rs notify.rs journal.rs
     session.rs context.rs update.rs
 
@@ -144,7 +144,7 @@ skills.rs    Recursive ~/.ravyra/skills discovery, SKILL.md frontmatter parsing,
              name-collision rules, advertised() catalog
 
 ── model transport ───────────────────────────────────────────────────────────
-llm.rs       LlmClient: registers the local provider, folds its stream events,
+llm/         LlmClient: registers the local provider, folds its stream events,
              ```tool block extraction, visible_reply(), fetch_context_window(),
              cancel watcher. The wire protocol is scoville's, not ours
 net.rs       Shared HTTP policy: the timeout ladder, the redirect budget, status
@@ -154,7 +154,7 @@ network.rs   Startup reachability probe: NetworkState::{Online, Offline,
              Unknown} and the network rule each one renders into the prompt
  tokens.rs   Character-class token estimation + live calibration against the
              server's own usage.prompt_tokens
-compaction.rs Layered compaction: hysteresis trigger, L1 tombstones, 10-section
+compaction/ Layered compaction: hysteresis trigger, L1 tombstones, 10-section
              anchored summary with sticky carry-forward, archive first, journal
 update.rs    `ravyra update` — the only outbound connection left in the tree
 context.rs   The window onto the session's own context, published by the worker
@@ -171,7 +171,7 @@ session.rs   Append-only JSONL transcripts scoped by working directory
 
 ── agent loop [api] ──────────────────────────────────────────────────────────
 agent/mod.rs      WorkerCommand enum, run(): one-shot | TUI
-agent/worker.rs   The interactive worker: command handling, worker state
+agent/worker/     The interactive worker: command handling, worker state
 agent/turn.rs     One turn: stream → parse → dispatch or finish, compaction gate
 agent/loop_guard  Thin bridge from the streaming worker to
                   `infrastructure::loop_guard` + `domain::turn::LoopGuard`;
@@ -189,7 +189,7 @@ mcp/config.rs    mcp.yaml launch recipes: name, command, args, env, enabled
 mcp/client.rs    stdio newline-delimited JSON-RPC 2.0, stderr tail, process-group
                  shutdown; initialize → tools/list → tools/call
 mcp/manager.rs   live server lifecycle, tool discovery, apply() for /mcp + CLI
-mcp/registry.rs  process-wide live MCP tool names/schemas shared by llm.rs and
+mcp/registry.rs  process-wide live MCP tool names/schemas shared by llm/ and
                  tools::tool_schemas
 
 ── tools ─────────────────────────────────────────────────────────────────────
@@ -209,12 +209,12 @@ tui/startup.rs    server probes, context-window resolution, session seeding,
                   worker spawn — the order is load-bearing
 tui/bridge.rs     Worker bridge: dispatch() (pure), start_turn(), drains
 tui/event_loop.rs drain → queue flush → draw → poll input
-tui/app/          25 modules: state, input, layout, render, transcript, cards,
+tui/app/          26 modules: state, input, layout, render, transcript, cards,
                   mouse, selection, scroll, palette, commands, events, turn,
                   sessions, images, clipboard, git, status, overlay, editing,
                   model, text, throughput, recall, testkit
 tui/chrome/       theme.rs (themes + their symbols), glyphs.rs (ASCII fallback),
-                  widgets.rs
+                  widgets/
 tui/dialogs/      settings.rs, preview.rs (Ctrl+D full-file), persona.rs
 tui/render/       markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 ```
@@ -247,10 +247,10 @@ tui/render/       markdown.rs, kitty.rs (inline images), wrap.rs, textfield.rs
 
 ## Tool protocol
 
-Read this before changing `agent/` or `llm.rs`.
+Read this before changing `agent/` or `llm/`.
 
 - Tools are **not** OpenAI native function-calling. The model emits tool calls as
-  text: ```tool {"tool": "...", ...}``` JSON blocks; `llm.rs` extracts **every**
+  text: ```tool {"tool": "...", ...}``` JSON blocks; `llm/` extracts **every**
   block in the message and `agent/` strips them from visible text.
 - A message may carry **several** tool calls. Independent ones run concurrently
   through `tools::fanout`; results are always pushed back **in issue order**,
@@ -297,7 +297,8 @@ advertised count differ on purpose:
 
 - **`mcp__*`** — `McpManager` starts enabled servers from `~/.ravyra/mcp.yaml` at
   boot, publishes their tools in `mcp::registry`, and `tool_schemas(config)`
-  appends those schemas. `llm.rs::is_tool_call` and `tools::dispatch` consult the
+  appends those schemas. `llm::tool_blocks::is_tool_call` and `tools::dispatch`
+  consult the
   same registry, so a tool toggled with `/mcp` becomes callable immediately (the
   worker re-seeds `session.messages[0]`). Flat call parameters are preferred;
   `{"arguments": {...}}` works but mixing both shapes fails closed.
@@ -374,7 +375,7 @@ server the user configures — not a workaround.
 - **`CompactionGate` closes permanently** once a compaction leaves usage at or
   above the trigger line — otherwise it fires every round, compacts again and
   frees nothing. The user is warned exactly once.
-- **SSE parsing is scoville's, not ours.** `llm.rs` folds `StreamEvent`s into
+- **SSE parsing is scoville's, not ours.** `llm/` folds `StreamEvent`s into
   `<thinking>` blocks and owns the cancel/timeout race; it never touches
   `data: ` lines itself. The local provider id is *recorded, not assumed*
   (`LOCAL_PROVIDER_ID`), because a request aimed at an unregistered id fails with

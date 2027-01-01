@@ -6,14 +6,18 @@ name: ci
 # everyone who runs `curl | sh`. That is how the unused import and the failing
 # tab test landed. This file is the safety net that was missing.
 #
-# Deliberately does NOT unignore the five `#[ignore]`d tests: one writes the
-# README screenshot by hand and the rest need a live inference server or a real
+# Deliberately does NOT unignore the two `#[ignore]`d tests: one writes the
+# README screenshot by hand and the other needs a live inference server or a real
 # Tor bootstrap. Unignoring them to make a run look greener is the wrong move
 # (AGENTS.md says so plainly).
 on:
   push:
     branches: [main]
   pull_request:
+  # Callable, so release.yml gates on this exact bar instead of repeating it.
+  # One definition of "green" — a copy would drift the day someone adds a step
+  # here and forgets the other.
+  workflow_call:
 
 # Concurrency, so a burst of pushes to one branch does not queue up runners.
 # An in-flight run on main is never cancelled — only superseded PR runs are.

@@ -8,7 +8,7 @@ description = "Ravyra use cases orchestrating the domain through dependency-inve
 
 [dependencies]
 ravyra-domain = { workspace = true }
-thiserror = { workspace = true, default-features = false }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

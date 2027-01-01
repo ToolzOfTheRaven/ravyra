@@ -1,4 +1,9 @@
 [toolchain]
+# `stable`, deliberately. Pinning a minor here makes rustup fetch a *separate*
+# toolchain for that version, which fails outright on a machine that only has
+# `stable` installed — that broke `cargo` locally during this review. The
+# reproducibility that matters is CI's compiler, and that is pinned by the
+# action revision in .github/workflows/, not by this file.
 channel = "stable"
 components = ["rustfmt", "clippy"]
 profile = "default"

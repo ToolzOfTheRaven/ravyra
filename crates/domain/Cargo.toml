@@ -9,7 +9,7 @@ description = "Pure Ravyra business rules: aggregates, value objects, domain eve
 [dependencies]
 # The domain is #![no_std] + alloc: zero runtime deps, no tokio, no serde,
 # no filesystem, no frameworks. thiserror 2 is itself no_std (core::error::Error).
-thiserror = { workspace = true, default-features = false }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
