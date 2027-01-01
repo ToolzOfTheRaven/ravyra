@@ -283,7 +283,6 @@ pub fn schema() -> Value {
         "number degrees, for arc — start angle (0 = right; positive angles go clockwise on screen)",
     );
     add("end", "number degrees, for arc — end angle (default 360)");
-    drop(add);
 
     json!({
         "tool": "draw",

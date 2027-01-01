@@ -8,7 +8,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -25,7 +25,11 @@ ravyra-application = { path = "crates/application" }
 ravyra-infrastructure = { path = "crates/infrastructure" }
 
 # Domain/application errors are typed; `anyhow` belongs only to the outer layers.
-thiserror = "2"
+# Declared `default-features = false` here because `domain` and `application`
+# inherit it that way; a member may not override a knob the root left implicit.
+# thiserror's `std` feature only swaps std::error::Error for core::error::Error,
+# which is fine in the std crates too.
+thiserror = { version = "2", default-features = false }
 anyhow = "1"
 
 clap = { version = "4", features = ["derive", "env"] }

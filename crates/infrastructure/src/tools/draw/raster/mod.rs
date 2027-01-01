@@ -205,10 +205,9 @@ impl Canvas {
         }
         if self.blend == BlendMode::Replace {
             let dst_alpha = self.data[index + 3] as f64 / 255.0;
-            for channel in 0..4 {
+            for (channel, &src) in color.iter().enumerate() {
                 let dst = self.data[index + channel] as f64;
-                self.data[index + channel] =
-                    (dst + (color[channel] as f64 - dst) * k).round() as u8;
+                self.data[index + channel] = (dst + (src as f64 - dst) * k).round() as u8;
             }
             let src_alpha = color[3] as f64 / 255.0;
             self.data[index + 3] =
@@ -227,9 +226,9 @@ impl Canvas {
             return;
         }
         let keep = da * (1.0 - sa);
-        for channel in 0..3 {
+        for (channel, &src) in color.iter().enumerate().take(3) {
             let dst = self.data[index + channel] as f64;
-            let blended = blend_channel(self.blend, dst as u8, color[channel]);
+            let blended = blend_channel(self.blend, dst as u8, src);
             self.data[index + channel] = ((blended * sa + dst * keep) / out_a)
                 .round()
                 .clamp(0.0, 255.0) as u8;

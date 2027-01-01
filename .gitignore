@@ -2,3 +2,6 @@ target/
 PLAN.md
 /dist
 .ravyra/
+# Review/verify scratch logs written to the repo root. `.ravyra/` above does not
+# match these, and a `git add -A` would otherwise commit them into history.
+.ravyra-*.log

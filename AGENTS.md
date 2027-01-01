@@ -14,7 +14,7 @@ they ever disagree, that file wins and this one gets fixed.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --all --all-targets -- -D warnings   # there is no CI; match this bar by hand
+cargo clippy --all --all-targets -- -D warnings   # CI runs all three; match it by hand anyway
 cargo test --all
 cargo run                                         # interactive TUI
 cargo run -- "read src/main.rs and summarize it"  # one-shot

@@ -6,6 +6,60 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+## [0.3.8] — 2027-01-01
+
+### Fixed
+
+- **The workspace manifests no longer fail to parse.** `ravyra-domain` and
+  `ravyra-application` both inherited `thiserror` with
+  `default-features = false`, while the workspace root declared a plain
+  `thiserror = "2"`. Cargo forbids a member overriding a `default-features` knob
+  the root left implicit, so `cargo metadata` failed and *every* command — fmt,
+  clippy and test included — aborted before reading a line of source. The root
+  now declares `default-features = false` and both members inherit plainly;
+  thiserror's `std` feature only swaps `std::error::Error` for
+  `core::error::Error`, so the domain's `#![no_std]` intent is unchanged. This
+  broke in the domain-layer extraction and shipped in `v0.3.6` and `v0.3.7`,
+  where neither tag builds.
+- **Four clippy errors under `-D warnings`.** Three `needless_range_loop` in the
+  draw raster path and one `drop_non_drop` on a closure that does not implement
+  `Drop`. All are mechanical; the loops now iterate the source slice instead of
+  indexing with a counter.
+
+### Changed
+
+- **`release.yml` gates on the CI bar instead of building blind.** It ran
+  `cargo build --release` and nothing else, and `publish` used
+  `if: ${{ !cancelled() }}` — which also runs when a dependency *failed*, so a
+  red `main` could be tagged and published. That is exactly how the two broken
+  tags above shipped. `ci.yml` is now callable and release reuses it, so there is
+  one definition of green; `publish` additionally requires
+  `needs.check.result == 'success'`. A partial matrix still publishes, because a
+  release carrying one binary beats none — a failed gate does not.
+- **`prompt.rs` is under the 1500-line cap.** Its 960 lines of tests moved to a
+  sibling `prompt/tests.rs`, the split AGENTS.md prescribes. The public
+  `system_prompt` and `system_prompt_with_network` wrappers are gone: neither had
+  a production caller, and a public `system_prompt` hardcoding
+  `NetworkState::Unknown` is a footgun — a caller that ran the startup probe and
+  then called it silently drops the measured verdict. Tests keep both as private
+  helpers; production goes through `system_prompt_with`.
+
+### Docs
+
+- `AGENTS.md` no longer claims "there is no CI"; `ci.yml` has existed since the
+  0.3.6 cycle. `ci.yml`'s header counted five `#[ignore]`d tests, there are two.
+  `docs/architecture.md` named four files that are directories with a `mod.rs`
+  (`llm/`, `agent/worker/`, `tui/chrome/widgets/`, `compaction/`) and counted
+  `tui/app` at 25 modules when it has 26.
+- The one test that mutates process env now holds a `Mutex` for its whole body,
+  as `architecture.md` requires of any test spending shared state.
+
+### Notes
+
+- 1037 tests pass, 2 ignored; `fmt` and `clippy -D warnings` clean.
+- `v0.3.6` and `v0.3.7` cannot be repaired — tags are immutable. This release is
+  the fix. If you are on either tag, upgrade rather than trying to build it.
+
 ## [0.3.7] — 2026-12-31
 
 ### Fixed
@@ -922,6 +976,7 @@ The release that stops asking you to build it.
 - Releases currently carry an `x86_64-linux` binary. The installer and updater
   detect your platform and say so plainly when there is no build for it.
 
+[0.3.8]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.8
 [0.3.7]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.7
 [0.3.6]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.6
 [0.3.5]: https://github.com/ToolzOfTheRaven/ravyra/releases/tag/v0.3.5

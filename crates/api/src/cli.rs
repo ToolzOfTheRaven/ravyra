@@ -93,11 +93,19 @@ mod tests {
     use super::*;
     use ravyra_infrastructure::config::Config;
 
+    /// Process env is shared by every test thread, and `std::env` mutation is
+    /// `unsafe` for exactly that reason. `architecture.md` requires any test
+    /// spending shared state to hold one lock for its whole body, so a sibling
+    /// test cannot zero these vars mid-assertion — the "green in isolation, red
+    /// in the full suite" shape.
+    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// m3: an endpoint passed explicitly beats the saved `models.yaml` even
     /// when it is byte-identical to the built-in default, while omitting the
     /// flags still lets the saved config win.
     #[test]
     fn explicit_default_cli_value_overrides_models_yaml() {
+        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // The env vars would otherwise be read as an explicit source.
         for var in ["RAVYRA_BASE_URL", "RAVYRA_MODEL"] {
             unsafe { std::env::remove_var(var) };
