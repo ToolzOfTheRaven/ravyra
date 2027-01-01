@@ -200,7 +200,28 @@ pub fn stamp_sprite(
     (painted, skipped)
 }
 
+/// Width and height in pixels a `draw_text` label will occupy.
+///
+/// Lets a caller check fit *before* drawing instead of discovering the cut edge
+/// through `status` afterwards. Each glyph advances 4px and each line 6px at
+/// scale 1; the last column/row of gap is not part of the label, so it is
+/// subtracted. Unsupported characters advance like any other glyph, so the
+/// extent does not depend on which ones are in the font.
+pub fn text_extent(text: &str, scale: i32) -> (i32, i32) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let widest = lines
+        .iter()
+        .map(|line| line.chars().count() as i32 * 4 * scale - scale)
+        .max()
+        .unwrap_or(0);
+    let height = lines.len() as i32 * 6 * scale - scale;
+    (widest.max(0), height.max(0))
+}
+
 /// Multiline 3x5 pixel-font label; `\n` starts a new 6px line.
+///
+/// Characters are uppercased before lookup: the 3x5 font is uppercase-only, so
+/// lowercase input renders as capitals rather than reporting an unknown glyph.
 pub fn draw_text(
     canvas: &mut Canvas,
     x: i32,

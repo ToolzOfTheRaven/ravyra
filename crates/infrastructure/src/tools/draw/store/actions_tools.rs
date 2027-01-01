@@ -84,16 +84,49 @@ impl DrawingStore {
             0.0,
             1.0,
         );
+        // `drop_shadow` scales each pixel's own coverage by `opacity`, and
+        // `composite_at` multiplies by the canvas copy `begin_paint` stored —
+        // leaving both there squared the strength (0.5 became 0.25). Same fix
+        // `vignette` already carries.
+        canvas.opacity = 1.0;
         let softness = clamp(optional_number(params, "softness", 4.0)?, 1.0, 32.0);
         let target = Self::optional_color(canvas, params, "color2")?;
         let tolerance = clamp(optional_number(params, "tolerance", 0.0)?, 0.0, 255.0);
         let painted = drop_shadow(canvas, dx, dy, color, opacity, softness, target, tolerance);
+        // `shadow`'s x/y are the OFFSET the shadow falls by, not a region origin,
+        // so a region-shaped call reads like a shape that drew nothing. Name the
+        // keys that were dropped, the way `spray` does.
+        let ignored = ["w", "h"]
+            .iter()
+            .filter(|key| params.get(**key).is_some())
+            .map(|key| key.to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        let ignored_note = if ignored.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (ignored {ignored}: shadow x/y is the OFFSET the shadow falls by, not a region origin)"
+            )
+        };
+        // "0px" alone cannot separate "your params are wrong" from "there was
+        // nothing here to cast from", which is the real cause nearly every time:
+        // shadowing an empty canvas. Name the fix instead of reporting a success
+        // that changed nothing.
+        let empty_note = if painted == 0 {
+            " WARNING: painted 0px, so the picture is unchanged. A shadow needs artwork \n\
+             already on the canvas to cast *from* — draw the subject first, then shadow it. \n\
+             If the subject is one specific color, pass color2=<color> to cast only from that."
+        } else {
+            ""
+        };
         Ok(DrawOutput::text(
             format!(
-                "drop shadow offset ({dx},{dy}) softness={softness} opacity={opacity} -> {}, {painted}px",
+                "drop shadow offset ({dx},{dy}) softness={softness} opacity={opacity} -> {}, {painted}px{ignored_note}{empty_note}",
                 format_color_full(color)
             ),
-            json!({"action": "shadow", "painted": painted}),
+            json!({"action": "shadow", "painted": painted, "offset": [dx, dy],
+                   "warning": painted == 0}),
         ))
     }
 
@@ -485,6 +518,9 @@ impl DrawingStore {
         let opacity = clamp(optional_number(params, "opacity", 1.0)?, 0.0, 1.0);
         let smooth = params["smooth"].as_bool().unwrap_or(true);
         let canvas = self.begin_paint(params)?;
+        // `import_image` already scales every pixel's alpha by `opacity`; the
+        // canvas copy would multiply a second time and square it (0.5 -> 0.25).
+        canvas.opacity = 1.0;
         let painted =
             super::super::raster::import_image(canvas, &decoded, x, y, dw, dh, opacity, smooth);
         Ok(DrawOutput::text(
@@ -974,15 +1010,30 @@ impl DrawingStore {
         }
         std::fs::write(&joined, &rendered.bytes)
             .with_context(|| format!("writing {}", joined.display()))?;
+        // A flat backdrop is a valid PNG and a useless file: the ops before this
+        // one painted nothing, or painted off-canvas, and `save` reported a clean
+        // success either way. Say so, and point at what to check.
+        let empty = canvas.content_bounds().is_none();
+        let empty_note = if empty {
+            " WARNING: the canvas holds nothing but its background, so this PNG is a flat \n\
+             {}x{} rectangle. No op before this one changed a pixel — check the earlier \n\
+             receipts for 'painted 0px', and confirm the anchors (circle/ellipse/arc/spray \n\
+             take a CENTER cx/cy, rect/sprite/text a top-left corner, line x/y plus x2/y2)."
+                .to_string()
+                .replace("{}x{}", &format!("{}x{}", canvas.width, canvas.height))
+        } else {
+            String::new()
+        };
         Ok(DrawOutput::text(
             format!(
-                "saved {}x{} PNG (scale {scale}) to {} ({} bytes)",
+                "saved {}x{} PNG (scale {scale}) to {} ({} bytes){empty_note}",
                 rendered.width,
                 rendered.height,
                 joined.display(),
                 rendered.bytes.len()
             ),
-            json!({"action": "save", "path": joined.to_string_lossy(), "bytes": rendered.bytes.len(), "scale": scale}),
+            json!({"action": "save", "path": joined.to_string_lossy(), "bytes": rendered.bytes.len(),
+                   "scale": scale, "empty": empty}),
         ))
     }
 

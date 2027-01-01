@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::super::color::{BlendMode, Rect, clamp, format_color_full, parse_color};
 use super::super::raster::{
     Canvas, DEFAULT_BACKGROUND, MAX_DIMENSION, MIN_DIMENSION, draw_text, paint_dither,
-    paint_gradient, paint_noise,
+    paint_gradient, paint_noise, text_extent,
 };
 use super::{
     DrawOutput, DrawingStore, optional_number, scale_or_fail, string_or_fail, thickness_or_fail,
@@ -602,13 +602,41 @@ impl DrawingStore {
         } else {
             ""
         };
+        // Overflow used to be invisible: the string was cut at the canvas edge,
+        // the op still reported success, and the truncation was only discoverable
+        // afterwards through `status`. Measure the label up front and say how much
+        // of it falls outside.
+        let (label_w, label_h) = text_extent(&text, scale);
+        let right = x + label_w;
+        let bottom = y + label_h;
+        let overflow = right > canvas_w as i32 || bottom > canvas_h as i32 || x < 0 || y < 0;
+        let overflow_note = if overflow {
+            format!(
+                " WARNING: the label is {label_w}x{label_h}px starting at ({x},{y}), so it \n\
+                 runs past the {}x{} canvas and was cut at the edge. Shorten the string, drop \n\
+                 the scale, or start further inside — the 3x5 font advances 4px per character \n\
+                 and 6px per line, so width is roughly 4 * characters * scale.",
+                canvas_w, canvas_h
+            )
+        } else {
+            String::new()
+        };
+        // The font is uppercase-only, so lowercase input renders as capitals
+        // rather than reporting an unknown glyph. Saying so beats letting the
+        // model conclude the glyphs are missing.
+        let case_note = if text.chars().any(|c| c.is_lowercase()) {
+            " NOTE: the 3x5 font is uppercase-only, so lowercase input rendered as capitals."
+        } else {
+            ""
+        };
         Ok(DrawOutput::text(
             format!(
-                "text '{}' at ({x},{y}) scale={scale} -> {}, {painted}px{unknown_note}{scale_note}",
+                "text '{}' at ({x},{y}) scale={scale} -> {}, {painted}px{unknown_note}{scale_note}{overflow_note}{case_note}",
                 text.replace('\n', "\\n"),
                 format_color_full(color)
             ),
-            json!({"action": "text", "painted": painted, "unknown": unknown, "scale": scale}),
+            json!({"action": "text", "painted": painted, "unknown": unknown, "scale": scale,
+                   "label": [label_w, label_h], "overflow": overflow}),
         ))
     }
 
