@@ -154,6 +154,43 @@ const BATCH_FORBIDDEN: &[&str] = &[
     "help",
 ];
 
+/// Actions whose paint settings are meant to *persist* rather than be scoped.
+///
+/// `settings` exists to change them, `new` builds a canvas that starts clean,
+/// and `undo`/`redo` restore a canvas that carries its own settings — restoring
+/// a snapshot over any of those would clobber state the action just installed.
+const PAINT_SETTINGS_PERSIST: &[&str] = &["settings", "new", "undo", "redo"];
+
+/// Paint ops whose `0px` receipt means the draw missed the canvas entirely.
+///
+/// `erase` and the modify-in-place effects explain their own empty results, and
+/// `blur`/`adjust` report `affected` rather than `painted`, so none of those
+/// belong here.
+const ZERO_PAINT_WARN_ACTIONS: &[&str] = &[
+    "pixels",
+    "rect",
+    "line",
+    "polyline",
+    "curve",
+    "circle",
+    "ellipse",
+    "polygon",
+    "fill",
+    "gradient",
+    "dither",
+    "noise",
+    "sprite",
+    "text",
+    "outline",
+    "shadow",
+    "round_rect",
+    "arc",
+    "spray",
+    "copy",
+    "replace",
+    "import",
+];
+
 /// Actions whose `x`/`y`/`w`/`h` name a paint region, and so are the only ones
 /// that can re-record the backdrop from a declared coverage.
 ///
@@ -323,7 +360,72 @@ impl DrawingStore {
         }
     }
 
+    /// Run one action with its per-op paint settings scoped to that action.
+    ///
+    /// `blend`, `opacity` and `antialias` passed on an op used to be written
+    /// straight onto the canvas and never restored, so the *next* op silently
+    /// inherited them: a rect drawn at 50% left the canvas at 50%, and the
+    /// following full-opacity rect came out washed out while its receipt still
+    /// reported the colour that had been requested. Nothing errored, so the only
+    /// way to catch it was `pick`. Snapshot and restore around every action so
+    /// an op's paint settings die with that op.
     fn dispatch(&mut self, params: &Value, model_supports_images: bool) -> Result<DrawOutput> {
+        let action = action_str(params)?;
+        let saved = if PAINT_SETTINGS_PERSIST.contains(&action) {
+            None
+        } else {
+            Some(self.paint_settings())
+        };
+        let mut result = self.dispatch_action(params, model_supports_images)?;
+        if let (Some((blend, opacity, antialias)), Some(canvas)) = (saved, self.canvas.as_mut()) {
+            canvas.blend = blend;
+            canvas.opacity = opacity;
+            canvas.antialias = antialias;
+        }
+        self.warn_on_empty_paint(action, &mut result);
+        Ok(result)
+    }
+
+    /// Current paint settings, or the defaults a fresh canvas would start with.
+    fn paint_settings(&self) -> (BlendMode, f64, bool) {
+        self.canvas
+            .as_ref()
+            .map(|c| (c.blend, c.opacity, c.antialias))
+            .unwrap_or((BlendMode::Normal, 1.0, true))
+    }
+
+    /// Append a WARNING when a paint op reported zero pixels.
+    ///
+    /// A shape drawn entirely off-canvas returned `0px` with an ordinary success
+    /// receipt, which reads as "drawn, but invisible" rather than "not drawn".
+    /// Ops that already explain their own empty result are left alone.
+    fn warn_on_empty_paint(&self, action: &str, result: &mut DrawOutput) {
+        if !ZERO_PAINT_WARN_ACTIONS.contains(&action)
+            || result.details["painted"].as_i64() != Some(0)
+            || result.text.contains("WARNING")
+        {
+            return;
+        }
+        let (width, height) = self
+            .canvas
+            .as_ref()
+            .map(|c| (c.width as i32, c.height as i32))
+            .unwrap_or((0, 0));
+        result.text.push_str(&format!(
+            " WARNING: painted 0px, so this op changed nothing on the {}x{} canvas. \
+             Check the anchor: circle/ellipse/arc/spray take a CENTER (cx/cy), line takes \
+             x/y plus x2/y2, rect/round_rect/sprite/text take a top-left corner — a shape \
+             entirely outside those bounds paints nothing.",
+            width, height
+        ));
+        result.details["warning"] = json!("zero pixels painted");
+    }
+
+    fn dispatch_action(
+        &mut self,
+        params: &Value,
+        model_supports_images: bool,
+    ) -> Result<DrawOutput> {
         match action_str(params)? {
             "new" => self.act_new(params),
             "pixel" => self.act_pixel(params),
@@ -468,7 +570,11 @@ impl DrawingStore {
             // Batches dispatch straight past `run`, so the backdrop has to be
             // refreshed here too or a batched gradient never becomes one.
             self.refresh_backdrop(op);
-            notes.push(output.text.lines().next().unwrap_or("").to_string());
+            // Every line, not just the first: `pick` returns one line per
+            // sampled point, and keeping only the first silently dropped the
+            // remaining samples inside a batch while the standalone call
+            // reported all of them.
+            notes.push(cap_op_lines(&output.text));
             completed += 1;
         }
         self.in_batch = false;
@@ -922,6 +1028,21 @@ pub(super) fn clamp_note(requested: Rect, clamped: Rect) -> Option<String> {
          ({},{}) {}x{}, so {dropped}px of the requested region were dropped.",
         clamped.w, clamped.h, requested.x, requested.y, requested.w, requested.h
     ))
+}
+
+/// An op's receipt text, capped so one verbose op cannot bury the batch summary.
+fn cap_op_lines(text: &str) -> String {
+    const MAX_LINES: usize = 12;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= MAX_LINES {
+        return text.to_string();
+    }
+    let mut kept = lines[..MAX_LINES].join("\n");
+    kept.push_str(&format!(
+        "\n… +{} more line(s) from this op",
+        lines.len() - MAX_LINES
+    ));
+    kept
 }
 
 pub(super) fn axis_pair(value: &str) -> (&'static str, &'static str) {

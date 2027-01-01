@@ -1200,3 +1200,260 @@ fn the_audit_repro_erases_a_circle_and_a_round_rect_alike() {
     assert_ne!(canvas.get_pixel(70, 30), Some(background));
     assert_ne!(canvas.get_pixel(30, 160), Some(background));
 }
+
+/// S1: `begin_paint` wrote per-op paint settings straight onto the canvas and
+/// never restored them, so a rect drawn at 50% left the canvas at 50% and every
+/// later op came out washed out while its receipt still named the requested
+/// color. Nothing errored, so the only way to catch it was `pick`.
+#[test]
+fn per_op_paint_settings_do_not_leak_into_later_ops() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 64, "height": 64, "background": "#000000"}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "rect", "x": 4, "y": 4, "w": 8, "h": 8,
+            "color": "#ffffff", "opacity": 0.5
+        }))
+        .unwrap();
+    let faded = store.canvas.as_ref().unwrap().get_pixel(6, 6).unwrap();
+    assert!(
+        faded[0] < 255,
+        "the 50% rect should not be pure white: {faded:?}"
+    );
+
+    // Same spot, no opacity: must be opaque, not still carrying the 50%.
+    store
+        .run(&json!({
+            "action": "rect", "x": 4, "y": 4, "w": 8, "h": 8, "color": "#ffffff"
+        }))
+        .unwrap();
+    let solid = store.canvas.as_ref().unwrap().get_pixel(6, 6).unwrap();
+    assert_eq!(solid[0], 255, "the second rect must be opaque: {solid:?}");
+    assert_eq!(store.canvas.as_ref().unwrap().opacity, 1.0);
+}
+
+/// S6: the report read identical *pixel counts* as proof the per-op antialias
+/// flag was ignored, but counts cannot see alpha — a hard edge and an
+/// antialiased one cover the same pixels at different opacity.
+///
+/// The probe that works is the *intermediate* colors a soft rim produces, not
+/// partial alpha: source-over onto an opaque backdrop stays opaque, so alpha
+/// never drops below 255 whatever the coverage. Each variant gets a *fresh*
+/// canvas, because drawing the soft circle over the hard one proves nothing —
+/// white composited over opaque white is white at any coverage.
+#[test]
+fn per_op_antialias_changes_the_render_and_does_not_stick() {
+    // Backdrop is #000000 and the paint is #ffffff, so a red channel that is
+    // neither is a partially covered edge pixel.
+    let soft_rim = |data: &[u8]| {
+        data.chunks_exact(4)
+            .filter(|px| px[0] != 0 && px[0] != 255)
+            .count()
+    };
+    let render = |antialias: bool| {
+        let mut painted = store();
+        painted
+            .run(&json!({
+                "action": "new", "width": 64, "height": 64, "background": "#000000"
+            }))
+            .unwrap();
+        painted
+            .run(&json!({
+                "action": "circle", "cx": 32, "cy": 32, "radius": 12,
+                "color": "#ffffff", "antialias": antialias
+            }))
+            .unwrap();
+        painted
+    };
+
+    assert_eq!(
+        soft_rim(&render(false).canvas.as_ref().unwrap().data),
+        0,
+        "antialias=false must paint only pure color or nothing"
+    );
+    assert!(
+        soft_rim(&render(true).canvas.as_ref().unwrap().data) > 0,
+        "antialias=true must leave a soft rim of partial coverage"
+    );
+
+    // The per-op flag dies with its op: a canvas set to hard stays hard.
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 64, "height": 64, "background": "#000000"}))
+        .unwrap();
+    store
+        .run(&json!({"action": "settings", "antialias": false}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "circle", "cx": 32, "cy": 32, "radius": 12,
+            "color": "#ffffff", "antialias": true
+        }))
+        .unwrap();
+    assert!(
+        !store.canvas.as_ref().unwrap().antialias,
+        "the per-op antialias must be restored, not left on the canvas"
+    );
+}
+
+/// S2: a shape drawn entirely off-canvas returned `0px` with an ordinary
+/// success receipt, which reads as "drawn but invisible" rather than "not drawn".
+#[test]
+fn a_shape_drawn_off_canvas_says_it_painted_nothing() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    let outside = store
+        .run(&json!({
+            "action": "circle", "cx": 500, "cy": 500, "radius": 8, "color": "#ff0000"
+        }))
+        .unwrap();
+    assert_eq!(outside.details["painted"], 0);
+    assert!(outside.text.contains("WARNING"), "{}", outside.text);
+    assert!(outside.details["warning"].is_string());
+
+    let inside = store
+        .run(&json!({
+            "action": "circle", "cx": 16, "cy": 16, "radius": 8, "color": "#ff0000"
+        }))
+        .unwrap();
+    assert!(!inside.text.contains("WARNING"), "{}", inside.text);
+}
+
+/// S3: `shadow`'s x/y are the OFFSET the shadow falls by, and shadowing an
+/// empty canvas has nothing to cast from. Both used to report a bare `0px`.
+#[test]
+fn shadow_explains_an_empty_cast_and_its_offset() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 64, "height": 64, "background": "#101018"}))
+        .unwrap();
+    let empty = store
+        .run(&json!({"action": "shadow", "x": 3, "y": 3}))
+        .unwrap();
+    assert_eq!(empty.details["painted"], 0);
+    assert!(empty.text.contains("WARNING"), "{}", empty.text);
+    assert!(empty.text.contains("cast"), "{}", empty.text);
+
+    // Region keys shadow does not take have to be named, not dropped.
+    let region = store
+        .run(&json!({"action": "shadow", "x": 3, "y": 3, "w": 10, "h": 10}))
+        .unwrap();
+    assert!(region.text.contains("ignored w/h"), "{}", region.text);
+
+    // With a subject on the canvas it casts, and stays quiet.
+    store
+        .run(&json!({
+            "action": "rect", "x": 10, "y": 10, "w": 20, "h": 20, "color": "#ffffff"
+        }))
+        .unwrap();
+    let cast = store
+        .run(&json!({"action": "shadow", "x": 3, "y": 3}))
+        .unwrap();
+    assert!(
+        cast.details["painted"].as_i64().unwrap_or(0) > 0,
+        "{}",
+        cast.text
+    );
+    assert!(!cast.text.contains("WARNING"), "{}", cast.text);
+}
+
+/// S4: a flat backdrop is a valid PNG and a useless file. `save` reported a
+/// clean success over one, hiding that no earlier op changed a pixel.
+#[test]
+fn saving_an_untouched_canvas_warns() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    let empty = store
+        .run(&json!({"action": "save", "path": "empty.png"}))
+        .unwrap();
+    assert_eq!(empty.details["empty"], true, "{}", empty.text);
+    assert!(empty.text.contains("WARNING"), "{}", empty.text);
+
+    store
+        .run(&json!({
+            "action": "rect", "x": 2, "y": 2, "w": 8, "h": 8, "color": "#ff0000"
+        }))
+        .unwrap();
+    let drawn = store
+        .run(&json!({"action": "save", "path": "drawn.png"}))
+        .unwrap();
+    assert_eq!(drawn.details["empty"], false, "{}", drawn.text);
+    assert!(!drawn.text.contains("WARNING"), "{}", drawn.text);
+}
+
+/// S5: `act_batch` kept only `output.text.lines().next()`, so `pick` inside a
+/// batch returned the first sample and silently dropped the rest — while the
+/// same call standalone reported all of them.
+#[test]
+fn batch_keeps_every_sample_a_pick_returned() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 32, "height": 32}))
+        .unwrap();
+    store
+        .run(&json!({
+            "action": "rect", "x": 0, "y": 0, "w": 32, "h": 32, "color": "#ff0000"
+        }))
+        .unwrap();
+    let out = store
+        .run(&json!({"action": "batch", "ops": [
+            {"action": "pick", "points": [[1, 1], [2, 2], [3, 3]]},
+            {"action": "pick", "points": [[4, 4], [5, 5]]},
+        ]}))
+        .unwrap();
+    // The *last* point of each op is what the truncation used to eat.
+    // `pick` prints `pick (x,y) = #rrggbb` — no space after the comma.
+    for point in ["(3,3)", "(5,5)"] {
+        assert!(
+            out.text.contains(point),
+            "batch dropped {point} from:\n{}",
+            out.text
+        );
+    }
+}
+
+/// S7: an overflowing label was cut at the canvas edge and still reported
+/// success; the truncation was only discoverable afterwards via `status`.
+/// S9 rides along: the font is uppercase-only, so lowercase input renders as
+/// capitals rather than reporting an unknown glyph.
+#[test]
+fn text_reports_overflow_and_the_uppercase_only_font() {
+    let mut store = store();
+    store
+        .run(&json!({"action": "new", "width": 128, "height": 128}))
+        .unwrap();
+    let cut = store
+        .run(&json!({
+            "action": "text", "x": 2, "y": 100, "color": "#000000", "scale": 3,
+            "text": "WIDE TEXT THAT OVERFLOWS"
+        }))
+        .unwrap();
+    assert_eq!(cut.details["overflow"], true, "{}", cut.text);
+    assert!(cut.text.contains("WARNING"), "{}", cut.text);
+
+    let fits = store
+        .run(&json!({
+            "action": "text", "x": 2, "y": 2, "color": "#000000", "scale": 3, "text": "HI"
+        }))
+        .unwrap();
+    assert_eq!(fits.details["overflow"], false, "{}", fits.text);
+    assert!(!fits.text.contains("WARNING"), "{}", fits.text);
+
+    // Short on purpose: the case note is what is under test here. A long
+    // lowercase string overflows a 128px canvas at scale 3, which is true but
+    // says nothing about the font.
+    let lower = store
+        .run(&json!({
+            "action": "text", "x": 2, "y": 40, "color": "#000000", "scale": 3,
+            "text": "abc"
+        }))
+        .unwrap();
+    assert!(lower.text.contains("uppercase-only"), "{}", lower.text);
+    assert_eq!(lower.details["overflow"], false, "{}", lower.text);
+}

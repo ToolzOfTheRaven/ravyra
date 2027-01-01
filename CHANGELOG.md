@@ -6,6 +6,44 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Per-op paint settings no longer leak into later ops.** `blend`, `opacity` and
+  `antialias` passed on an op were written straight onto the canvas and never
+  restored, so the *next* op silently inherited them: a rect drawn at 50% left the
+  canvas at 50%, and the following full-opacity rect came out washed out while its
+  receipt still named the colour that had been requested. Nothing errored, so the
+  only way to catch it was `pick`. Settings are now snapshotted around every
+  action and restored, except on `settings`/`new`/`undo`/`redo`, where they are
+  meant to persist.
+- **`drop_shadow` and `import_image` no longer square opacity.** Both scaled each
+  pixel's own coverage by `opacity` *and* let `composite_at` multiply by the copy
+  `begin_paint` stored, so 0.5 became 0.25. The canvas copy is cleared before
+  compositing, the way `vignette` already did.
+- **A paint op that drew nothing now says so.** A shape entirely off-canvas
+  returned `0px` with an ordinary success receipt, which reads as "drawn, but
+  invisible" rather than "not drawn". The receipt carries a WARNING naming the
+  anchor convention for the action — centre for circle/ellipse/arc/spray, top-left
+  for rect/round_rect/sprite/text, `x`/`y` plus `x2`/`y2` for line.
+- **`shadow` explains an empty cast and its own offset.** `x`/`y` are the offset
+  the shadow falls by, not a region origin, so a region-shaped call read like a
+  shape that drew nothing; `w`/`h` are now named as ignored. Shadowing an empty
+  canvas has nothing to cast *from*, which is the real cause nearly every time, so
+  the receipt says that instead of reporting a success that changed nothing.
+- **`save` warns over a flat canvas.** A backdrop is a valid PNG and a useless
+  file: no earlier op changed a pixel, and `save` reported a clean success either
+  way. The receipt now flags `empty` and points at what to check.
+- **`batch` keeps every line a `pick` returned.** It kept only the first line of
+  each op's receipt, so `pick` inside a batch dropped all but the first sample
+  while the same call standalone reported them all. Receipts are kept whole, capped
+  at 12 lines per op so one verbose op cannot bury the batch summary.
+- **`text` reports overflow instead of cutting silently.** A label running past the
+  canvas edge was truncated and still reported success; the truncation was only
+  discoverable afterwards through `status`. The extent is measured up front, so the
+  receipt says how much falls outside. The 3x5 font is uppercase-only, so lowercase
+  input renders as capitals rather than reporting an unknown glyph — the receipt now
+  says so rather than letting the model conclude the glyphs are missing.
+
 ## [0.3.8] — 2027-01-01
 
 ### Fixed
