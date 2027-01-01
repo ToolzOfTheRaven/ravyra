@@ -1248,7 +1248,9 @@ fn per_op_antialias_changes_the_render_and_does_not_stick() {
     // Backdrop is #000000 and the paint is #ffffff, so a red channel that is
     // neither is a partially covered edge pixel.
     let soft_rim = |data: &[u8]| {
-        data.chunks_exact(4)
+        data.as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] != 0 && px[0] != 255)
             .count()
     };
