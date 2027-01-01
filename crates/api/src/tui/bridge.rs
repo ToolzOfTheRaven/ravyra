@@ -63,6 +63,7 @@ pub fn dispatch(action: InputAction) -> Dispatch {
             Dispatch::Forward(WorkerCommand::RestoreSession(session))
         }
         InputAction::Mcp(action) => Dispatch::Forward(WorkerCommand::Mcp(action)),
+        InputAction::Clear => Dispatch::Forward(WorkerCommand::Clear),
     }
 }
 

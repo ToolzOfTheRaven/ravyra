@@ -1004,3 +1004,68 @@ fn output_cap_reserves_the_compaction_headroom() {
     // An overshooting estimate saturates to zero room, never wraps.
     assert_eq!(output_cap(100_000, &policy), None);
 }
+
+/// `/clear` rotates the context: the next request carries the system prompt and
+/// nothing the user said before the clear.
+///
+/// This is the regression the command exists for. Clearing only the TUI view
+/// left `session.messages` intact, so the *next* turn still shipped the whole
+/// history while the screen claimed it was gone — the user paid for context
+/// they had just asked to drop.
+#[test]
+fn clearing_the_context_leaves_only_the_system_prompt() {
+    let (config, dir) = temp_config();
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let mut worker = stub_worker(config.clone(), events);
+    let abandoned = worker.session.transcript_path().to_path_buf();
+    worker.session.push("user", "the old question").unwrap();
+    worker.session.push("assistant", "the old answer").unwrap();
+    assert!(
+        worker.request_messages().len() > 1,
+        "the test needs history"
+    );
+
+    worker.clear_session();
+
+    let messages = worker.request_messages();
+    assert_eq!(
+        messages.len(),
+        1,
+        "a cleared context is the system prompt alone: {messages:?}"
+    );
+    assert_eq!(messages[0]["role"], json!("system"));
+
+    // Clearing context is not deleting history: the transcript being left behind
+    // keeps its lines, so `/sessions` can still restore it.
+    let restored = ravyra_infrastructure::session::Session::load(&abandoned).unwrap();
+    assert!(
+        restored
+            .messages
+            .iter()
+            .any(|message| message["content"] == json!("the old question")),
+        "the abandoned transcript must stay restorable: {:?}",
+        restored.messages
+    );
+    // And the worker is on a *different* file, so the next push cannot append
+    // after the old conversation.
+    assert_ne!(worker.session.transcript_path(), &abandoned);
+
+    // The user is told what happened, and the meter reports the real size now
+    // rather than at the next turn boundary.
+    let mut notes = Vec::new();
+    let mut usage = None;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            UiEvent::Note(note) => notes.push(note),
+            UiEvent::ContextUsage { tokens } => usage = Some(tokens),
+            _ => {}
+        }
+    }
+    assert!(
+        notes.iter().any(|note| note.contains("context cleared")),
+        "a clear must be announced: {notes:?}"
+    );
+    assert!(usage.is_some(), "the meter must report the cleared size");
+
+    std::fs::remove_dir_all(dir).ok();
+}
