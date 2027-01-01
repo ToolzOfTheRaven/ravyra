@@ -6,8 +6,11 @@ All notable changes to ravyra. The format follows
 
 ## [Unreleased]
 
+## [0.3.8] — 2027-01-01
+
 ### Fixed
 
+- **`/clear` now clears the context, not just the screen.** It emptied the TUI transcript and returned `InputAction::None`, so the worker never heard about it: `session.messages` survived intact, and the next turn shipped the whole history the user had just asked to drop — and charged for it. `/clear` now rotates the worker onto a fresh transcript seeded with the system prompt alone, resets the compaction gate and reports the real token count at once. The abandoned transcript stays on disk and restorable from `/sessions`, because clearing context is not deleting history. A clear mid-turn is refused, like `/sessions`.
 - **Per-op paint settings no longer leak into later ops.** `blend`, `opacity` and
   `antialias` passed on an op were written straight onto the canvas and never
   restored, so the *next* op silently inherited them: a rect drawn at 50% left the
@@ -43,10 +46,6 @@ All notable changes to ravyra. The format follows
   receipt says how much falls outside. The 3x5 font is uppercase-only, so lowercase
   input renders as capitals rather than reporting an unknown glyph — the receipt now
   says so rather than letting the model conclude the glyphs are missing.
-
-## [0.3.8] — 2027-01-01
-
-### Fixed
 
 - **The workspace manifests no longer fail to parse.** `ravyra-domain` and
   `ravyra-application` both inherited `thiserror` with
