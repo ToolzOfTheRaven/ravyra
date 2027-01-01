@@ -34,10 +34,11 @@ pub fn prepare(script: &str) -> PreparedCommand {
     {
         // Test/compat override: lets us exercise the PowerShell path on Linux
         // when a real `pwsh` binary is available (used by tests; no-op otherwise).
-        if let Ok(program) = std::env::var("RAVYRA_SHELL_PROGRAM") {
-            if !program.is_empty() && program != "bash" {
-                return prepare_powershell(&program, script);
-            }
+        if let Ok(program) = std::env::var("RAVYRA_SHELL_PROGRAM")
+            && !program.is_empty()
+            && program != "bash"
+        {
+            return prepare_powershell(&program, script);
         }
         PreparedCommand {
             program: "bash".to_string(),
@@ -486,17 +487,16 @@ fn translate_mkdir(args: &[String]) -> String {
         return "mkdir".to_string();
     }
     if force {
-        format!(
-            "{}",
-            paths
-                .iter()
-                .map(|p| format!(
+        paths
+            .iter()
+            .map(|p| {
+                format!(
                     "New-Item -ItemType Directory -Force -Path {}",
                     quote_powershell(p)
-                ))
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     } else {
         format!("New-Item -ItemType Directory -- {}", join_args_ps(&paths))
     }
@@ -607,10 +607,11 @@ fn translate_find(args: &[String]) -> String {
 }
 
 fn translate_sleep(args: &[String]) -> String {
-    if let Some(secs) = args.first() {
-        if secs.chars().all(|c| c.is_ascii_digit()) {
-            return format!("Start-Sleep -Seconds {secs}");
-        }
+    if let Some(secs) = args.first()
+        && !secs.is_empty()
+        && secs.chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("Start-Sleep -Seconds {secs}");
     }
     format!("sleep {}", join_args_ps(args))
 }
@@ -630,9 +631,8 @@ fn translate_export(segment: &str) -> String {
 fn split_shell_words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut chars = input.chars().peekable();
     let mut quote: Option<char> = None;
-    while let Some(c) = chars.next() {
+    for c in input.chars() {
         match quote {
             Some(q) => {
                 if c == q {
